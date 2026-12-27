@@ -1,0 +1,82 @@
+# Xcode project description for XcodeGen: `xcodegen generate` writes
+# MaoVPN.xcodeproj. Modelled on yamabiko mobile/vpn/project.yml.
+#
+# Bundle identifiers: com.amorcupid.mao (display name mao);
+# whatever is chosen, the extension must be app-id + ".tunnel" and
+# Shared.tunnelBundleID must match. TrollStore does not care, but changing
+# it later means a fresh install (nodes/settings do not carry over).
+name: MaoVPN
+options:
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_BITCODE: NO
+targets:
+  MaoVPN:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Shared
+    dependencies:
+      - target: MaoVPNTunnel
+      # The single Go core (yamabiko + sing-box libbox in one runtime),
+      # built by gomobile in CI; static framework, linked not embedded.
+      - framework: Frameworks/Core.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: libresolv.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.amorcupid.mao
+        CODE_SIGN_ENTITLEMENTS: App/App.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: mao
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+  MaoVPNTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Tunnel
+      - Shared
+    dependencies:
+      - framework: Frameworks/Core.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: libresolv.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.amorcupid.mao.tunnel
+        CODE_SIGN_ENTITLEMENTS: Tunnel/Tunnel.entitlements
+    info:
+      path: Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: mao tunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+schemes:
+  MaoVPN:
+    build:
+      targets:
+        MaoVPN: all
+        MaoVPNTunnel: all

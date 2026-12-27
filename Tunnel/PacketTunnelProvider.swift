@@ -1,0 +1,267 @@
+import Core
+import Foundation
+import NetworkExtension
+import os
+
+/// One packet tunnel extension, two engines, never both at once:
+///
+/// - engine == "tsubasa": the yamabiko core. This class applies the
+///   adapter settings the core asks for and pumps packets between
+///   packetFlow and CoreInputPacket / PacketFlow.writePacket.
+///   (Adapted from yamabiko mobile/vpn, PolyForm Noncommercial.)
+/// - engine == "singbox": sing-box libbox. It drives the adapter through
+///   SingBoxPlatform (openTun), which applies the settings libbox asks
+///   for and pumps packetFlow into the fd libbox returns.
+///
+/// Switching engines = stop tunnel, rewrite providerConfiguration, start
+/// again. The app does that when the selected node's protocol changes.
+final class PacketTunnelProvider: NEPacketTunnelProvider {
+  private let log = Logger(subsystem: "maovpn", category: "tunnel")
+  private var engine = ""
+  private var reading = false
+  private let adapter = Adapter()
+  private var platform: SingBoxPlatform?
+
+  override func startTunnel(
+    options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void
+  ) {
+    guard
+      let proto = protocolConfiguration as? NETunnelProviderProtocol,
+      let conf = proto.providerConfiguration,
+      let engine = conf[Shared.engineKey] as? String,
+      let config = conf[Shared.configKey] as? String
+    else {
+      completionHandler(problem("VPN configuration carries no engine/config"))
+      return
+    }
+    self.engine = engine
+    CoreSetMemoryLimit(memoryLimit())
+
+    switch engine {
+    case "tsubasa":
+      startTsubasa(config: config, keys: conf[Shared.keysKey] as? String,
+                   completionHandler: completionHandler)
+    case "singbox":
+      startSingBox(config: config, completionHandler: completionHandler)
+    default:
+      completionHandler(problem("unknown engine \(engine)"))
+    }
+  }
+
+  override func stopTunnel(
+    with reason: NEProviderStopReason, completionHandler: @escaping () -> Void
+  ) {
+    reading = false
+    DispatchQueue.global(qos: .userInitiated).async {
+      switch self.engine {
+      case "tsubasa": CoreStopTsubasa()
+      case "singbox": CoreStopSingBox()
+      default: break
+      }
+      completionHandler()
+    }
+  }
+
+  override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+    guard let request = try? JSONDecoder().decode(TunnelRequest.self, from: messageData) else {
+      completionHandler?(nil)
+      return
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+      switch request.op {
+      case "logs": completionHandler?(CoreLogs().data(using: .utf8))
+      case "engine": completionHandler?(self.engine.data(using: .utf8))
+      default: completionHandler?(nil)
+      }
+    }
+  }
+
+  // MARK: tsubasa engine
+
+  private func startTsubasa(config: String, keys: String?,
+                            completionHandler: @escaping (Error?) -> Void) {
+    if let keys, !keys.isEmpty {
+      var error: NSError?
+      if !CorePrimeKeys(keys, &error) {
+        log.error("primed keys rejected: \(error?.localizedDescription ?? "?", privacy: .public)")
+      }
+    }
+    adapter.flow = packetFlow
+    adapter.change = { [weak self] json in self?.applyLater(json) }
+    let state = stateDirectory()
+    DispatchQueue.global(qos: .userInitiated).async {
+      var error: NSError?
+      let settings = CoreStartTsubasa(config, state, self.adapter, &error)
+      if let error {
+        completionHandler(self.problem(error.localizedDescription))
+        return
+      }
+      guard let wanted = Wanted(json: settings) else {
+        CoreStopTsubasa()
+        completionHandler(self.problem("core returned no adapter settings"))
+        return
+      }
+      self.apply(wanted) { error in
+        if let error {
+          CoreStopTsubasa()
+          completionHandler(error)
+          return
+        }
+        self.reading = true
+        self.read()
+        completionHandler(nil)
+      }
+    }
+  }
+
+  private func read() {
+    packetFlow.readPackets { [weak self] packets, _ in
+      guard let self, self.reading else { return }
+      for packet in packets { CoreInputPacket(packet) }
+      self.read()
+    }
+  }
+
+  private func applyLater(_ json: String) {
+    guard let wanted = Wanted(json: json) else { return }
+    apply(wanted) { error in
+      if let error {
+        self.log.error("settings rejected: \(error.localizedDescription, privacy: .public)")
+      }
+    }
+  }
+
+  /// Applies what the tsubasa core wants the adapter to have. If the
+  /// system refuses the long excluded-routes list, retry with the server
+  /// addresses alone (the core then sends direct-network packets out
+  /// itself). Same strategy as yamabiko's extension.
+  private func apply(_ wanted: Wanted, done: @escaping (Error?) -> Void) {
+    apply(wanted, outside: wanted.outside, done: done)
+  }
+
+  private func apply(_ wanted: Wanted, outside: [String], done: @escaping (Error?) -> Void) {
+    let servers = wanted.outside.filter { $0.hasSuffix("/32") }
+    let remote = servers.first.map { String($0.dropLast(3)) } ?? "127.0.0.1"
+    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remote)
+    let v4 = NEIPv4Settings(addresses: [wanted.address], subnetMasks: [mask(wanted.prefix)])
+    v4.includedRoutes = wanted.inside.map { $0.compactMap(route) } ?? [NEIPv4Route.default()]
+    v4.excludedRoutes = outside.compactMap(route)
+    settings.ipv4Settings = v4
+    if wanted.ipv6 {
+      let v6 = NEIPv6Settings(
+        addresses: [wanted.address6 ?? "fd79:616d:6162::2"],
+        networkPrefixLengths: [NSNumber(value: wanted.prefix6 ?? 64)])
+      v6.includedRoutes = [NEIPv6Route.default()]
+      settings.ipv6Settings = v6
+    }
+    if !wanted.dns.isEmpty {
+      let dns = NEDNSSettings(servers: wanted.dns)
+      dns.matchDomains = wanted.names ?? [""]
+      dns.searchDomains = wanted.names
+      settings.dnsSettings = dns
+    }
+    settings.mtu = NSNumber(value: wanted.mtu)
+    setTunnelNetworkSettings(settings) { error in
+      if let error, outside.count > servers.count {
+        self.apply(wanted, outside: servers, done: done)
+        return
+      }
+      done(error)
+    }
+  }
+
+  private func mask(_ prefix: Int) -> String {
+    let bits: UInt32 = prefix <= 0 ? 0 : (prefix >= 32 ? ~0 : ~UInt32(0) << UInt32(32 - prefix))
+    return "\(bits >> 24).\((bits >> 16) & 0xff).\((bits >> 8) & 0xff).\(bits & 0xff)"
+  }
+
+  private func route(_ network: String) -> NEIPv4Route? {
+    let parts = network.split(separator: "/")
+    guard parts.count == 2, let prefix = Int(parts[1]), (0...32).contains(prefix) else {
+      return nil
+    }
+    return NEIPv4Route(destinationAddress: String(parts[0]), subnetMask: mask(prefix))
+  }
+
+  // MARK: sing-box engine
+
+  private func startSingBox(config: String, completionHandler: @escaping (Error?) -> Void) {
+    let base = stateDirectory()
+    var error: NSError?
+    guard CoreSetupSingBox(base, base, base, &error) else {
+      completionHandler(problem(error?.localizedDescription ?? "libbox setup failed"))
+      return
+    }
+    let platform = SingBoxPlatform(provider: self)
+    self.platform = platform
+    DispatchQueue.global(qos: .userInitiated).async {
+      var error: NSError?
+      // libbox calls platform.openTun synchronously during start; openTun
+      // applies network settings and only then returns the fd.
+      if CoreStartSingBox(config, platform, platform, &error) {
+        completionHandler(nil)
+      } else {
+        completionHandler(self.problem(error?.localizedDescription ?? "sing-box start failed"))
+      }
+    }
+  }
+
+  // MARK: small things
+
+  private func memoryLimit() -> Int {
+    let left = Int(os_proc_available_memory()) >> 20
+    return left == 0 ? 34 : max(left - 4, 16)
+  }
+
+  private func stateDirectory() -> String {
+    guard
+      let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    else { return NSTemporaryDirectory() }
+    let dir = base.appendingPathComponent("maovpn", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir.path
+  }
+
+  func problem(_ text: String) -> NSError {
+    log.error("\(text, privacy: .public)")
+    return NSError(domain: "maovpn", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
+  }
+}
+
+/// Adapter settings the tsubasa core asks for (yamabiko TunnelSettings).
+private struct Wanted: Decodable {
+  let address: String
+  let prefix: Int
+  let mtu: Int
+  let dns: [String]
+  let outside: [String]
+  let ipv6: Bool
+  let address6: String?
+  let prefix6: Int?
+  let inside: [String]?
+  let names: [String]?
+
+  init?(json: String) {
+    guard let data = json.data(using: .utf8),
+      let wanted = try? JSONDecoder().decode(Wanted.self, from: data)
+    else { return nil }
+    self = wanted
+  }
+}
+
+/// The adapter as the tsubasa core writes to it.
+private final class Adapter: NSObject, CorePacketFlowProtocol {
+  weak var flow: NEPacketTunnelFlow?
+  var change: ((String) -> Void)?
+
+  func changeSettings(_ settings: String?) {
+    if let settings { change?(settings) }
+  }
+
+  func writePacket(_ packet: Data?) {
+    guard let packet, !packet.isEmpty, let flow else { return }
+    let copy = packet.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: $0.count) }
+    let family = (copy[copy.startIndex] >> 4) == 6 ? AF_INET6 : AF_INET
+    flow.writePackets([copy], withProtocols: [NSNumber(value: family)])
+  }
+}
