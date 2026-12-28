@@ -28,16 +28,13 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
 
   // MARK: PlatformInterface
 
-  /// libbox asks for a tun device; on iOS there is no fd for the system
-  /// adapter, so apply the network settings libbox computed and return
-  /// the packet-flow fd trick sing-box-for-apple uses: libbox's gVisor
-  /// stack reads/writes through the fd returned here, which the platform
-  /// bridges to packetFlow.
-  ///
-  /// TODO(ci-spike): bridge implementation. sing-box-for-apple creates a
-  /// socketpair, pumps packetFlow <-> one end, returns the other end.
-  /// Port that pump (ExtensionPlatformInterface.openTun0) once the
-  /// TunOptions accessors are confirmed against generated headers.
+  /// libbox asks for a tun device. iOS has no tun fd to create: the
+  /// system adapter already owns one, reachable through the packet
+  /// flow's socket (the same KVC path sing-box-for-apple's
+  /// ExtensionPlatformInterface.openTun0 uses). Apply every setting
+  /// libbox computed (addresses, routes, excluded routes, DNS, MTU),
+  /// then hand that fd back; libbox's gVisor stack reads/writes IP
+  /// packets on it directly, no packetFlow pump needed.
   // gomobile (value, error) returns cross as ret0_ out-pointer + throws;
   // signatures below are verbatim from the generated Core.objc.h Swift
   // import (Codemagic log 2026-12-28), not the Go shapes.
@@ -48,9 +45,54 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
                     userInfo: [NSLocalizedDescriptionKey: "openTun without provider/options"])
     }
     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-    // TODO(ci-spike): fill addresses/routes/DNS/MTU from options
-    // (getInet4Address, getInet4RouteAddress, getDNSServerAddress, getMTU).
     settings.mtu = NSNumber(value: options.getMTU())
+
+    let inet4 = drain(options.getInet4Address())
+    if !inet4.isEmpty {
+      let v4 = NEIPv4Settings(addresses: inet4.map(\.address),
+                              subnetMasks: inet4.map(\.mask))
+      if options.getAutoRoute() {
+        let routes = drain(options.getInet4RouteAddress())
+        v4.includedRoutes = routes.isEmpty
+          ? [NEIPv4Route.default()]
+          : routes.map { NEIPv4Route(destinationAddress: $0.address, subnetMask: $0.mask) }
+        v4.excludedRoutes = drain(options.getInet4RouteExcludeAddress())
+          .map { NEIPv4Route(destinationAddress: $0.address, subnetMask: $0.mask) }
+      } else {
+        v4.includedRoutes = [NEIPv4Route.default()]
+      }
+      settings.ipv4Settings = v4
+    }
+
+    let inet6 = drain(options.getInet6Address())
+    if !inet6.isEmpty {
+      let v6 = NEIPv6Settings(addresses: inet6.map(\.address),
+                              networkPrefixLengths: inet6.map { NSNumber(value: $0.prefix) })
+      if options.getAutoRoute() {
+        let routes = drain(options.getInet6RouteAddress())
+        v6.includedRoutes = routes.isEmpty
+          ? [NEIPv6Route.default()]
+          : routes.map { NEIPv6Route(destinationAddress: $0.address,
+                                     networkPrefixLength: NSNumber(value: $0.prefix)) }
+        v6.excludedRoutes = drain(options.getInet6RouteExcludeAddress())
+          .map { NEIPv6Route(destinationAddress: $0.address,
+                             networkPrefixLength: NSNumber(value: $0.prefix)) }
+      } else {
+        v6.includedRoutes = [NEIPv6Route.default()]
+      }
+      settings.ipv6Settings = v6
+    }
+
+    // DNS server libbox wants the system to use (its hijack address);
+    // matchDomains [""] makes it the resolver for every domain, which
+    // is what keeps DNS inside the tunnel (no leak to the carrier).
+    if let dnsAddress = try? options.getDNSServerAddress(), !dnsAddress.isEmpty {
+      let dns = NEDNSSettings(servers: [dnsAddress])
+      dns.matchDomains = [""]
+      dns.matchDomainsNoSearch = true
+      settings.dnsSettings = dns
+    }
+
     var applyError: Error?
     let sem = DispatchSemaphore(value: 0)
     provider.setTunnelNetworkSettings(settings) { error in
@@ -59,8 +101,23 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     }
     sem.wait()
     if let applyError { throw applyError }
-    throw NSError(domain: "maovpn", code: 3,
-                  userInfo: [NSLocalizedDescriptionKey: "openTun fd bridge not implemented yet (ci-spike)"])
+
+    guard let fd = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32,
+          fd >= 0 else {
+      throw NSError(domain: "maovpn", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "packet flow has no socket fd"])
+    }
+    ret0_?.pointee = fd
+  }
+
+  private func drain(_ it: CoreRoutePrefixIteratorProtocol?) -> [CoreRoutePrefix] {
+    guard let it else { return [] }
+    var out: [CoreRoutePrefix] = []
+    while it.hasNext() {
+      guard let prefix = it.next() else { break }
+      out.append(prefix)
+    }
+    return out
   }
 
   // Swift importer renames (no NS_SWIFT_NAME in gomobile headers),
@@ -108,8 +165,10 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   // _Nullable returns below (localDNSTransport/readWIFIState/
   // systemCertificates/getSystemProxyStatus), which stay optional.
   func getInterfaces() throws -> CoreNetworkInterfaceIteratorProtocol {
-    throw NSError(domain: "maovpn", code: 4,
-                  userInfo: [NSLocalizedDescriptionKey: "getInterfaces not implemented (MVP)"])
+    // Empty list: libbox only needs this for interface-aware routing;
+    // auto_detect_interface is off in our generated config and the
+    // default-interface monitor reports changes separately.
+    EmptyNetworkInterfaceIterator()
   }
 
   func writeLog(_ message: String?) {
@@ -146,4 +205,12 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     return status
   }
   func setSystemProxyEnabled(_ isEnabled: Bool) throws {}
+}
+
+/// Empty NetworkInterfaceIterator (see getInterfaces).
+final class EmptyNetworkInterfaceIterator: NSObject,
+  CoreNetworkInterfaceIteratorProtocol
+{
+  func hasNext() -> Bool { false }
+  func next() -> CoreNetworkInterface? { nil }
 }
