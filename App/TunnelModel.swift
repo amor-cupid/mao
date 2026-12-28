@@ -70,11 +70,19 @@ final class TunnelModel: ObservableObject {
   @Published var profileText = ""
   @Published var logs = ""
   @Published var statusText = "未连接"
+  @Published var uploadTotal: Int64 = 0
+  @Published var downloadTotal: Int64 = 0
+  @Published var uploadSpeed: Int64 = 0
+  @Published var downloadSpeed: Int64 = 0
+  @Published var connectionCount = 0
+  @Published var subscriptionURL = ""
+  private var lastStatsAt: Date?
 
   private var manager: NETunnelProviderManager?
   private let storeKey = "nodes.v1"
   private let selectedKey = "selected.v1"
   private let profileKey = "profile.v1"
+  private let subscriptionKey = "subscription.v1"
 
   var profile: ProfileDoc? {
     guard let data = profileText.data(using: .utf8) else { return nil }
@@ -90,6 +98,7 @@ final class TunnelModel: ObservableObject {
       selected = nodes.first { $0.raw == raw }
     }
     profileText = UserDefaults.standard.string(forKey: profileKey) ?? ""
+    subscriptionURL = UserDefaults.standard.string(forKey: subscriptionKey) ?? ""
     if profileText.isEmpty { regenerateProfile() }
     let all = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
     manager = all.first {
@@ -200,6 +209,49 @@ final class TunnelModel: ObservableObject {
           self?.logs = "暂无日志（先连接一次）"
         }
       }
+    }
+  }
+
+  /// Dashboard numbers from the local clash API the generated config
+  /// exposes on 127.0.0.1:9090 (sing-box engine only).
+  func fetchStats() async {
+    guard connected,
+      let url = URL(string: "http://127.0.0.1:9090/connections"),
+      let (data, _) = try? await URLSession.shared.data(from: url),
+      let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    else { return }
+    let up = (doc["uploadTotal"] as? NSNumber)?.int64Value ?? 0
+    let down = (doc["downloadTotal"] as? NSNumber)?.int64Value ?? 0
+    let now = Date()
+    if let last = lastStatsAt {
+      let dt = max(now.timeIntervalSince(last), 0.1)
+      uploadSpeed = Int64(Double(max(up - uploadTotal, 0)) / dt)
+      downloadSpeed = Int64(Double(max(down - downloadTotal, 0)) / dt)
+    }
+    lastStatsAt = now
+    uploadTotal = up
+    downloadTotal = down
+    connectionCount = (doc["connections"] as? [Any])?.count ?? 0
+  }
+
+  /// Remote subscription: fetch, base64-decode if needed, merge nodes.
+  func updateSubscription() async {
+    let text = subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: text), url.scheme?.hasPrefix("http") == true else {
+      error = "订阅链接无效"
+      return
+    }
+    UserDefaults.standard.set(text, forKey: subscriptionKey)
+    do {
+      let (data, _) = try await URLSession.shared.data(from: url)
+      var body = String(data: data, encoding: .utf8) ?? ""
+      if !body.contains("://"),
+        let decoded = Data(base64Encoded: body.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let plain = String(data: decoded, encoding: .utf8)
+      { body = plain }
+      addLinks(body)
+    } catch {
+      self.error = "订阅更新失败: \(error.localizedDescription)"
     }
   }
 

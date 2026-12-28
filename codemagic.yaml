@@ -68,7 +68,7 @@ workflows:
           # links and symbol present with it. Pinning old x/net is not
           # an option (yamabiko/tsubasa require v0.60).
           "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=16.0 \
-            -tags "withsingbox with_quic with_utls with_gvisor http2legacy" \
+            -tags "withsingbox with_quic with_utls with_gvisor with_clash_api http2legacy" \
             -o Core.xcframework ./core
           du -sh Core.xcframework
           git checkout -- go.mod

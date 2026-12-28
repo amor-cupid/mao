@@ -87,6 +87,28 @@ private struct HomeView: View {
                 .font(.caption).foregroundColor(.secondary)
             }
           }
+          Card {
+            VStack(alignment: .leading, spacing: 8) {
+              Text("仪表盘").font(.headline)
+              HStack {
+                stat("上传", formatBytes(model.uploadTotal), "arrow.up")
+                stat("下载", formatBytes(model.downloadTotal), "arrow.down")
+              }
+              HStack {
+                stat("上行速率", formatBytes(model.uploadSpeed) + "/s", "gauge")
+                stat("下行速率", formatBytes(model.downloadSpeed) + "/s", "gauge")
+                stat("连接数", "\(model.connectionCount)", "link")
+              }
+              Text("sing-box 引擎连接后每 2 秒刷新（本地 127.0.0.1:9090）。")
+                .font(.caption).foregroundColor(.secondary)
+            }
+          }
+          .task {
+            while !Task.isCancelled {
+              await model.fetchStats()
+              try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+          }
           if let groups = model.profile?.groups, !groups.isEmpty {
             Card {
               VStack(alignment: .leading, spacing: 8) {
@@ -110,6 +132,22 @@ private struct HomeView: View {
       .navigationTitle("mao")
     }
   }
+}
+
+private func formatBytes(_ value: Int64) -> String {
+  let units = ["B", "KB", "MB", "GB", "TB"]
+  var v = Double(value)
+  var i = 0
+  while v >= 1024, i < units.count - 1 { v /= 1024; i += 1 }
+  return i == 0 ? "\(value) B" : String(format: "%.1f %@", v, units[i])
+}
+
+private func stat(_ title: String, _ value: String, _ icon: String) -> some View {
+  VStack(alignment: .leading, spacing: 2) {
+    Label(title, systemImage: icon).font(.caption).foregroundColor(.secondary)
+    Text(value).font(.headline)
+  }
+  .frame(maxWidth: .infinity, alignment: .leading)
 }
 
 // MARK: 节点
@@ -325,6 +363,14 @@ private struct SettingsView: View {
           LabeledContent("连接", value: model.statusText)
           LabeledContent("模式", value: model.mode)
           LabeledContent("节点数", value: "\(model.nodes.count)")
+        }
+        Section("远程资源") {
+          TextField("订阅链接 https://…", text: $model.subscriptionURL)
+            .autocapitalization(.none)
+            .font(.footnote)
+          Button("更新订阅") { Task { await model.updateSubscription() } }
+          Text("规则集（geosite-cn / geoip-cn）远程下载、每 7 天自动更新，经代理下载。")
+            .font(.caption).foregroundColor(.secondary)
         }
         Section("关于") {
           LabeledContent("应用", value: "mao")

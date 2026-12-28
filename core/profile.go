@@ -348,6 +348,12 @@ func (prof *Profile) compile() (string, error) {
 		"route":     route,
 		"experimental": map[string]any{
 			"cache_file": map[string]any{"enabled": true, "store_fakeip": true},
+			// Local-only dashboard API (traffic/connections) for the
+			// app home page; never exposed off-device.
+			"clash_api": map[string]any{
+				"external_controller": "127.0.0.1:9090",
+				"default_mode":        prof.Mode,
+			},
 		},
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
