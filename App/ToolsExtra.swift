@@ -44,7 +44,7 @@ struct RealtimeStatsView: View {
   }
   var body: some View {
     List {
-      Section("当前") {
+      Section {
         LabeledContent("状态", value: model.statusText)
         LabeledContent("下载速度",
                        value: "\(fmtBytes(model.downloadSpeed))/s")
@@ -53,8 +53,8 @@ struct RealtimeStatsView: View {
         LabeledContent("活动连接", value: "\(model.connectionCount)")
         LabeledContent("本次下载", value: fmtBytes(model.downloadTotal))
         LabeledContent("本次上传", value: fmtBytes(model.uploadTotal))
-      }
-      Section("速度曲线（近 60 秒）") {
+      } header: { MaoSectionHeader("当前") }
+      Section {
         if samples.count < 2 {
           Text("连接 sing-box 节点后开始采样")
             .font(.caption).foregroundColor(.secondary)
@@ -73,14 +73,14 @@ struct RealtimeStatsView: View {
           Text("单位 KB/s，绿=下载 橙=上传")
             .font(.caption).foregroundColor(.secondary)
         }
-      }
-      Section("内存") {
+      } header: { MaoSectionHeader("速度曲线（近 60 秒）") }
+      Section {
         LabeledContent("App 占用",
                        value: appMemoryMB >= 0 ? "\(appMemoryMB) MB" : "未知")
         Text("扩展: \(extensionMemoryLine)")
           .font(.system(.caption, design: .monospaced))
           .foregroundColor(.secondary)
-      }
+      } header: { MaoSectionHeader("内存") }
     }
     .navigationTitle("实时统计")
     .task {
@@ -142,7 +142,7 @@ struct TrafficStatsView: View {
           }
         }
       }
-      Section(groupName) {
+      Section {
         if rows.isEmpty {
           Text("暂无数据。连接 sing-box 节点并打开首页停留几秒开始记录，数据保存在本机约 70 天。")
             .font(.caption).foregroundColor(.secondary)
@@ -160,7 +160,7 @@ struct TrafficStatsView: View {
             .font(.caption).foregroundColor(.secondary)
           }
         }
-      }
+      } header: { MaoSectionHeader(groupName) }
       Section {
         Button("清空流量统计", role: .destructive) {
           store.clearTraffic()
@@ -198,7 +198,7 @@ struct EventsView: View {
   }
   var body: some View {
     List {
-      Section("应用事件 (\(store.events.count))") {
+      Section {
         if store.events.isEmpty {
           Text("连接/断开/模式切换等事件会记录在这里")
             .font(.caption).foregroundColor(.secondary)
@@ -207,8 +207,8 @@ struct EventsView: View {
                 id: \.offset) { _, row in
           Text(row).font(.system(.caption, design: .monospaced))
         }
-      }
-      Section("扩展事件") {
+      } header: { MaoSectionHeader("应用事件 (\(store.events.count))") }
+      Section {
         if extensionEvents.isEmpty {
           Text("暂无，点右上刷新拉取扩展日志")
             .font(.caption).foregroundColor(.secondary)
@@ -217,7 +217,7 @@ struct EventsView: View {
                 id: \.offset) { _, row in
           Text(row).font(.system(.caption, design: .monospaced))
         }
-      }
+      } header: { MaoSectionHeader("扩展事件") }
     }
     .navigationTitle("事件")
     .toolbar {
@@ -249,7 +249,7 @@ struct TempRulesView: View {
   }
   var body: some View {
     List {
-      Section("生效中 (\(store.activeTempRules.count))") {
+      Section {
         if store.activeTempRules.isEmpty {
           Text("暂无临时规则").font(.caption).foregroundColor(.secondary)
         }
@@ -266,8 +266,8 @@ struct TempRulesView: View {
           store.tempRules.removeAll { ids.contains($0.id) }
           store.save()
         }
-      }
-      Section("添加") {
+      } header: { MaoSectionHeader("生效中 (\(store.activeTempRules.count))") }
+      Section {
         Picker("类型", selection: $kind) {
           Text("DOMAIN-SUFFIX").tag("DOMAIN-SUFFIX")
           Text("DOMAIN").tag("DOMAIN")
@@ -301,7 +301,7 @@ struct TempRulesView: View {
           value = ""
         }
         .disabled(value.trimmingCharacters(in: .whitespaces).isEmpty)
-      }
+      } header: { MaoSectionHeader("添加") }
       Section {
         Text("临时规则在连接时排在全部规则最前面，优先命中；到期自动失效。添加/删除后重连生效。")
           .font(.caption).foregroundColor(.secondary)
@@ -370,7 +370,7 @@ struct WiFiTimelineView: View {
         Text("网络切换时自动记录；Wi-Fi 名称能读到时一并记下（系统不给时只记接口类型）。")
           .font(.caption).foregroundColor(.secondary)
       }
-      Section("时间轴 (\(store.wifiTimeline.count))") {
+      Section {
         if store.wifiTimeline.isEmpty {
           Text("暂无记录，切换 Wi-Fi/蜂窝后回来看看")
             .font(.caption).foregroundColor(.secondary)
@@ -379,7 +379,7 @@ struct WiFiTimelineView: View {
                 id: \.offset) { _, row in
           Text(row).font(.system(.footnote, design: .monospaced))
         }
-      }
+      } header: { MaoSectionHeader("时间轴 (\(store.wifiTimeline.count))") }
     }
     .navigationTitle("WiFi 时间轴")
     .toolbar {
@@ -397,7 +397,7 @@ struct RouteTableView: View {
   @ObservedObject var store = FeatureStore.shared
   var body: some View {
     List {
-      Section("隧道") {
+      Section {
         LabeledContent("状态", value: model.statusText)
         LabeledContent("出站模式", value: model.mode)
         LabeledContent("当前节点", value: model.selected?.name ?? "无")
@@ -406,8 +406,8 @@ struct RouteTableView: View {
         LabeledContent("tun 地址 v6", value: "fdfe:dcba:9876::1/126")
         LabeledContent("兜底 FINAL",
                        value: model.profile?.final ?? "Proxy")
-      }
-      Section("DNS") {
+      } header: { MaoSectionHeader("隧道") }
+      Section {
         LabeledContent("模式",
                        value: model.profile?.dns?.enhanced_mode
                          ?? "fake-ip")
@@ -417,8 +417,8 @@ struct RouteTableView: View {
         ForEach(model.profile?.dns?.fallback ?? [], id: \.self) {
           LabeledContent("fallback", value: $0)
         }
-      }
-      Section("策略组") {
+      } header: { MaoSectionHeader("DNS") }
+      Section {
         ForEach(model.profile?.groups ?? []) { group in
           HStack {
             Text(group.tag)
@@ -429,8 +429,8 @@ struct RouteTableView: View {
               .foregroundColor(.secondary)
           }
         }
-      }
-      Section("规则 (\(model.profile?.rules?.count ?? 0))") {
+      } header: { MaoSectionHeader("策略组") }
+      Section {
         ForEach(Array((model.profile?.rules ?? []).enumerated()),
                 id: \.offset) { _, rule in
           HStack {
@@ -443,7 +443,7 @@ struct RouteTableView: View {
         }
         Text("CN 域名/IP 另有内置 geosite-cn/geoip-cn 直连规则集。")
           .font(.caption).foregroundColor(.secondary)
-      }
+      } header: { MaoSectionHeader("规则 (\(model.profile?.rules?.count ?? 0))") }
     }
     .navigationTitle("路由表")
   }
@@ -463,12 +463,12 @@ struct CloudNotifyView: View {
   @State private var authStatus = "未查询"
   var body: some View {
     List {
-      Section("通知权限") {
+      Section {
         LabeledContent("状态", value: authStatus)
         Button("请求通知权限") { requestAuth() }
         Button("发一条本地通知") { postLocal(title: title, body: bodyText) }
-      }
-      Section("云通知（iCloud 同步）") {
+      } header: { MaoSectionHeader("通知权限") }
+      Section {
         TextField("标题", text: $title)
         TextField("内容", text: $bodyText)
         Button("发送到我的其他设备") { sendCloud() }
@@ -476,7 +476,7 @@ struct CloudNotifyView: View {
         Button("检查云端新通知") { checkCloud(manual: true) }
         Text("走 iCloud 键值同步，同一 Apple ID 的设备打开 mao 时收到并弹出本地通知；没有自建推送服务器，不是即时推送。")
           .font(.caption).foregroundColor(.secondary)
-      }
+      } header: { MaoSectionHeader("云通知（iCloud 同步）") }
       if !message.isEmpty {
         Section { Text(message).font(.caption) }
       }
@@ -572,7 +572,7 @@ struct IPerfView: View {
   @State private var result = ""
   var body: some View {
     List {
-      Section("目标") {
+      Section {
         TextField("主机 IP 或域名", text: $host)
           .autocapitalization(.none)
           .font(.system(.footnote, design: .monospaced))
@@ -590,12 +590,12 @@ struct IPerfView: View {
         .pickerStyle(.segmented)
         Button(running ? "测试中…" : "开始测试") { run() }
           .disabled(running || host.isEmpty)
-      }
+      } header: { MaoSectionHeader("目标") }
       if !result.isEmpty {
-        Section("结果") {
+        Section {
           Text(result).font(.system(.footnote, design: .monospaced))
             .textSelection(.enabled)
-        }
+        } header: { MaoSectionHeader("结果") }
       }
       Section {
         Text("对目标端口做原始 TCP 批量传输测吞吐，不是 iperf3 协议握手。服务端可用 nc -l 端口（上行）或持续发送数据的服务（下行）。经隧道时测的是节点链路。")

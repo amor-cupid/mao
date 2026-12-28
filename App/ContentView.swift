@@ -2,6 +2,21 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 分组标题: small, regular weight, never uppercased. The system
+/// List/Form header (semibold, ALL-CAPS for latin) read ugly on
+/// titles like default-nameserver（引导解析）(真机反馈 2026-12-28).
+struct MaoSectionHeader: View {
+  let title: String
+  init(_ title: String) { self.title = title }
+  var body: some View {
+    Text(title)
+      .font(.footnote)
+      .fontWeight(.regular)
+      .foregroundColor(.secondary)
+      .textCase(nil)
+  }
+}
+
 /// Stash-style shell: 首页 / 策略组 / 工具 / 设置。覆写/改写/
 /// MitM/脚本均为真实功能页 (Features.swift)，不放占位入口。
 struct ContentView: View {
@@ -547,18 +562,18 @@ private struct MeshView: View {
         LabeledContent("当前节点", value: model.selected?.name ?? "无")
       }
       if !manual.isEmpty {
-        Section("手动节点") {
+        Section {
           ForEach(manual) { node in
             Button { model.select(node) } label: { meshRow(node) }
           }
-        }
+        } header: { MaoSectionHeader("手动节点") }
       }
       if !profileNodes.isEmpty {
-        Section("配置节点") {
+        Section {
           ForEach(profileNodes) { node in
             Button { model.selectProfileNode(node) } label: { meshRow(node) }
           }
-        }
+        } header: { MaoSectionHeader("配置节点") }
       }
       if manual.isEmpty, profileNodes.isEmpty {
         Section {
@@ -566,7 +581,7 @@ private struct MeshView: View {
             .font(.caption).foregroundColor(.secondary)
         }
       }
-      Section("加入 mesh") {
+      Section {
         TextEditor(text: $pasted)
           .font(.system(.footnote, design: .monospaced))
           .frame(minHeight: 70)
@@ -578,7 +593,7 @@ private struct MeshView: View {
         if let error = model.error {
           Text(error).font(.caption).foregroundColor(.red)
         }
-      }
+      } header: { MaoSectionHeader("加入 mesh") }
     }
     .navigationTitle("tsubasa mesh")
   }
@@ -636,7 +651,7 @@ private struct GroupsView: View {
     NavigationView {
       List {
         if let groups = model.profile?.groups, !groups.isEmpty {
-          Section("策略组") {
+          Section {
             ForEach(groups) { group in
               NavigationLink(destination: GroupDetailView(model: model, groupTag: group.tag)) {
                 HStack(spacing: 12) {
@@ -657,18 +672,18 @@ private struct GroupsView: View {
               }
               .listRowBackground(Color.secondary.opacity(0.12))
             }
-          }
+          } header: { MaoSectionHeader("策略组") }
         }
         if !model.profileNodes.isEmpty {
-          Section("配置节点") {
+          Section {
             ForEach(Array(model.profileNodes.enumerated()), id: \.element.id) { idx, node in
               Button { model.selectProfileNode(node) } label: {
                 nodeRow(node, tag: model.profileNodeTags[idx])
               }
             }
-          }
+          } header: { MaoSectionHeader("配置节点") }
         }
-        Section("手动节点") {
+        Section {
           ForEach(model.nodes) { node in
             Button { model.select(node) } label: { nodeRow(node, tag: nil) }
           }
@@ -677,7 +692,7 @@ private struct GroupsView: View {
             Text("点右上 + 粘贴链接添加（tsubasa / Hy2 / AnyTLS / Reality）")
               .font(.caption).foregroundColor(.secondary)
           }
-        }
+        } header: { MaoSectionHeader("手动节点") }
       }
       .navigationTitle("策略组")
       .toolbar {
@@ -827,7 +842,7 @@ private struct GroupDetailView: View {
             memberRow(group: group, member: member)
           }
         } header: {
-          Text(group.type == "urltest" ? "自动测速，引擎选最快" : "点选成员，重连生效")
+          MaoSectionHeader(group.type == "urltest" ? "自动测速，引擎选最快" : "点选成员，重连生效")
         } footer: {
           Text(model.delayStatus.isEmpty
             ? "未连接时直连测 TCP 握手；连接 sing-box 后测真实延迟。"
@@ -906,7 +921,7 @@ private struct ToolsView: View {
   var body: some View {
     NavigationView {
       List {
-        Section("捕获") {
+        Section {
           NavigationLink(destination: CaptureRequestsView()) {
             ToolRow(title: "最近请求", icon: "clock.arrow.circlepath",
                     color: .orange)
@@ -922,8 +937,8 @@ private struct ToolsView: View {
           NavigationLink(destination: CaptureSettingsView()) {
             ToolRow(title: "捕获设置", icon: "dot.scope", color: .gray)
           }
-        }
-        Section("统计") {
+        } header: { MaoSectionHeader("捕获") }
+        Section {
           NavigationLink(destination: RealtimeStatsView(model: model)) {
             ToolRow(title: "实时统计", icon: "waveform.path.ecg",
                     color: .green)
@@ -942,8 +957,8 @@ private struct ToolsView: View {
             ToolRow(title: "iPerf 测试", icon: "speedometer",
                     color: .purple)
           }
-        }
-        Section("诊断") {
+        } header: { MaoSectionHeader("统计") }
+        Section {
           NavigationLink(destination: DNSLookupView()) {
             ToolRow(title: "DNS 结果", icon: "list.clipboard",
                     color: .green)
@@ -964,8 +979,8 @@ private struct ToolsView: View {
             ToolRow(title: "日志簿", icon: "doc.text.magnifyingglass",
                     color: .blue)
           }
-        }
-        Section("规则") {
+        } header: { MaoSectionHeader("诊断") }
+        Section {
           NavigationLink(destination: TempRulesView(model: model)) {
             ToolRow(title: "临时规则", icon: "timer", color: .orange)
           }
@@ -977,8 +992,8 @@ private struct ToolsView: View {
             ToolRow(title: "GeoSite 浏览器",
                     icon: "magnifyingglass.circle.fill", color: .blue)
           }
-        }
-        Section("其他") {
+        } header: { MaoSectionHeader("规则") }
+        Section {
           NavigationLink(destination: RemoteControllerView()) {
             ToolRow(title: "远程控制器",
                     icon: "antenna.radiowaves.left.and.right",
@@ -998,7 +1013,7 @@ private struct ToolsView: View {
             ToolRow(title: "系统信息", icon: "info.circle.fill",
                     color: .cyan)
           }
-        }
+        } header: { MaoSectionHeader("其他") }
       }
       .navigationTitle("工具")
     }
@@ -1015,19 +1030,19 @@ private struct DNSLookupView: View {
   @State private var busy = false
   var body: some View {
     Form {
-      Section("域名") {
+      Section {
         TextField("域名", text: $domain)
           .autocapitalization(.none)
           .keyboardType(.URL)
         Button(busy ? "查询中…" : "查询（DoH）") { lookup() }
           .disabled(busy || domain.isEmpty)
-      }
+      } header: { MaoSectionHeader("域名") }
       if !result.isEmpty {
-        Section("结果") {
+        Section {
           Text(result)
             .font(.system(.caption, design: .monospaced))
             .textSelection(.enabled)
-        }
+        } header: { MaoSectionHeader("结果") }
       }
     }
     .navigationTitle("DNS 结果")
@@ -1078,19 +1093,19 @@ private struct SystemInfoView: View {
   }
   var body: some View {
     List {
-      Section("设备") {
+      Section {
         LabeledContent("机型", value: deviceModel)
         LabeledContent("系统", value: "iOS \(UIDevice.current.systemVersion)")
         LabeledContent("应用", value: "mao")
-      }
-      Section("隧道") {
+      } header: { MaoSectionHeader("设备") }
+      Section {
         LabeledContent("状态", value: model.statusText)
         LabeledContent("模式", value: modeName(model.mode))
         LabeledContent("当前节点", value: model.selected?.name ?? "无")
         LabeledContent("手动节点", value: "\(model.nodes.count)")
         LabeledContent("配置节点", value: "\(model.profileNodes.count)")
         LabeledContent("连接数", value: "\(model.connectionCount)")
-      }
+      } header: { MaoSectionHeader("隧道") }
     }
     .navigationTitle("系统信息")
   }
@@ -1216,7 +1231,7 @@ private struct OnDemandView: View {
       } footer: {
         Text("保持运行：断开后系统自动重连，休眠不断开。按需连接：按下面网络条件自动连接。")
       }
-      Section("Wi-Fi") {
+      Section {
         Toggle("Wi-Fi 启用", isOn: Binding(
           get: { model.onDemandWiFi },
           set: { model.onDemandWiFi = $0; model.updateOnDemand() }))
@@ -1244,12 +1259,12 @@ private struct OnDemandView: View {
           }
           .disabled(newSSID.trimmingCharacters(in: .whitespaces).isEmpty)
         }
-      }
-      Section("蜂窝") {
+      } header: { MaoSectionHeader("Wi-Fi") }
+      Section {
         Toggle("蜂窝启用", isOn: Binding(
           get: { model.onDemandCellular },
           set: { model.onDemandCellular = $0; model.updateOnDemand() }))
-      }
+      } header: { MaoSectionHeader("蜂窝") }
     }
     .navigationTitle("按需连接")
   }
@@ -1263,7 +1278,7 @@ private struct SettingsView: View {
   var body: some View {
     NavigationView {
       List {
-        Section("配置文件") {
+        Section {
           NavigationLink(destination: ConfigView(model: model)) {
             ToolRow(title: "配置文件编辑", icon: "doc.fill", color: .green)
           }
@@ -1276,8 +1291,8 @@ private struct SettingsView: View {
           NavigationLink(destination: ResourcesView(model: model)) {
             ToolRow(title: "远程资源 / 订阅", icon: "cloud.fill", color: .orange)
           }
-        }
-        Section("功能") {
+        } header: { MaoSectionHeader("配置文件") }
+        Section {
           NavigationLink(destination: OverridesView()) {
             ToolRow(title: "覆写", icon: "star.fill", color: .purple)
           }
@@ -1290,16 +1305,16 @@ private struct SettingsView: View {
           NavigationLink(destination: ScriptsView()) {
             ToolRow(title: "脚本", icon: "function", color: .blue)
           }
-        }
-        Section("外观") {
+        } header: { MaoSectionHeader("功能") }
+        Section {
           Picker("主题", selection: $theme) {
             Label("跟随系统", systemImage: "circle.lefthalf.filled").tag("system")
             Label("白天", systemImage: "sun.max.fill").tag("light")
             Label("黑夜", systemImage: "moon.fill").tag("dark")
           }
           .pickerStyle(.segmented)
-        }
-        Section("隧道") {
+        } header: { MaoSectionHeader("外观") }
+        Section {
           LabeledContent("连接", value: model.statusText)
           Picker("模式", selection: Binding(
             get: { model.mode },
@@ -1318,8 +1333,8 @@ private struct SettingsView: View {
                 .font(.caption).foregroundColor(.secondary)
             }
           }
-        }
-        Section("网络") {
+        } header: { MaoSectionHeader("隧道") }
+        Section {
           NavigationLink(destination: NetworkSettingsView(model: model)) {
             ToolRow(title: "网络设置", icon: "antenna.radiowaves.left.and.right", color: .indigo)
           }
@@ -1338,28 +1353,28 @@ private struct SettingsView: View {
           Toggle("国内域名直连解析", isOn: Binding(
             get: { model.profile?.dns?.cn_direct ?? true },
             set: { model.setCNDirect($0) }))
-        }
-        Section("外部访问") {
+        } header: { MaoSectionHeader("网络") }
+        Section {
           Toggle("局域网代理/API（7890/9090）", isOn: Binding(
             get: { model.externalAccess },
             set: { model.setExternalAccess($0) }))
           Text("开启后局域网设备可用本机 IP:7890 做代理，9090 为 clash API。重连生效。")
             .font(.caption).foregroundColor(.secondary)
-        }
-        Section("资源") {
+        } header: { MaoSectionHeader("外部访问") }
+        Section {
           TextField("订阅链接 https://…", text: $model.subscriptionURL)
             .autocapitalization(.none)
             .font(.footnote)
           Button("更新订阅") { Task { await model.updateSubscription() } }
           Text("规则集 geosite-cn / geoip-cn 内置本地；远程规则集经代理下载更新。")
             .font(.caption).foregroundColor(.secondary)
-        }
-        Section("关于") {
+        } header: { MaoSectionHeader("资源") }
+        Section {
           LabeledContent("应用", value: "mao")
           LabeledContent("引擎", value: "tsubasa + sing-box")
           Text("个人自用。tsubasa/yamabiko 为 PolyForm Noncommercial，sing-box 为 GPL-3.0。")
             .font(.caption).foregroundColor(.secondary)
-        }
+        } header: { MaoSectionHeader("关于") }
       }
       .navigationTitle("设置")
     }
@@ -1378,7 +1393,7 @@ private struct SyncView: View {
   @State private var message = ""
   var body: some View {
     List {
-      Section("iCloud 同步") {
+      Section {
         Button("上传当前配置到 iCloud") {
           let store = NSUbiquitousKeyValueStore.default
           store.set(model.yamlText, forKey: "mao.profile")
@@ -1397,10 +1412,10 @@ private struct SyncView: View {
         }
         Text("走 iCloud 键值存储，同一 Apple ID 设备间同步。")
           .font(.caption).foregroundColor(.secondary)
-      }
-      Section("文件导出") {
+      } header: { MaoSectionHeader("iCloud 同步") }
+      Section {
         ShareLink(item: model.yamlText) { Text("导出当前配置（YAML）") }
-      }
+      } header: { MaoSectionHeader("文件导出") }
       if !message.isEmpty {
         Section { Text(message).font(.caption) }
       }

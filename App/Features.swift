@@ -540,7 +540,7 @@ struct OverridesView: View {
           .font(.caption).foregroundColor(.secondary)
         if !message.isEmpty { Text(message).font(.caption) }
       }
-      Section("已启用 (\(store.overrides.filter(\.enabled).count)) / 共 \(store.overrides.count)") {
+      Section {
         ForEach(store.overrides.filter {
           search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
         }) { module in
@@ -563,7 +563,7 @@ struct OverridesView: View {
           .onTapGesture { editing = module }
         }
         .onDelete { store.overrides.remove(atOffsets: $0); store.save() }
-      }
+      } header: { MaoSectionHeader("已启用 (\(store.overrides.filter(\.enabled).count)) / 共 \(store.overrides.count)") }
     }
     .searchable(text: $search, prompt: "搜索覆写")
     .navigationTitle("覆写")
@@ -601,11 +601,11 @@ private struct OverrideEditor: View {
             Task { message = await FeatureStore.shared.updateOverride(module) }
           }
         }
-        Section("片段 JSON") {
+        Section {
           TextEditor(text: $module.body)
             .font(.system(.footnote, design: .monospaced))
             .frame(minHeight: 160)
-        }
+        } header: { MaoSectionHeader("片段 JSON") }
         if !message.isEmpty { Text(message).font(.caption) }
       }
       .navigationTitle("覆写模块")
@@ -635,7 +635,7 @@ struct RewritesView: View {
           .font(.caption).foregroundColor(.secondary)
       }
       ForEach(focusKinds ?? ["url", "header", "body", "mock"], id: \.self) { kind in
-        Section(kindName(kind)) {
+        Section {
           ForEach(store.rewrites.filter { $0.type == kind }) { item in
             HStack {
               VStack(alignment: .leading) {
@@ -663,9 +663,9 @@ struct RewritesView: View {
           Button("添加\(kindName(kind))") {
             var item = RewriteItem(); item.type = kind; editing = item
           }
-        }
+        } header: { MaoSectionHeader(kindName(kind)) }
       }
-      Section("测试台") { RewriteTester() }
+      Section { RewriteTester() } header: { MaoSectionHeader("测试台") }
     }
     .navigationTitle("HTTP 改写")
     .sheet(item: $editing) { item in
@@ -715,7 +715,7 @@ private struct RewriteEditor: View {
         }
         if item.type == "mock" {
           Stepper("状态码 \(String(item.status))", value: $item.status, in: 100...599)
-          Section("响应正文") { TextEditor(text: $item.body).frame(minHeight: 100) }
+          Section { TextEditor(text: $item.body).frame(minHeight: 100) } header: { MaoSectionHeader("响应正文") }
         }
       }
       .navigationTitle("改写规则")
@@ -780,7 +780,7 @@ struct MitMView: View {
   }
 
   private var caSection: some View {
-      Section("CA 证书") {
+      Section {
         if store.caCertPEM.isEmpty {
           Button("生成 CA 证书") { message = store.generateCA() }
         } else {
@@ -792,12 +792,12 @@ struct MitMView: View {
           Button("重新生成", role: .destructive) { message = store.generateCA() }
         }
         if !message.isEmpty { Text(message).font(.caption) }
-      }
+      } header: { MaoSectionHeader("CA 证书") }
       .disabled(!masterOn)
   }
 
   private var hostsSection: some View {
-      Section("MitM 主机名") {
+      Section {
         ForEach(store.mitmHosts, id: \.self) { Text($0) }
           .onDelete { store.mitmHosts.remove(atOffsets: $0); store.save() }
         HStack {
@@ -809,7 +809,7 @@ struct MitMView: View {
             }
           }
         }
-      }
+      } header: { MaoSectionHeader("MitM 主机名") }
       .disabled(!masterOn)
   }
 }
@@ -831,7 +831,7 @@ struct ScriptsView: View {
           .font(.caption).foregroundColor(.secondary)
       }
       ForEach(["panel", "cron", "rewrite"], id: \.self) { kind in
-        Section(kindName(kind)) {
+        Section {
           ForEach(store.scripts.filter { $0.kind == kind }) { script in
             VStack(alignment: .leading, spacing: 4) {
               HStack {
@@ -865,7 +865,7 @@ struct ScriptsView: View {
           Button("添加\(kindName(kind))") {
             var item = ScriptItem(name: "新脚本"); item.kind = kind; editing = item
           }
-        }
+        } header: { MaoSectionHeader(kindName(kind)) }
       }
     }
     .navigationTitle("脚本")
@@ -912,7 +912,7 @@ private struct ScriptEditor: View {
           Stepper("间隔 \(String(script.intervalMinutes)) 分钟",
                   value: $script.intervalMinutes, in: 1...1440)
         }
-        Section("载入") {
+        Section {
           HStack {
             TextField("远程脚本 URL", text: $loadURL)
               .autocapitalization(.none)
@@ -924,13 +924,13 @@ private struct ScriptEditor: View {
           if !message.isEmpty {
             Text(message).font(.caption).foregroundColor(.secondary)
           }
-        }
-        Section("代码") {
+        } header: { MaoSectionHeader("载入") }
+        Section {
           TextEditor(text: $script.code)
             .font(.system(.footnote, design: .monospaced))
             .frame(minHeight: 200)
-        }
-        Section("执行") {
+        } header: { MaoSectionHeader("代码") }
+        Section {
           Button("运行脚本") {
             output = ScriptRunner.run(
               code: script.code, requestURL: "", responseBody: "")
@@ -941,7 +941,7 @@ private struct ScriptEditor: View {
               .textSelection(.enabled)
           }
           ShareLink(item: script.code) { Text("导出脚本") }
-        }
+        } header: { MaoSectionHeader("执行") }
       }
       .navigationTitle("脚本编辑器")
       .toolbar {
@@ -1001,11 +1001,11 @@ struct ConnectionsView: View {
           Text(message).font(.caption).foregroundColor(.secondary)
         }
       }
-      Section("活动连接 (\(rows.count))") {
+      Section {
         ForEach(rows, id: \.self) {
           Text($0).font(.system(.caption, design: .monospaced))
         }
-      }
+      } header: { MaoSectionHeader("活动连接 (\(rows.count))") }
     }
     .navigationTitle("数据包会话")
     .task { await refresh() }
@@ -1031,7 +1031,7 @@ struct CaptureRequestsView: View {
         Text("开启后首页每 5 秒记录活动连接（主机、链路、上下行字节），长连接只记一次。")
           .font(.caption).foregroundColor(.secondary)
       }
-      Section("最近请求 (\(store.capturedRequests.count))") {
+      Section {
         if store.capturedRequests.isEmpty {
           Text(store.captureOn
             ? "暂无记录，连接 sing-box 节点后等几秒"
@@ -1043,7 +1043,7 @@ struct CaptureRequestsView: View {
           Text(row).font(.system(.caption, design: .monospaced))
             .textSelection(.enabled)
         }
-      }
+      } header: { MaoSectionHeader("最近请求 (\(store.capturedRequests.count))") }
     }
     .navigationTitle("最近请求")
     .toolbar {
@@ -1092,15 +1092,15 @@ struct DiagnosticsView: View {
   @State private var busy = false
   var body: some View {
     Form {
-      Section("目标") {
+      Section {
         TextField("域名或 IP", text: $host).autocapitalization(.none)
         Button(busy ? "诊断中…" : "开始诊断") { run() }.disabled(busy)
-      }
+      } header: { MaoSectionHeader("目标") }
       if !output.isEmpty {
-        Section("结果") {
+        Section {
           Text(output).font(.system(.caption, design: .monospaced))
             .textSelection(.enabled)
-        }
+        } header: { MaoSectionHeader("结果") }
       }
     }
     .navigationTitle("网络诊断")
@@ -1184,12 +1184,12 @@ struct GeoSiteView: View {
   @State private var result = ""
   var body: some View {
     Form {
-      Section("域名") {
+      Section {
         TextField("www.example.com", text: $domain).autocapitalization(.none)
         Button("查规则命中") { check() }.disabled(domain.isEmpty)
-      }
+      } header: { MaoSectionHeader("域名") }
       if !result.isEmpty {
-        Section("结果") { Text(result).font(.system(.caption, design: .monospaced)) }
+        Section { Text(result).font(.system(.caption, design: .monospaced)) } header: { MaoSectionHeader("结果") }
       }
       Section {
         Text("按当前配置的 rules 顺序匹配，CN 域名走 geosite-cn/geoip-cn 直连（规则集在核心内）。")
@@ -1301,7 +1301,7 @@ struct ResourcesView: View {
   @State private var message = ""
   var body: some View {
     List {
-      Section("添加订阅/远程资源") {
+      Section {
         TextField("名称", text: $name)
         TextField("https://…", text: $url).autocapitalization(.none)
         Button("添加") {
@@ -1310,8 +1310,8 @@ struct ResourcesView: View {
             name: name.isEmpty ? (URL(string: url)?.host ?? "资源") : name, url: url))
           store.save(); name = ""; url = ""
         }
-      }
-      Section("资源") {
+      } header: { MaoSectionHeader("添加订阅/远程资源") }
+      Section {
         ForEach(store.resources) { item in
           VStack(alignment: .leading, spacing: 4) {
             Text(item.name)
@@ -1325,7 +1325,7 @@ struct ResourcesView: View {
           }
         }
         .onDelete { store.resources.remove(atOffsets: $0); store.save() }
-      }
+      } header: { MaoSectionHeader("资源") }
       if !message.isEmpty {
         Section { Text(message).font(.caption) }
       }
@@ -1346,27 +1346,27 @@ struct RemoteControllerView: View {
   @State private var output = ""
   var body: some View {
     Form {
-      Section("clash API 地址") {
+      Section {
         TextField("http://127.0.0.1:9090", text: $base)
           .autocapitalization(.none)
           .font(.system(.footnote, design: .monospaced))
         SecureField("secret（可选）", text: $secret)
         Text("本机引擎开外部访问后，局域网其他设备也能用本机 IP:9090 控制。")
           .font(.caption).foregroundColor(.secondary)
-      }
-      Section("查询") {
+      } header: { MaoSectionHeader("clash API 地址") }
+      Section {
         Button("查版本") { Task { await fetch("/version") } }
         Button("查策略组") { Task { await fetch("/proxies") } }
         Button("查连接") { Task { await fetch("/connections") } }
         Button("查配置") { Task { await fetch("/configs") } }
-      }
-      Section("切换节点") {
+      } header: { MaoSectionHeader("查询") }
+      Section {
         TextField("策略组", text: $group).autocapitalization(.none)
         TextField("成员节点名", text: $member).autocapitalization(.none)
         Button("切换") { Task { await switchMember() } }
           .disabled(group.isEmpty || member.isEmpty)
-      }
-      Section("模式") {
+      } header: { MaoSectionHeader("切换节点") }
+      Section {
         HStack {
           Button("规则") { Task { await setMode("rule") } }
           Spacer()
@@ -1377,12 +1377,12 @@ struct RemoteControllerView: View {
         Button("断开全部连接", role: .destructive) {
           Task { await send("/connections", method: "DELETE", body: nil) }
         }
-      }
+      } header: { MaoSectionHeader("模式") }
       if !output.isEmpty {
-        Section("响应") {
+        Section {
           Text(output).font(.system(.caption, design: .monospaced))
             .textSelection(.enabled)
-        }
+        } header: { MaoSectionHeader("响应") }
       }
     }
     .navigationTitle("远程控制器")
