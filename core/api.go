@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"runtime/debug"
 
 	"github.com/AFK-in-RL/yamabiko/mobile"
 )
@@ -83,7 +84,13 @@ func PrimeKeys(keys string) error { return mobile.PrimeKeys(keys) }
 // SetMemoryLimit tells the Go runtime to keep within the given megabytes.
 // Called by the extension for whichever engine it starts; both engines
 // share this runtime.
-func SetMemoryLimit(megabytes int) { mobile.SetMemoryLimit(megabytes) }
+func SetMemoryLimit(megabytes int) {
+	mobile.SetMemoryLimit(megabytes)
+	// Collect at half the usual heap growth: the extension jetsam
+	// budget (~50 MB) counts native + Go together, and a lazy GC
+	// lets the heap peak well past the soft limit between cycles.
+	debug.SetGCPercent(50)
+}
 
 // Logs returns the tsubasa core log tail.
 func Logs() string { return mobile.Logs() }

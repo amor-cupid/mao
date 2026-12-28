@@ -27,7 +27,8 @@ func TestDefaultProfileBuilds(t *testing.T) {
 	for _, want := range []string{
 		`"tag": "Proxy"`, `"type": "selector"`, `"type": "urltest"`,
 		`"type": "fakeip"`, `"198.18.0.0/15"`, `"dns-remote"`, `"dns-local"`,
-		`"geosite-cn"`, `"geoip-cn"`, `"hijack-dns"`, `"store_fakeip": true`,
+		`"geosite-cn"`, `"geoip-cn"`, `"hijack-dns"`, `"store_fakeip": false`,
+		`"level": "warn"`,
 		`"tag": "hy2-node"`, `"tag": "reality-node"`,
 	} {
 		if !strings.Contains(cfg, want) {

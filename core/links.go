@@ -214,7 +214,9 @@ func (n *Node) SingBoxConfig() (string, error) {
 		return "", err
 	}
 	cfg := map[string]any{
-		"log": map[string]any{"level": "info", "timestamp": true},
+		// warn: info logs every connection into the extension;
+		// see profile.go (jetsam under a minute, 2026-12-28).
+		"log": map[string]any{"level": "warn", "timestamp": true},
 		"dns": map[string]any{
 			"servers": []any{
 				map[string]any{"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy"},

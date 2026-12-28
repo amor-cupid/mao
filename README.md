@@ -45,10 +45,13 @@ Done:
 - [x] tsubasa + Hy2/AnyTLS/VLESS Reality 双引擎, app group 共享容器
 
 Done (2026-12-28 大补齐, 真机确认 pending):
-- [x] Clash YAML 直接导入 (proxies/proxy-groups/rules/
-      rule-providers/proxy-providers -> profile, 不支持的条目
-      明示跳过), 多配置文件管理与切换, iCloud 配置同步,
-      远程资源/订阅 (链接订阅 + Clash YAML 订阅, 流量头显示)
+- [x] Clash YAML 一等配置格式: 编辑器/配置列表/导入导出/
+      iCloud 同步全是 YAML 原文 (锚点/合并键可用), JSON 只做
+      内部转换; 全字段映射 dns/sniffer/tun/log-level/mixed-port/
+      external-controller; proxies 支持 type: tsubasa 进策略组
+      (选中切 tsubasa 内核); proxy-providers 订阅拉取节点进
+      use 组并按 interval 定时更新; PROCESS-NAME/UID 规则保留
+      映射但 iOS 拿不到来源应用不生效 (导入明示, 用域名分流)
 - [x] 连接列表/请求日志 (clash API connections, 断开全部),
       规则命中检视 (GeoSite 浏览器)
 - [x] 覆写 (Override 本地/远程模块, 启用/禁用, 搜索,

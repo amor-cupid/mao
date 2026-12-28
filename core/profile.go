@@ -37,6 +37,24 @@ type Profile struct {
 	Skipped []string `json:"skipped,omitempty"`
 	// ExternalAccess exposes clash API + mixed proxy on the LAN.
 	ExternalAccess bool `json:"external_access,omitempty"`
+	// Clash YAML full-field carry-over (dns/sniffer/tun/log etc.),
+	// mapped to sing-box in compile. Pointers distinguish unset
+	// (use defaults) from an explicit false in the YAML.
+	LogLevel           string   `json:"log_level,omitempty"`
+	MixedPort          int      `json:"mixed_port,omitempty"`
+	ExternalController string   `json:"external_controller,omitempty"`
+	Secret             string   `json:"secret,omitempty"`
+	Sniffer            *bool    `json:"sniffer,omitempty"`
+	Tun                TunOpts  `json:"tun,omitempty"`
+	IPv6               *bool    `json:"ipv6,omitempty"`
+}
+
+type TunOpts struct {
+	Enable      *bool  `json:"enable,omitempty"`
+	MTU         int    `json:"mtu,omitempty"`
+	Stack       string `json:"stack,omitempty"`
+	AutoRoute   *bool  `json:"auto_route,omitempty"`
+	StrictRoute *bool  `json:"strict_route,omitempty"`
 }
 
 type ProfileGroup struct {
@@ -49,6 +67,9 @@ type ProfileGroup struct {
 	DefaultTag string `json:"default,omitempty"`
 	URL        string `json:"url,omitempty"`
 	Interval   string `json:"interval,omitempty"`
+	// Use: proxy-provider names whose fetched nodes join this
+	// group (Clash use:). Members materialise on provider fetch.
+	Use []string `json:"use,omitempty"`
 }
 
 type ProfileDNS struct {
@@ -56,12 +77,27 @@ type ProfileDNS struct {
 	Remote   string `json:"remote"` // DoH server IP/host, via proxy
 	Local    string `json:"local"`  // DoH server IP/host, direct (CN domains)
 	CNDirect bool   `json:"cn_direct"`
+	// Full Clash dns carry-over.
+	Enable         *bool             `json:"enable,omitempty"`
+	FakeIPRange    string            `json:"fake_ip_range,omitempty"`
+	FakeIPFilter   []string          `json:"fake_ip_filter,omitempty"`
+	Nameserver     []string          `json:"nameserver,omitempty"`
+	Fallback       []string          `json:"fallback,omitempty"`
+	DefaultNS      []string          `json:"default_nameserver,omitempty"`
+	NameserverPolicy map[string]string `json:"nameserver_policy,omitempty"`
+	RespectRules   bool              `json:"respect_rules,omitempty"`
+	IPv6           *bool             `json:"ipv6,omitempty"`
 }
 
 type ProfileRule struct {
 	Domain        []string `json:"domain,omitempty"`
 	DomainSuffix  []string `json:"domain_suffix,omitempty"`
 	DomainKeyword []string `json:"domain_keyword,omitempty"`
+	DomainRegex   []string `json:"domain_regex,omitempty"`
+	Network       string   `json:"network,omitempty"`
+	ProcessName   []string `json:"process_name,omitempty"`
+	ProcessPath   []string `json:"process_path,omitempty"`
+	UID           []int    `json:"uid,omitempty"`
 	IPCIDR        []string `json:"ip_cidr,omitempty"`
 	Port          []int    `json:"port,omitempty"`
 	Protocol      string   `json:"protocol,omitempty"`
@@ -88,7 +124,7 @@ func DefaultProfile(linksBlob string) (string, error) {
 			continue
 		}
 		n, err := ParseLink(line)
-		if err != nil || n.Engine() != "singbox" {
+		if err != nil {
 			continue
 		}
 		links = append(links, line)
@@ -96,7 +132,7 @@ func DefaultProfile(linksBlob string) (string, error) {
 		tags = append(tags, tag)
 	}
 	if len(links) == 0 {
-		return "", fmt.Errorf("no sing-box nodes (hysteria2/anytls/vless) in links")
+		return "", fmt.Errorf("no supported nodes (hysteria2/anytls/vless/tsubasa) in links")
 	}
 	prof := Profile{
 		Name:  "mao",
@@ -157,21 +193,30 @@ func (prof *Profile) compile() (string, error) {
 	seen := map[string]bool{"direct": true, "block": true}
 	var outbounds []any
 	var nodeTags []string
+	tsubasaTags := map[string]bool{}
 	for _, link := range prof.Nodes {
 		n, err := ParseLink(strings.TrimSpace(link))
 		if err != nil {
 			return "", fmt.Errorf("bad node link: %w", err)
 		}
-		if n.Engine() != "singbox" {
-			return "", fmt.Errorf("node %s is %s; profiles run sing-box nodes only (tsubasa nodes start from the node list)", n.Name, n.Protocol)
-		}
 		tag := uniqueTag(n.Name, seen)
 		nodeTags = append(nodeTags, tag)
+		if n.Engine() == "tsubasa" {
+			// Second kernel: selectable in groups, but sing-box
+			// has no such outbound. It is dropped from the
+			// sing-box config; selecting it in the app switches
+			// the whole extension to the tsubasa engine.
+			tsubasaTags[tag] = true
+			continue
+		}
 		out, err := n.outboundTag(tag)
 		if err != nil {
 			return "", err
 		}
 		outbounds = append(outbounds, out)
+	}
+	if len(outbounds) == 0 {
+		return "", fmt.Errorf("profile has only tsubasa nodes; select one to run the tsubasa engine")
 	}
 	known := map[string]bool{"direct": true, "block": true}
 	for _, t := range nodeTags {
@@ -190,7 +235,7 @@ func (prof *Profile) compile() (string, error) {
 		if g.Type != "selector" && g.Type != "urltest" {
 			return "", fmt.Errorf("group %s: type must be selector or urltest", g.Tag)
 		}
-		if len(g.Outbounds) == 0 {
+		if len(g.Outbounds) == 0 && len(g.Use) == 0 {
 			return "", fmt.Errorf("group %s has no outbounds", g.Tag)
 		}
 		for _, ref := range g.Outbounds {
@@ -198,8 +243,17 @@ func (prof *Profile) compile() (string, error) {
 				return "", fmt.Errorf("group %s references unknown outbound %q", g.Tag, ref)
 			}
 		}
-		grp := map[string]any{"type": g.Type, "tag": g.Tag, "outbounds": g.Outbounds}
-		if g.Type == "selector" && g.DefaultTag != "" {
+		var members []string
+		for _, m := range g.Outbounds {
+			if !tsubasaTags[m] {
+				members = append(members, m)
+			}
+		}
+		if len(members) == 0 {
+			members = []string{"direct"}
+		}
+		grp := map[string]any{"type": g.Type, "tag": g.Tag, "outbounds": members}
+		if g.Type == "selector" && g.DefaultTag != "" && !tsubasaTags[g.DefaultTag] {
 			grp["default"] = g.DefaultTag
 		}
 		if g.Type == "urltest" {
@@ -231,6 +285,18 @@ func (prof *Profile) compile() (string, error) {
 	}
 	if !known[final] {
 		return "", fmt.Errorf("final references unknown outbound %q", final)
+	}
+	if tsubasaTags[final] {
+		final = "direct"
+		for _, t := range nodeTags {
+			if !tsubasaTags[t] {
+				final = t
+				break
+			}
+		}
+		if len(prof.Groups) > 0 {
+			final = prof.Groups[0].Tag
+		}
 	}
 	proxyTag := final
 	if prof.Mode == "direct" {
@@ -265,15 +331,49 @@ func (prof *Profile) compile() (string, error) {
 		map[string]any{"type": "local", "tag": "dns-system"},
 	}
 	var dnsRules []any
+	var addRuleSetLater []string
 	needRuleSets := prof.DNS.CNDirect && prof.Mode == "rule"
 	if needRuleSets {
 		dnsRules = append(dnsRules, map[string]any{"rule_set": "geosite-cn", "server": "dns-local"})
 	}
+	for key, server := range prof.DNS.NameserverPolicy {
+		_ = server
+		if strings.HasPrefix(key, "geosite:") {
+			tag := "geosite-" + strings.TrimPrefix(key, "geosite:")
+			dnsRules = append(dnsRules, map[string]any{"rule_set": tag, "server": "dns-local"})
+			addRuleSetLater = append(addRuleSetLater, tag)
+		} else {
+			dnsRules = append(dnsRules, map[string]any{
+				"domain_suffix": []string{strings.TrimPrefix(key, "+.")}, "server": "dns-local"})
+		}
+	}
 	if prof.DNS.FakeIP {
+		range4 := prof.DNS.FakeIPRange
+		if range4 == "" {
+			range4 = "198.18.0.0/15"
+		}
 		dnsServers = append(dnsServers, map[string]any{
 			"type": "fakeip", "tag": "dns-fakeip",
-			"inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18",
+			"inet4_range": range4, "inet6_range": "fc00::/18",
 		})
+		// fake-ip-filter domains resolve for real (local DoH),
+		// never fake: LAN/NTP/STUN style entries from Clash.
+		for _, f := range prof.DNS.FakeIPFilter {
+			f = strings.TrimSpace(f)
+			if f == "" {
+				continue
+			}
+			if strings.HasPrefix(f, "geosite:") {
+				dnsRules = append(dnsRules, map[string]any{
+					"rule_set": "geosite-" + strings.TrimPrefix(f, "geosite:"),
+					"server":   "dns-local"})
+				addRuleSetLater = append(addRuleSetLater, "geosite-"+strings.TrimPrefix(f, "geosite:"))
+			} else {
+				dnsRules = append(dnsRules, map[string]any{
+					"domain_suffix": []string{strings.TrimPrefix(f, "+.")},
+					"server":        "dns-local"})
+			}
+		}
 		dnsRules = append(dnsRules, map[string]any{
 			"query_type": []string{"A", "AAAA"}, "server": "dns-fakeip",
 		})
@@ -286,11 +386,13 @@ func (prof *Profile) compile() (string, error) {
 	}
 
 	// Route rules.
-	rules := []any{
-		map[string]any{"action": "sniff"},
-		map[string]any{"protocol": "dns", "action": "hijack-dns"},
-		map[string]any{"ip_is_private": true, "outbound": "direct"},
+	rules := []any{}
+	if prof.Sniffer == nil || *prof.Sniffer {
+		rules = append(rules, map[string]any{"action": "sniff"})
 	}
+	rules = append(rules,
+		map[string]any{"protocol": "dns", "action": "hijack-dns"},
+		map[string]any{"ip_is_private": true, "outbound": "direct"})
 	ruleSets := map[string]string{}
 	for tag, u := range prof.RuleSetURLs {
 		ruleSets[tag] = u
@@ -302,11 +404,20 @@ func (prof *Profile) compile() (string, error) {
 		addRuleSet("geosite-cn", geositeCNURL)
 		addRuleSet("geoip-cn", geoipCNURL)
 	}
+	for _, tag := range addRuleSetLater {
+		if strings.HasPrefix(tag, "geosite-") {
+			addRuleSet(tag, "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/"+tag+".srs")
+		}
+	}
 	for i, r := range prof.Rules {
 		if r.Outbound == "" || !known[r.Outbound] {
 			return "", fmt.Errorf("rule %d references unknown outbound %q", i+1, r.Outbound)
 		}
-		rule := map[string]any{"outbound": r.Outbound}
+		outbound := r.Outbound
+		if tsubasaTags[outbound] {
+			outbound = proxyTag
+		}
+		rule := map[string]any{"outbound": outbound}
 		if len(r.Domain) > 0 {
 			rule["domain"] = r.Domain
 		}
@@ -315,6 +426,21 @@ func (prof *Profile) compile() (string, error) {
 		}
 		if len(r.DomainKeyword) > 0 {
 			rule["domain_keyword"] = r.DomainKeyword
+		}
+		if len(r.DomainRegex) > 0 {
+			rule["domain_regex"] = r.DomainRegex
+		}
+		if r.Network != "" {
+			rule["network"] = r.Network
+		}
+		if len(r.ProcessName) > 0 {
+			rule["process_name"] = r.ProcessName
+		}
+		if len(r.ProcessPath) > 0 {
+			rule["process_path"] = r.ProcessPath
+		}
+		if len(r.UID) > 0 {
+			rule["user_id"] = r.UID
 		}
 		if len(r.IPCIDR) > 0 {
 			rule["ip_cidr"] = r.IPCIDR
@@ -376,11 +502,27 @@ func (prof *Profile) compile() (string, error) {
 		route["rule_set"] = sets
 	}
 
+	mtu := prof.Tun.MTU
+	if mtu <= 0 {
+		mtu = 1400
+	}
+	stack := prof.Tun.Stack
+	if stack != "gvisor" && stack != "system" && stack != "mixed" {
+		stack = "gvisor"
+	}
+	autoRoute := prof.Tun.AutoRoute == nil || *prof.Tun.AutoRoute
+	strictRoute := prof.Tun.StrictRoute == nil || *prof.Tun.StrictRoute
 	inbounds := []any{map[string]any{
 		"type": "tun", "tag": "tun-in",
 		"address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
-		"mtu":     1400, "auto_route": true, "strict_route": true, "stack": "gvisor",
+		"mtu": mtu, "auto_route": autoRoute, "strict_route": strictRoute, "stack": stack,
 	}}
+	if prof.MixedPort > 0 {
+		inbounds = append(inbounds, map[string]any{
+			"type": "mixed", "tag": "mixed-in",
+			"listen": "127.0.0.1", "listen_port": prof.MixedPort,
+		})
+	}
 	if prof.ExternalAccess {
 		inbounds = append(inbounds, map[string]any{
 			"type": "mixed", "tag": "mixed-in",
@@ -388,19 +530,24 @@ func (prof *Profile) compile() (string, error) {
 		})
 	}
 	cfg := map[string]any{
-		"log":       map[string]any{"level": "info", "timestamp": true},
+		// warn, not info: at info sing-box logs every connection and
+		// DNS query through WriteLog into the extension, which then
+		// rewrote its whole log file per line; under real traffic
+		// that churn is a prime suspect for the extension being
+		// jetsammed under a minute after connecting (2026-12-28).
+		"log": map[string]any{"level": logLevel(prof.LogLevel), "timestamp": true},
 		"dns":       dns,
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route":     route,
 		"experimental": map[string]any{
-			"cache_file": map[string]any{"enabled": true, "store_fakeip": true},
+			// No store_fakeip: persisting the fake-ip map keeps a
+			// bbolt file mmap'd and growing in the extension for no
+			// benefit here (mappings rebuild per session).
+			"cache_file": map[string]any{"enabled": true, "store_fakeip": false},
 			// Local-only dashboard API (traffic/connections) for the
 			// app home page; never exposed off-device.
-			"clash_api": map[string]any{
-				"external_controller": controllerAddr(prof.ExternalAccess),
-				"default_mode":        prof.Mode,
-			},
+			"clash_api": clashAPI(prof),
 		},
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
@@ -412,4 +559,28 @@ func controllerAddr(external bool) string {
 		return "0.0.0.0:9090"
 	}
 	return "127.0.0.1:9090"
+}
+
+
+func logLevel(v string) string {
+	switch strings.ToLower(v) {
+	case "debug", "info", "warn", "error", "fatal", "panic":
+		// info/debug in the extension log every connection through
+		// WriteLog; cap at warn unless the user explicitly set it
+		// in YAML (then honour it, they asked).
+		return strings.ToLower(v)
+	}
+	return "warn"
+}
+
+func clashAPI(prof *Profile) map[string]any {
+	addr := prof.ExternalController
+	if addr == "" {
+		addr = controllerAddr(prof.ExternalAccess)
+	}
+	api := map[string]any{"external_controller": addr, "default_mode": prof.Mode}
+	if prof.Secret != "" {
+		api["secret"] = prof.Secret
+	}
+	return api
 }

@@ -254,20 +254,31 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     _ = sem.wait(timeout: .now() + 3)
   }
 
+  private var lastReportedInterface = ""
   private func reportDefaultInterface(_ path: Network.NWPath) {
     guard let listener else { return }
+    // NWPathMonitor fires for many changes that do not move the
+    // default interface (DNS, expensive flag, gateway). Reporting
+    // every one makes libbox rebind outbounds each time; only
+    // report actual interface changes.
     guard path.status != .unsatisfied,
       let iface = path.availableInterfaces.first
     else {
-      listener.updateDefaultInterface("", interfaceIndex: -1,
-                                      isExpensive: false, isConstrained: false)
-      onLog?("default interface: none")
+      if lastReportedInterface != "none" {
+        lastReportedInterface = "none"
+        listener.updateDefaultInterface("", interfaceIndex: -1,
+                                        isExpensive: false, isConstrained: false)
+        onLog?("default interface: none")
+      }
       return
     }
+    let key = "\(iface.name)#\(iface.index)"
+    guard key != lastReportedInterface else { return }
+    lastReportedInterface = key
     listener.updateDefaultInterface(iface.name, interfaceIndex: Int32(iface.index),
                                     isExpensive: path.isExpensive,
                                     isConstrained: path.isConstrained)
-    onLog?("default interface: \(iface.name)#\(iface.index)")
+    onLog?("default interface: \(key)")
   }
 
   func closeDefaultInterfaceMonitor(_ listener: CoreInterfaceUpdateListenerProtocol?) throws {

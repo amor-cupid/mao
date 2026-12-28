@@ -37,13 +37,94 @@ func ConvertClashYAML(text string) (string, error) {
 			prof.Mode = "direct"
 		}
 	}
+	if v, _ := doc["log-level"].(string); v != "" {
+		prof.LogLevel = v
+	}
+	if v, ok := doc["mixed-port"].(int); ok {
+		prof.MixedPort = v
+	} else if v, ok := doc["port"].(int); ok {
+		prof.MixedPort = v
+	}
+	if v, _ := doc["external-controller"].(string); v != "" {
+		prof.ExternalController = v
+	}
+	if v, _ := doc["secret"].(string); v != "" {
+		prof.Secret = v
+	}
+	if v, ok := doc["ipv6"].(bool); ok {
+		prof.IPv6 = &v
+	}
+	if sn, ok := doc["sniffer"].(map[string]any); ok {
+		if v, ok := sn["enable"].(bool); ok {
+			prof.Sniffer = &v
+		}
+	}
+	if tun, ok := doc["tun"].(map[string]any); ok {
+		if v, ok := tun["enable"].(bool); ok {
+			prof.Tun.Enable = &v
+		}
+		if v, ok := tun["mtu"].(int); ok {
+			prof.Tun.MTU = v
+		}
+		if v, _ := tun["stack"].(string); v != "" {
+			prof.Tun.Stack = strings.ToLower(v)
+		}
+		if v, ok := tun["auto-route"].(bool); ok {
+			prof.Tun.AutoRoute = &v
+		}
+		if v, ok := tun["strict-route"].(bool); ok {
+			prof.Tun.StrictRoute = &v
+		}
+	}
 	if dns, ok := doc["dns"].(map[string]any); ok {
+		if v, ok := dns["enable"].(bool); ok {
+			prof.DNS.Enable = &v
+		}
 		if em, _ := dns["enhanced-mode"].(string); em != "" {
 			prof.DNS.FakeIP = em == "fake-ip"
 		}
-		if ns, ok := dns["nameserver"].([]any); ok && len(ns) > 0 {
-			if s, ok := ns[0].(string); ok && !strings.Contains(s, "://") {
-				prof.DNS.Local = s
+		if v, _ := dns["fake-ip-range"].(string); v != "" {
+			prof.DNS.FakeIPRange = v
+		}
+		prof.DNS.FakeIPFilter = stringList(dns["fake-ip-filter"])
+		prof.DNS.Nameserver = stringList(dns["nameserver"])
+		prof.DNS.Fallback = stringList(dns["fallback"])
+		prof.DNS.DefaultNS = stringList(dns["default-nameserver"])
+		if v, ok := dns["respect-rules"].(bool); ok {
+			prof.DNS.RespectRules = v
+		}
+		if v, ok := dns["ipv6"].(bool); ok {
+			prof.DNS.IPv6 = &v
+		}
+		if pol, ok := dns["nameserver-policy"].(map[string]any); ok {
+			prof.DNS.NameserverPolicy = map[string]string{}
+			for k, v := range pol {
+				switch t := v.(type) {
+				case string:
+					prof.DNS.NameserverPolicy[k] = t
+				case []any:
+					if len(t) > 0 {
+						if str, ok := t[0].(string); ok {
+							prof.DNS.NameserverPolicy[k] = str
+						}
+					}
+				}
+			}
+		}
+		// First plain-IP nameserver becomes the local (direct) DoH;
+		// a https nameserver host becomes remote when present.
+		for _, ns := range prof.DNS.Nameserver {
+			if !strings.Contains(ns, "://") {
+				prof.DNS.Local = ns
+				break
+			}
+		}
+		for _, ns := range append(append([]string{}, prof.DNS.Fallback...), prof.DNS.Nameserver...) {
+			if strings.HasPrefix(ns, "https://") {
+				if u, err := url.Parse(ns); err == nil && u.Hostname() != "" {
+					prof.DNS.Remote = u.Hostname()
+					break
+				}
 			}
 		}
 	}
@@ -63,7 +144,7 @@ func ConvertClashYAML(text string) (string, error) {
 		nodeTags = append(nodeTags, name)
 	}
 	if len(prof.Nodes) == 0 {
-		return "", fmt.Errorf("clash yaml: no supported proxies (hysteria2/anytls/vless); skipped: %s", strings.Join(prof.Skipped, ", "))
+		return "", fmt.Errorf("clash yaml: no supported proxies (hysteria2/anytls/vless/tsubasa); skipped: %s", strings.Join(prof.Skipped, ", "))
 	}
 	known := map[string]bool{"direct": true, "block": true}
 	for _, t := range nodeTags {
@@ -116,8 +197,8 @@ func ConvertClashYAML(text string) (string, error) {
 			}
 		}
 		includeAll, _ := g["include-all"].(bool)
-		_, hasUse := g["use"]
-		if includeAll || hasUse || len(members) == 0 {
+		use := stringList(g["use"])
+		if includeAll || len(members) == 0 && len(use) == 0 {
 			filter, _ := g["filter"].(string)
 			var re *regexp.Regexp
 			if filter != "" {
@@ -129,12 +210,12 @@ func ConvertClashYAML(text string) (string, error) {
 				}
 			}
 		}
-		if len(members) == 0 {
+		if len(members) == 0 && len(use) == 0 {
 			delete(known, name)
 			prof.Skipped = append(prof.Skipped, "group "+name+" (no members)")
 			continue
 		}
-		grp := ProfileGroup{Tag: name, Type: gtype, Outbounds: members}
+		grp := ProfileGroup{Tag: name, Type: gtype, Outbounds: members, Use: use}
 		if gtype == "selector" {
 			grp.DefaultTag = members[0]
 		} else {
@@ -168,7 +249,12 @@ func ConvertClashYAML(text string) (string, error) {
 		for name, v := range pp {
 			if m, ok := v.(map[string]any); ok {
 				if u, _ := m["url"].(string); u != "" {
-					prof.Subscriptions = append(prof.Subscriptions, name+"="+u)
+					interval := 3600
+					if iv, ok := m["interval"].(int); ok && iv > 0 {
+						interval = iv
+					}
+					prof.Subscriptions = append(prof.Subscriptions,
+						fmt.Sprintf("%s=%s|%d", name, u, interval))
 				}
 			}
 		}
@@ -209,6 +295,21 @@ func ConvertClashYAML(text string) (string, error) {
 			rule.DomainSuffix = []string{strings.TrimPrefix(value, "+.")}
 		case "DOMAIN-KEYWORD":
 			rule.DomainKeyword = []string{value}
+		case "DOMAIN-REGEX":
+			rule.DomainRegex = []string{value}
+		case "NETWORK":
+			rule.Network = strings.ToLower(value)
+		case "PROCESS-NAME":
+			rule.ProcessName = []string{value}
+			noteProcessRule(&prof)
+		case "PROCESS-PATH":
+			rule.ProcessPath = []string{value}
+			noteProcessRule(&prof)
+		case "UID":
+			if uid, err := strconv.Atoi(value); err == nil {
+				rule.UID = []int{uid}
+			}
+			noteProcessRule(&prof)
 		case "DOMAIN-WILDCARD":
 			rule.DomainKeyword = []string{strings.Trim(value, "*.")}
 		case "IP-CIDR", "IP-CIDR6":
@@ -218,8 +319,17 @@ func ConvertClashYAML(text string) (string, error) {
 				rule.Port = []int{p}
 			}
 		case "GEOSITE":
+			// GEOSITE,CN,DIRECT is the built-in cn_direct default;
+			// carrying it as a rule too would duplicate on every
+			// YAML round-trip.
+			if strings.EqualFold(value, "cn") && out == "direct" {
+				continue
+			}
 			rule.Geosite = strings.ToLower(value)
 		case "GEOIP":
+			if strings.EqualFold(value, "cn") && out == "direct" {
+				continue
+			}
 			rule.GeoIP = strings.ToLower(value)
 		case "RULE-SET":
 			tag := sanitizeTag(value)
@@ -234,6 +344,7 @@ func ConvertClashYAML(text string) (string, error) {
 				continue
 			}
 		default:
+			prof.Skipped = append(prof.Skipped, "rule "+line)
 			continue
 		}
 		prof.Rules = append(prof.Rules, rule)
@@ -307,6 +418,36 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 	}
 	frag := "#" + url.PathEscape(name)
 	switch typ {
+	case "tsubasa":
+		// mao's second kernel as a first-class Clash proxy:
+		//   - {name: tsu-1, type: tsubasa, server: 192.0.2.1,
+		//      port: 15300, password: xxx, obfs: tls}
+		// or url: tsubasa://... verbatim. Selecting it in a group
+		// switches the extension to the tsubasa engine.
+		if u, _ := p["url"].(string); strings.HasPrefix(u, "tsubasa://") {
+			return u, name, nil
+		}
+		pw, _ := p["password"].(string)
+		if pw == "" {
+			return "", name, fmt.Errorf("tsubasa no password")
+		}
+		if obfs, _ := p["obfs"].(string); obfs != "" {
+			q.Set("obfs", obfs)
+		}
+		if tr, _ := p["transport"].(string); tr != "" {
+			q.Set("transport", tr)
+		}
+		if ip, _ := p["ip"].(string); ip != "" {
+			q.Set("ip", ip)
+		}
+		if sni != "" {
+			q.Set("sni", sni)
+		}
+		qs := ""
+		if len(q) > 0 {
+			qs = "?" + q.Encode()
+		}
+		return fmt.Sprintf("tsubasa://%s@%s:%d%s%s", url.PathEscape(pw), host, port, qs, frag), name, nil
 	case "hysteria2", "hy2":
 		pw, _ := p["password"].(string)
 		if obfs, _ := p["obfs"].(string); obfs != "" {
@@ -347,4 +488,369 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 		return fmt.Sprintf("vless://%s@%s:%d?%s%s", uuid, host, port, q.Encode(), frag), name, nil
 	}
 	return "", name, fmt.Errorf("type %s unsupported", typ)
+}
+
+
+func stringList(v any) []string {
+	var out []string
+	for _, item := range listOf(v) {
+		if s, ok := item.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// --- profile JSON -> Clash YAML (YAML is the user-facing format) ---
+
+type clashProxyOut struct {
+	Name              string            `yaml:"name"`
+	Type              string            `yaml:"type"`
+	Server            string            `yaml:"server"`
+	Port              int               `yaml:"port"`
+	Password          string            `yaml:"password,omitempty"`
+	UUID              string            `yaml:"uuid,omitempty"`
+	Flow              string            `yaml:"flow,omitempty"`
+	TLS               bool              `yaml:"tls,omitempty"`
+	SNI               string            `yaml:"sni,omitempty"`
+	ServerName        string            `yaml:"servername,omitempty"`
+	SkipCertVerify    bool              `yaml:"skip-cert-verify,omitempty"`
+	ALPN              []string          `yaml:"alpn,omitempty"`
+	Obfs              string            `yaml:"obfs,omitempty"`
+	ObfsPassword      string            `yaml:"obfs-password,omitempty"`
+	ClientFingerprint string            `yaml:"client-fingerprint,omitempty"`
+	RealityOpts       map[string]string `yaml:"reality-opts,omitempty"`
+}
+
+type clashGroupOut struct {
+	Name     string   `yaml:"name"`
+	Type     string   `yaml:"type"`
+	Proxies  []string `yaml:"proxies,omitempty"`
+	Use      []string `yaml:"use,omitempty"`
+	URL      string   `yaml:"url,omitempty"`
+	Interval int      `yaml:"interval,omitempty"`
+}
+
+type clashDNSOut struct {
+	Enable           bool              `yaml:"enable"`
+	IPv6             *bool             `yaml:"ipv6,omitempty"`
+	EnhancedMode     string            `yaml:"enhanced-mode"`
+	FakeIPRange      string            `yaml:"fake-ip-range,omitempty"`
+	FakeIPFilter     []string          `yaml:"fake-ip-filter,omitempty"`
+	DefaultNS        []string          `yaml:"default-nameserver,omitempty"`
+	Nameserver       []string          `yaml:"nameserver,omitempty"`
+	Fallback         []string          `yaml:"fallback,omitempty"`
+	NameserverPolicy map[string]string `yaml:"nameserver-policy,omitempty"`
+	RespectRules     bool              `yaml:"respect-rules,omitempty"`
+}
+
+type clashDocOut struct {
+	Mode               string                       `yaml:"mode"`
+	LogLevel           string                       `yaml:"log-level,omitempty"`
+	IPv6               *bool                        `yaml:"ipv6,omitempty"`
+	MixedPort          int                          `yaml:"mixed-port,omitempty"`
+	ExternalController string                       `yaml:"external-controller,omitempty"`
+	Secret             string                       `yaml:"secret,omitempty"`
+	DNS                clashDNSOut                  `yaml:"dns"`
+	Tun                map[string]any               `yaml:"tun"`
+	Sniffer            map[string]any               `yaml:"sniffer"`
+	Proxies            []clashProxyOut              `yaml:"proxies"`
+	ProxyGroups        []clashGroupOut              `yaml:"proxy-groups,omitempty"`
+	RuleProviders      map[string]map[string]string `yaml:"rule-providers,omitempty"`
+	ProxyProviders     map[string]map[string]string `yaml:"proxy-providers,omitempty"`
+	Rules              []string                     `yaml:"rules,omitempty"`
+}
+
+// ProfileToClashYAML renders the internal profile JSON back as a
+// Clash YAML document: the format the editor, config list and
+// import/export all speak. JSON stays an internal conversion only.
+func ProfileToClashYAML(profileJSON string) (string, error) {
+	var prof Profile
+	if err := json.Unmarshal([]byte(profileJSON), &prof); err != nil {
+		return "", fmt.Errorf("profile is not valid JSON: %w", err)
+	}
+	doc := clashDocOut{Mode: prof.Mode, LogLevel: prof.LogLevel, IPv6: prof.IPv6,
+		MixedPort: prof.MixedPort, ExternalController: prof.ExternalController,
+		Secret: prof.Secret}
+	if doc.Mode == "" {
+		doc.Mode = "rule"
+	}
+	seen := map[string]bool{"direct": true, "block": true}
+	for _, link := range prof.Nodes {
+		n, err := ParseLink(strings.TrimSpace(link))
+		if err != nil {
+			continue
+		}
+		name := uniqueTag(n.Name, seen)
+		px := clashProxyOut{Name: name, Type: n.Protocol, Server: n.Server,
+			Port: n.Port, Password: n.Password, UUID: n.UUID, Flow: n.Flow,
+			SNI: n.SNI, SkipCertVerify: n.Insecure, ALPN: n.ALPN,
+			Obfs: n.Obfs, ObfsPassword: n.ObfsPassword,
+			ClientFingerprint: n.Fingerprint}
+		if n.Protocol == "vless" {
+			px.ServerName = n.SNI
+			px.SNI = ""
+			if n.PublicKey != "" {
+				px.TLS = true
+				px.RealityOpts = map[string]string{
+					"public-key": n.PublicKey, "short-id": n.ShortID}
+			}
+		}
+		doc.Proxies = append(doc.Proxies, px)
+	}
+	mapBack := func(s string) string {
+		switch s {
+		case "direct":
+			return "DIRECT"
+		case "block":
+			return "REJECT"
+		}
+		return s
+	}
+	for _, g := range prof.Groups {
+		typ := "select"
+		if g.Type == "urltest" {
+			typ = "url-test"
+		}
+		var members []string
+		for _, m := range g.Outbounds {
+			members = append(members, mapBack(m))
+		}
+		grp := clashGroupOut{Name: g.Tag, Type: typ, Proxies: members, Use: g.Use, URL: g.URL}
+		if g.Interval != "" {
+			if secs, err := strconv.Atoi(strings.TrimSuffix(g.Interval, "s")); err == nil {
+				grp.Interval = secs
+			} else if mins, err := strconv.Atoi(strings.TrimSuffix(g.Interval, "m")); err == nil {
+				grp.Interval = mins * 60
+			}
+		}
+		doc.ProxyGroups = append(doc.ProxyGroups, grp)
+	}
+	enhanced := "redir-host"
+	if prof.DNS.FakeIP {
+		enhanced = "fake-ip"
+	}
+	ns := prof.DNS.Nameserver
+	if len(ns) == 0 && prof.DNS.Local != "" {
+		ns = []string{prof.DNS.Local}
+	}
+	fallback := prof.DNS.Fallback
+	if len(fallback) == 0 && prof.DNS.Remote != "" {
+		fallback = []string{"https://" + prof.DNS.Remote + "/dns-query"}
+	}
+	doc.DNS = clashDNSOut{Enable: true, IPv6: prof.DNS.IPv6,
+		EnhancedMode: enhanced, FakeIPRange: prof.DNS.FakeIPRange,
+		FakeIPFilter: prof.DNS.FakeIPFilter, DefaultNS: prof.DNS.DefaultNS,
+		Nameserver: ns, Fallback: fallback,
+		NameserverPolicy: prof.DNS.NameserverPolicy,
+		RespectRules:     prof.DNS.RespectRules}
+	if prof.DNS.Enable != nil {
+		doc.DNS.Enable = *prof.DNS.Enable
+	}
+	mtu := prof.Tun.MTU
+	if mtu <= 0 {
+		mtu = 1400
+	}
+	stack := prof.Tun.Stack
+	if stack == "" {
+		stack = "gvisor"
+	}
+	doc.Tun = map[string]any{"enable": true, "stack": stack, "mtu": mtu,
+		"auto-route": true, "strict-route": true}
+	if prof.Tun.AutoRoute != nil {
+		doc.Tun["auto-route"] = *prof.Tun.AutoRoute
+	}
+	if prof.Tun.StrictRoute != nil {
+		doc.Tun["strict-route"] = *prof.Tun.StrictRoute
+	}
+	sniff := true
+	if prof.Sniffer != nil {
+		sniff = *prof.Sniffer
+	}
+	doc.Sniffer = map[string]any{"enable": sniff,
+		"sniff": map[string]any{"HTTP": map[string]any{"ports": []int{80, 8080}},
+			"TLS": map[string]any{"ports": []int{443, 8443}}}}
+	if len(prof.RuleSetURLs) > 0 {
+		doc.RuleProviders = map[string]map[string]string{}
+		for tag, u := range prof.RuleSetURLs {
+			doc.RuleProviders[tag] = map[string]string{
+				"type": "http", "url": u, "behavior": "domain", "format": "mrs"}
+		}
+	}
+	if len(prof.Subscriptions) > 0 {
+		doc.ProxyProviders = map[string]map[string]string{}
+		for _, sub := range prof.Subscriptions {
+			if name, rest, ok := strings.Cut(sub, "="); ok {
+				u, interval, _ := strings.Cut(rest, "|")
+				entry := map[string]string{"type": "http", "url": u}
+				if interval != "" {
+					entry["interval"] = interval
+				}
+				doc.ProxyProviders[name] = entry
+			}
+		}
+	}
+	for _, r := range prof.Rules {
+		out := mapBack(r.Outbound)
+		for _, v := range r.Domain {
+			doc.Rules = append(doc.Rules, "DOMAIN,"+v+","+out)
+		}
+		for _, v := range r.DomainSuffix {
+			doc.Rules = append(doc.Rules, "DOMAIN-SUFFIX,"+v+","+out)
+		}
+		for _, v := range r.DomainKeyword {
+			doc.Rules = append(doc.Rules, "DOMAIN-KEYWORD,"+v+","+out)
+		}
+		for _, v := range r.DomainRegex {
+			doc.Rules = append(doc.Rules, "DOMAIN-REGEX,"+v+","+out)
+		}
+		for _, v := range r.IPCIDR {
+			doc.Rules = append(doc.Rules, "IP-CIDR,"+v+","+out+",no-resolve")
+		}
+		for _, v := range r.Port {
+			doc.Rules = append(doc.Rules, "DST-PORT,"+strconv.Itoa(v)+","+out)
+		}
+		if r.Network != "" {
+			doc.Rules = append(doc.Rules, "NETWORK,"+strings.ToUpper(r.Network)+","+out)
+		}
+		for _, v := range r.ProcessName {
+			doc.Rules = append(doc.Rules, "PROCESS-NAME,"+v+","+out)
+		}
+		for _, v := range r.ProcessPath {
+			doc.Rules = append(doc.Rules, "PROCESS-PATH,"+v+","+out)
+		}
+		for _, v := range r.UID {
+			doc.Rules = append(doc.Rules, "UID,"+strconv.Itoa(v)+","+out)
+		}
+		for _, v := range r.RuleSet {
+			doc.Rules = append(doc.Rules, "RULE-SET,"+v+","+out)
+		}
+		if r.Geosite != "" {
+			doc.Rules = append(doc.Rules, "GEOSITE,"+strings.ToUpper(r.Geosite)+","+out)
+		}
+		if r.GeoIP != "" {
+			doc.Rules = append(doc.Rules, "GEOIP,"+strings.ToUpper(r.GeoIP)+","+out)
+		}
+	}
+	if prof.DNS.CNDirect && doc.Mode == "rule" {
+		doc.Rules = append(doc.Rules, "GEOSITE,CN,DIRECT", "GEOIP,CN,DIRECT")
+	}
+	final := prof.Final
+	if final == "" && len(prof.Groups) > 0 {
+		final = prof.Groups[0].Tag
+	}
+	if final != "" {
+		doc.Rules = append(doc.Rules, "MATCH,"+mapBack(final))
+	}
+	b, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return "# mao Clash YAML 配置（节点/策略组/规则/DNS/嗅探/tun 都可直接改）\n" + string(b), nil
+}
+
+
+// MergeProviderNodes merges one fetched proxy-provider body into
+// the profile: body may be a Clash YAML with proxies, a base64
+// link subscription, or plain share links. Fetched nodes join
+// every group whose Use lists this provider (and the Proxy
+// selector when no group uses it, so they are reachable).
+func MergeProviderNodes(profileJSON, providerName, body string) (string, error) {
+	var prof Profile
+	if err := json.Unmarshal([]byte(profileJSON), &prof); err != nil {
+		return "", fmt.Errorf("profile is not valid JSON: %w", err)
+	}
+	var links []string
+	trimmed := strings.TrimSpace(body)
+	if strings.Contains(trimmed, "proxies:") {
+		converted, err := ConvertClashYAML(trimmed)
+		if err != nil {
+			return "", err
+		}
+		var sub Profile
+		if err := json.Unmarshal([]byte(converted), &sub); err != nil {
+			return "", err
+		}
+		links = sub.Nodes
+	} else {
+		for _, line := range strings.Split(trimmed, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.Contains(line, "://") {
+				links = append(links, line)
+			}
+		}
+	}
+	if len(links) == 0 {
+		return "", fmt.Errorf("provider %s: no supported nodes in response", providerName)
+	}
+	existing := map[string]bool{}
+	seenTags := map[string]bool{"direct": true, "block": true}
+	for _, link := range prof.Nodes {
+		existing[link] = true
+		if n, err := ParseLink(link); err == nil {
+			uniqueTag(n.Name, seenTags)
+		}
+	}
+	var newTags []string
+	for _, link := range links {
+		n, err := ParseLink(link)
+		if err != nil {
+			continue
+		}
+		tag := uniqueTag(n.Name, seenTags)
+		if existing[link] {
+			continue
+		}
+		existing[link] = true
+		prof.Nodes = append(prof.Nodes, link)
+		newTags = append(newTags, tag)
+	}
+	joined := false
+	for i, g := range prof.Groups {
+		for _, use := range g.Use {
+			if use == providerName {
+				joined = true
+				have := map[string]bool{}
+				for _, m := range g.Outbounds {
+					have[m] = true
+				}
+				for _, t := range newTags {
+					if !have[t] {
+						prof.Groups[i].Outbounds = append(prof.Groups[i].Outbounds, t)
+					}
+				}
+				if prof.Groups[i].Type == "selector" && prof.Groups[i].DefaultTag == "" && len(newTags) > 0 {
+					prof.Groups[i].DefaultTag = newTags[0]
+				}
+			}
+		}
+	}
+	if !joined {
+		for i, g := range prof.Groups {
+			if g.Tag == "Proxy" && g.Type == "selector" {
+				prof.Groups[i].Outbounds = append(prof.Groups[i].Outbounds, newTags...)
+				break
+			}
+		}
+	}
+	b, err := json.MarshalIndent(prof, "", "  ")
+	return string(b), err
+}
+
+
+// noteProcessRule records the iOS limit once: a packet tunnel
+// extension gets IP packets with no originating-app identity
+// (no public API; FindConnectionOwner cannot answer on iOS), so
+// PROCESS-NAME/PROCESS-PATH/UID rules are parsed, kept in the
+// YAML and mapped to sing-box process_name/user_id, but they
+// cannot match on iPhone. Domain/IP rules are the iOS way to
+// split per app (e.g. GEOSITE categories per service).
+func noteProcessRule(prof *Profile) {
+	const note = "PROCESS-NAME/UID 应用分流: iOS 隧道拿不到来源应用，规则已保留但在 iPhone 上不生效，请用域名/GEOSITE 规则分流"
+	for _, existing := range prof.Skipped {
+		if existing == note {
+			return
+		}
+	}
+	prof.Skipped = append(prof.Skipped, note)
 }

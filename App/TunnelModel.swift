@@ -26,6 +26,7 @@ struct ProfileDoc: Codable {
   var dns: DNS?
   var rules: [Rule]?
   var final: String?
+  var subscriptions: [String]?
   struct Group: Codable, Identifiable {
     var id: String { tag }
     var tag: String
@@ -79,7 +80,14 @@ final class TunnelModel: ObservableObject {
   @Published var connected = false
   @Published var connecting = false
   @Published var error: String?
-  @Published var profileText = ""
+  /// Internal profile JSON (conversion target only). The user-facing
+  /// configuration format is Clash YAML: yamlText is what the
+  /// editor, config list and import/export speak.
+  @Published var profileText = "" {
+    didSet { if !suppressYAMLRegen { refreshYAMLFromProfile() } }
+  }
+  @Published var yamlText = ""
+  private var suppressYAMLRegen = false
   @Published var logs = ""
   @Published var statusText = "未连接"
   @Published var uploadTotal: Int64 = 0
@@ -97,6 +105,26 @@ final class TunnelModel: ObservableObject {
   private let storeKey = "nodes.v1"
   private let selectedKey = "selected.v1"
   private let profileKey = "profile.v1"
+  private let yamlKey = "profile.yaml.v1"
+
+  func refreshYAMLFromProfile() {
+    var err: NSError?
+    let yaml = CoreProfileToClashYAML(profileText, &err)
+    if err == nil, !yaml.isEmpty {
+      yamlText = yaml
+      UserDefaults.standard.set(yaml, forKey: yamlKey)
+    }
+  }
+  /// Set internal JSON while keeping the user's original YAML text
+  /// (comments and field order survive an import untouched).
+  private func setProfilePreservingYAML(_ json: String, yaml: String) {
+    suppressYAMLRegen = true
+    profileText = json
+    suppressYAMLRegen = false
+    yamlText = yaml
+    UserDefaults.standard.set(json, forKey: profileKey)
+    UserDefaults.standard.set(yaml, forKey: yamlKey)
+  }
   private let subscriptionKey = "subscription.v1"
 
   var profile: ProfileDoc? {
@@ -150,7 +178,10 @@ final class TunnelModel: ObservableObject {
     if let raw = UserDefaults.standard.string(forKey: selectedKey) {
       selected = nodes.first { $0.raw == raw }
     }
+    suppressYAMLRegen = true
     profileText = UserDefaults.standard.string(forKey: profileKey) ?? ""
+    suppressYAMLRegen = false
+    yamlText = UserDefaults.standard.string(forKey: yamlKey) ?? ""
     if let data = UserDefaults.standard.data(forKey: "profiles.v1"),
       let saved = try? JSONDecoder().decode([ProfileEntry].self, from: data)
     { profiles = saved }
@@ -160,6 +191,7 @@ final class TunnelModel: ObservableObject {
     externalAccess = UserDefaults.standard.bool(forKey: "external.access")
     subscriptionURL = UserDefaults.standard.string(forKey: subscriptionKey) ?? ""
     ensureProfile()
+    if yamlText.isEmpty { refreshYAMLFromProfile() }
     // Selected may be a profile node (imported config), which is not
     // in the manually-added nodes list.
     if selected == nil, let raw = UserDefaults.standard.string(forKey: selectedKey) {
@@ -169,6 +201,8 @@ final class TunnelModel: ObservableObject {
     if (profile?.nodes ?? []).isEmpty, nodes.contains(where: \.isSingBox) {
       regenerateProfile()
     }
+    Task { await fetchProviders() }
+    startProviderSchedule()
     let all = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
     manager = all.first {
       ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
@@ -284,6 +318,9 @@ final class TunnelModel: ObservableObject {
       selected = first
       persist()
     }
+    if connected, selected?.isSingBox == false {
+      error = "已选 tsubasa 节点，断开重连后切换到 tsubasa 内核"
+    }
     Task { await applyLiveSelection(groupTag: groupTag, member: member) }
   }
 
@@ -359,7 +396,7 @@ final class TunnelModel: ObservableObject {
   /// survive until then.
   func regenerateProfile() {
     let old = profile
-    let links = nodes.filter(\.isSingBox).map(\.raw).joined(separator: "\n")
+    let links = nodes.map(\.raw).joined(separator: "\n")
     var text = Self.starterProfile
     if !links.isEmpty {
       var err: NSError?
@@ -390,12 +427,29 @@ final class TunnelModel: ObservableObject {
     UserDefaults.standard.set(text, forKey: profileKey)
   }
 
+  /// Editor save: Clash YAML is the format. Legacy JSON still
+  /// accepted and immediately rendered back as YAML.
   func saveProfile(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasPrefix("{") {
+      var err: NSError?
+      _ = CoreBuildProfile(trimmed, &err)
+      if let err { error = err.localizedDescription; return false }
+      profileText = trimmed
+      UserDefaults.standard.set(trimmed, forKey: profileKey)
+      error = nil
+      return true
+    }
     var err: NSError?
-    _ = CoreBuildProfile(text, &err)
-    if let err { error = err.localizedDescription; return false }
-    profileText = text
-    UserDefaults.standard.set(text, forKey: profileKey)
+    let converted = CoreConvertClashYAML(trimmed, &err)
+    if let err { error = "Clash YAML 转换失败: \(err.localizedDescription)"; return false }
+    _ = CoreBuildProfile(converted, &err)
+    if let err { error = "配置校验失败: \(err.localizedDescription)"; return false }
+    setProfilePreservingYAML(converted, yaml: text)
+    if let i = profiles.firstIndex(where: { $0.id == currentProfileID }) {
+      profiles[i].text = yamlText
+      persistProfiles()
+    }
     error = nil
     return true
   }
@@ -528,7 +582,7 @@ final class TunnelModel: ObservableObject {
 
   func saveCurrentAsProfile(name: String) {
     let entry = ProfileEntry(name: name.isEmpty ? (profile?.name ?? "配置") : name,
-                             text: profileText,
+                             text: yamlText,
                              updatedAt: ISO8601DateFormatter().string(from: Date()))
     profiles.append(entry)
     currentProfileID = entry.id
@@ -538,14 +592,24 @@ final class TunnelModel: ObservableObject {
   func switchProfile(_ entry: ProfileEntry) {
     // Keep the outgoing edits in its entry first.
     if let i = profiles.firstIndex(where: { $0.id == currentProfileID }) {
-      profiles[i].text = profileText
+      profiles[i].text = yamlText
     }
     currentProfileID = entry.id
-    profileText = entry.text
-    UserDefaults.standard.set(profileText, forKey: profileKey)
+    let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.hasPrefix("{") {
+      // Legacy JSON entry: load it, YAML regenerates from it.
+      profileText = entry.text
+      UserDefaults.standard.set(profileText, forKey: profileKey)
+    } else {
+      var err: NSError?
+      let converted = CoreConvertClashYAML(trimmed, &err)
+      if let err { error = "Clash YAML 转换失败: \(err.localizedDescription)"; return }
+      setProfilePreservingYAML(converted, yaml: entry.text)
+    }
     if let first = profileNodes.first { selected = first; persist() }
     persistProfiles()
     error = nil
+    Task { await fetchProviders() }
   }
 
   func deleteProfile(_ entry: ProfileEntry) {
@@ -577,11 +641,13 @@ final class TunnelModel: ObservableObject {
       {
         for sub in subs {
           let parts = sub.split(separator: "=", maxSplits: 1).map(String.init)
-          if parts.count == 2,
-            !FeatureStore.shared.resources.contains(where: { $0.url == parts[1] })
+          let url = parts.count == 2
+            ? String(parts[1].split(separator: "|").first ?? "") : ""
+          if parts.count == 2, !url.isEmpty,
+            !FeatureStore.shared.resources.contains(where: { $0.url == url })
           {
             FeatureStore.shared.resources.append(
-              ResourceItem(name: parts[0], url: parts[1]))
+              ResourceItem(name: parts[0], url: url))
           }
         }
         FeatureStore.shared.save()
@@ -590,18 +656,67 @@ final class TunnelModel: ObservableObject {
     var err: NSError?
     _ = CoreBuildProfile(profileJSON, &err)
     if let err { return "配置校验失败: \(err.localizedDescription)" }
-    profileText = profileJSON
-    UserDefaults.standard.set(profileText, forKey: profileKey)
+    if trimmed.hasPrefix("{") {
+      profileText = profileJSON
+      UserDefaults.standard.set(profileText, forKey: profileKey)
+    } else {
+      setProfilePreservingYAML(profileJSON, yaml: text)
+    }
     let entry = ProfileEntry(
       name: name.isEmpty ? (profile?.name ?? "导入配置") : name,
-      text: profileJSON,
+      text: yamlText,
       updatedAt: ISO8601DateFormatter().string(from: Date()))
     profiles.append(entry)
     currentProfileID = entry.id
     persistProfiles()
     if let first = profileNodes.first { selected = first; persist() }
     error = nil
+    Task { await fetchProviders() }
     return note.isEmpty ? "导入成功，重连生效" : "导入成功。\(note)"
+  }
+
+  private var providerTimer: Timer?
+  /// proxy-providers from the YAML config: fetch each subscription,
+  /// merge its nodes into the groups that use it. Fetched nodes
+  /// live in the internal profile only; the YAML keeps the
+  /// provider declaration, like Clash.
+  func fetchProviders() async {
+    guard let subs = profile?.subscriptions, !subs.isEmpty else { return }
+    for sub in subs {
+      let parts = sub.split(separator: "=", maxSplits: 1).map(String.init)
+      guard parts.count == 2 else { continue }
+      let urlText = String(parts[1].split(separator: "|").first ?? "")
+      guard let url = URL(string: urlText),
+        let (data, _) = try? await URLSession.shared.data(from: url)
+      else { continue }
+      var body = String(data: data, encoding: .utf8) ?? ""
+      if !body.contains("://") && !body.contains("proxies:"),
+        let decoded = Data(base64Encoded: body.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let plain = String(data: decoded, encoding: .utf8)
+      { body = plain }
+      var err: NSError?
+      let merged = CoreMergeProviderNodes(profileText, parts[0], body, &err)
+      if err == nil, !merged.isEmpty, merged != profileText {
+        suppressYAMLRegen = true
+        profileText = merged
+        suppressYAMLRegen = false
+        UserDefaults.standard.set(merged, forKey: profileKey)
+      }
+    }
+  }
+  private func startProviderSchedule() {
+    providerTimer?.invalidate()
+    // Shortest provider interval from the config, floor 5 minutes,
+    // default hourly. App-process timer; iOS may defer in background.
+    var interval: TimeInterval = 3600
+    for sub in profile?.subscriptions ?? [] {
+      if let tail = sub.split(separator: "|").last, let secs = TimeInterval(tail), secs > 0 {
+        interval = min(interval, max(secs, 300))
+      }
+    }
+    providerTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+      Task { @MainActor in await self?.fetchProviders() }
+    }
   }
 
   func updateResource(_ item: ResourceItem) async -> String {

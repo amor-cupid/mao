@@ -22,17 +22,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private let adapter = Adapter()
   private var platform: SingBoxPlatform?
   private(set) var logLines: [String] = []
+  private let logLock = NSLock()
+  private var lastLogFlush = Date.distantPast
+  private var memoryTimer: DispatchSourceTimer?
+  private static let stampFormatter = ISO8601DateFormatter()
   func appendLog(_ line: String) {
-    let stamp = ISO8601DateFormatter().string(from: Date())
-    logLines.append("[\(stamp)] \(line)")
-    if logLines.count > 500 { logLines.removeFirst(logLines.count - 500) }
-    // Persist to the app group so the app can show the log after a
-    // failed start killed this process; in-memory lines alone meant
-    // "连接不上" came with no evidence at all.
-    if let file = Shared.logFile {
-      try? logLines.joined(separator: "\n").write(
-        to: file, atomically: true, encoding: .utf8)
+    // Cheap and throttled: the old version rewrote the whole
+    // 500-line log file atomically on EVERY line, and sing-box at
+    // info level logs every connection/DNS query through here.
+    // Under traffic that is constant allocation + disk churn in a
+    // ~50 MB jetsam budget; prime suspect for the extension dying
+    // under a minute after connecting (2026-12-28). Now: cap 200
+    // lines, flush to the app group at most once a second.
+    logLock.lock()
+    logLines.append("[\(Self.stampFormatter.string(from: Date()))] \(line)")
+    if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
+    let due = Date().timeIntervalSince(lastLogFlush) >= 1
+    if due { lastLogFlush = Date() }
+    let snapshot = due ? logLines.joined(separator: "\n") : nil
+    logLock.unlock()
+    if let snapshot, let file = Shared.logFile {
+      try? snapshot.write(to: file, atomically: true, encoding: .utf8)
     }
+  }
+  /// Immediate flush for start/stop/error moments the app must see
+  /// even if this process is killed right after.
+  func flushLog() {
+    logLock.lock()
+    lastLogFlush = Date()
+    let snapshot = logLines.joined(separator: "\n")
+    logLock.unlock()
+    if let file = Shared.logFile {
+      try? snapshot.write(to: file, atomically: true, encoding: .utf8)
+    }
+  }
+  /// Periodic memory line so a jetsam death leaves a trail: the
+  /// last "memory available" before the log stops is the evidence.
+  private func startMemoryWatch() {
+    memoryTimer?.cancel()
+    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+    timer.schedule(deadline: .now() + 15, repeating: 15)
+    timer.setEventHandler { [weak self] in
+      self?.appendLog("memory available \(os_proc_available_memory() >> 20) MB")
+    }
+    timer.resume()
+    memoryTimer = timer
   }
 
   override func startTunnel(
@@ -66,6 +100,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     with reason: NEProviderStopReason, completionHandler: @escaping () -> Void
   ) {
     reading = false
+    memoryTimer?.cancel()
+    memoryTimer = nil
+    // Record why we stopped: user stop vs system kill look identical
+    // from the app otherwise. reason 2 = userInitiated, 7 =
+    // connectionFailed, 8 = configurationDisabled, etc.
+    appendLog("stop reason=\(reason.rawValue) engine=\(engine) memory available \(os_proc_available_memory() >> 20) MB")
+    flushLog()
     DispatchQueue.global(qos: .userInitiated).async {
       switch self.engine {
       case "tsubasa": CoreStopTsubasa()
@@ -150,6 +191,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         self.reading = true
         self.read()
+        self.appendLog("tsubasa started, memory available \(os_proc_available_memory() >> 20) MB")
+        self.flushLog()
+        self.startMemoryWatch()
         completionHandler(nil)
       }
     }
@@ -248,7 +292,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       // libbox calls platform.openTun synchronously during start; openTun
       // applies network settings and only then returns the fd.
       if CoreStartSingBox(config, platform, platform, &error) {
-        self.appendLog("sing-box started")
+        self.appendLog("sing-box started, memory available \(os_proc_available_memory() >> 20) MB")
+        self.flushLog()
+        self.startMemoryWatch()
         if let file = Shared.lastErrorFile {
           try? FileManager.default.removeItem(at: file)
         }
@@ -262,8 +308,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   // MARK: small things
 
   private func memoryLimit() -> Int {
+    // Go heap soft limit. The jetsam budget (~50 MB) counts native
+    // Swift/Foundation + Go heap + gVisor together; the old
+    // available-4 handed Go nearly the whole budget before the
+    // engine allocated anything, so total footprint sailed past
+    // the limit under traffic. Leave ~14 MB native headroom and
+    // cap at 32 (yamabiko's extension lives at 32-35 MB total).
     let left = Int(os_proc_available_memory()) >> 20
-    return left == 0 ? 34 : max(left - 4, 16)
+    return left == 0 ? 30 : max(min(left - 14, 32), 20)
   }
 
   private func stateDirectory() -> String {

@@ -731,7 +731,7 @@ private struct RulesView: View {
         ruleRow("FINAL", model.profile?.final ?? "Proxy")
       }
       Section {
-        Text("规则在「设置 → 配置文件」编辑（rules 数组），支持 domain / domain_suffix / domain_keyword / ip_cidr / port / geoip / geosite / rule_set。")
+        Text("规则在「设置 → 配置文件」编辑 Clash YAML 的 rules，支持 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / DST-PORT / GEOIP / GEOSITE / RULE-SET / MATCH。PROCESS-NAME/UID 可写可保留，但 iOS 隧道拿不到来源应用、不生效，应用分流请用域名/GEOSITE。")
           .font(.caption).foregroundColor(.secondary)
       }
     }
@@ -771,11 +771,7 @@ private struct ConfigView: View {
       }
       HStack {
         Button("保存并校验") {
-          if !draft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
-            message = model.importAny(draft, name: "")
-            draft = model.profileText
-            lastSynced = draft
-          } else if model.saveProfile(draft) {
+          if model.saveProfile(draft) {
             lastSynced = draft
             message = "已保存，重连生效"
           } else {
@@ -789,24 +785,24 @@ private struct ConfigView: View {
           .buttonStyle(.bordered)
         Button("重置默认") {
           model.regenerateProfile()
-          draft = model.profileText
+          draft = model.yamlText
           lastSynced = draft
           message = "已按当前节点重置"
         }
         .buttonStyle(.bordered)
       }
-      Text("支持 mao JSON 与 Clash YAML 导入（自动转换）；nodes 节点、groups 策略组、dns、rules 分流、mode、final。")
+      Text("Clash YAML 配置：proxies 节点、proxy-groups 策略组、rules 分流、dns、sniffer 嗅探、tun、log-level 都可直接改，保存校验后重连生效。")
         .font(.caption).foregroundColor(.secondary)
     }
     .padding()
     .navigationTitle("配置文件")
     .onAppear {
       if draft.isEmpty || draft == lastSynced {
-        draft = model.profileText
+        draft = model.yamlText
         lastSynced = draft
       }
     }
-    .onChange(of: model.profileText) { text in
+    .onChange(of: model.yamlText) { text in
       if draft == lastSynced {
         draft = text
         lastSynced = text
@@ -819,7 +815,7 @@ private struct ConfigView: View {
         let text = try? String(contentsOf: url, encoding: .utf8)
       {
         message = model.importAny(text, name: url.deletingPathExtension().lastPathComponent)
-        draft = model.profileText
+        draft = model.yamlText
         lastSynced = draft
         url.stopAccessingSecurityScopedResource()
       }
@@ -969,7 +965,7 @@ private struct ProfilesView: View {
           HStack {
             VStack(alignment: .leading) {
               Text(entry.name)
-              Text(entry.updatedAt).font(.caption).foregroundColor(.secondary)
+              Text("Clash YAML · " + entry.updatedAt).font(.caption).foregroundColor(.secondary)
             }
             Spacer()
             if entry.id == model.currentProfileID {
@@ -1009,7 +1005,7 @@ private struct SyncView: View {
       Section("iCloud 同步") {
         Button("上传当前配置到 iCloud") {
           let store = NSUbiquitousKeyValueStore.default
-          store.set(model.profileText, forKey: "mao.profile")
+          store.set(model.yamlText, forKey: "mao.profile")
           store.set(model.profile?.name ?? "mao", forKey: "mao.profile.name")
           message = store.synchronize() ? "已上传" : "上传已排队（iCloud 未就绪时稍后同步）"
         }
@@ -1027,7 +1023,7 @@ private struct SyncView: View {
           .font(.caption).foregroundColor(.secondary)
       }
       Section("文件导出") {
-        ShareLink(item: model.profileText) { Text("导出当前配置") }
+        ShareLink(item: model.yamlText) { Text("导出当前配置（YAML）") }
       }
       if !message.isEmpty {
         Section { Text(message).font(.caption) }
