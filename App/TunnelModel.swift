@@ -2420,6 +2420,7 @@ final class TunnelModel: ObservableObject {
     var tsubasaConfigs = "{}"
     var tsubasaKeys = "{}"
     var tsubasaInitial = ""
+    var mitmRuntime = ""
     if useSingBoxEngine {
       // Clash-style profile path: groups + rules + DNS. Engine
       // follows explicit choice, not a stale tsubasa selection.
@@ -2453,6 +2454,40 @@ final class TunnelModel: ObservableObject {
           effectiveProfile = text
         }
       }
+      // MitM: inject the section so BuildProfile compiles the
+      // intercept route rules + loopback upstream inbound. Only
+      // when the master switch is on, a CA exists and hostnames
+      // are listed; otherwise traffic is never redirected to a
+      // server that is not running.
+      let mitmReady = FeatureStore.shared.mitmReady
+      if !mitmReady,
+        let data = effectiveProfile.data(using: .utf8),
+        var doc = (try? JSONSerialization.jsonObject(with: data))
+          as? [String: Any], doc["mitm"] != nil
+      {
+        // A mitm section carried in the config must not compile
+        // intercept rules when no CA/hostnames are ready in the
+        // app: the extension server would not be running and
+        // listed hosts would black-hole.
+        doc.removeValue(forKey: "mitm")
+        if let merged = try? JSONSerialization.data(withJSONObject: doc),
+          let text = String(data: merged, encoding: .utf8)
+        {
+          effectiveProfile = text
+        }
+      }
+      if mitmReady,
+        let data = effectiveProfile.data(using: .utf8),
+        var doc = (try? JSONSerialization.jsonObject(with: data))
+          as? [String: Any]
+      {
+        doc["mitm"] = FeatureStore.shared.mitmProfileSection
+        if let merged = try? JSONSerialization.data(withJSONObject: doc),
+          let text = String(data: merged, encoding: .utf8)
+        {
+          effectiveProfile = text
+        }
+      }
       var err: NSError?
       let json = CoreBuildProfile(effectiveProfile, &err)
       if let err { error = err.localizedDescription; return }
@@ -2461,6 +2496,10 @@ final class TunnelModel: ObservableObject {
         let e = made["engine"], let c = made["config"]
       else { error = "配置生成失败"; return }
       engine = e; config = c
+      if mitmReady, let upstream = Int(made["mitmUpstream"] ?? "") {
+        mitmRuntime = FeatureStore.shared.mitmRuntimeJSON(
+          upstreamPort: upstream)
+      }
       ruleSetsManifest = made["rulesets"] ?? "{}"
       tsubasaConfigs = made["tsubasa"] ?? "{}"
       if let data = tsubasaConfigs.data(using: .utf8),
@@ -2521,6 +2560,7 @@ final class TunnelModel: ObservableObject {
         Shared.tsubasaKey: tsubasaConfigs,
         Shared.tsubasaKeysKey: tsubasaKeys,
         Shared.tsubasaInitialKey: tsubasaInitial,
+        Shared.mitmKey: mitmRuntime,
       ]
       proto.disconnectOnSleep = !keepRunning
       manager.protocolConfiguration = proto

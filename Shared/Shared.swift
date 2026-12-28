@@ -23,6 +23,11 @@ enum Shared {
   static let tsubasaKey = "tsubasa"
   static let tsubasaKeysKey = "tsubasaKeys"
   static let tsubasaInitialKey = "tsubasaInitial"
+  /// MitM runtime JSON (hosts, CA cert/key, options, rewrite
+  /// rules); "" when interception is off. The extension runs
+  /// the loopback MitM server the compiled route rules point
+  /// at (127.0.0.1:18083) and CONNECTs back through sing-box.
+  static let mitmKey = "mitm"
   /// Must be the app bundle id + ".tunnel" (see project.yml).
   static let tunnelBundleID = "com.amorcupid.mao.tunnel"
   /// App group shared by app and extension (both entitlements):

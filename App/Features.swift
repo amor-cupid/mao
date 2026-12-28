@@ -3,6 +3,8 @@ import Foundation
 import JavaScriptCore
 import Network
 import NetworkExtension
+import Security
+import UIKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -84,6 +86,11 @@ final class FeatureStore: ObservableObject {
   @Published var caCertPEM = ""
   @Published var caName = ""
   @Published var caSerial = ""
+  /// Surge HTTPS 解密 options. Defaults match Surge: HTTP/2
+  /// and QUIC blocking on, skip server verification off.
+  @Published var mitmSkipVerify = false
+  @Published var mitmHTTP2 = true
+  @Published var mitmBlockQUIC = true
   /// 捕获流量: when on, the home loop records live connection
   /// metadata (host/chains/bytes from the clash API, fetched via
   /// the extension) into capturedRequests. This is connection
@@ -110,6 +117,11 @@ final class FeatureStore: ObservableObject {
     caCertPEM = d.string(forKey: "feat.caCert") ?? ""
     caName = d.string(forKey: "feat.caName") ?? ""
     caSerial = d.string(forKey: "feat.caSerial") ?? ""
+    mitmSkipVerify = d.bool(forKey: "feat.mitmSkipVerify")
+    mitmHTTP2 = d.object(forKey: "feat.mitmHTTP2") == nil
+      || d.bool(forKey: "feat.mitmHTTP2")
+    mitmBlockQUIC = d.object(forKey: "feat.mitmBlockQUIC") == nil
+      || d.bool(forKey: "feat.mitmBlockQUIC")
     tempRules = decode(d.data(forKey: "feat.tempRules")) ?? []
     savedCaptures = decode(d.data(forKey: "feat.savedCaptures")) ?? []
     trafficAgg = decode(d.data(forKey: "feat.trafficAgg")) ?? [:]
@@ -173,6 +185,9 @@ final class FeatureStore: ObservableObject {
     d.set(caCertPEM, forKey: "feat.caCert")
     d.set(caName, forKey: "feat.caName")
     d.set(caSerial, forKey: "feat.caSerial")
+    d.set(mitmSkipVerify, forKey: "feat.mitmSkipVerify")
+    d.set(mitmHTTP2, forKey: "feat.mitmHTTP2")
+    d.set(mitmBlockQUIC, forKey: "feat.mitmBlockQUIC")
     d.set(try? JSONEncoder().encode(tempRules), forKey: "feat.tempRules")
     d.set(try? JSONEncoder().encode(savedCaptures),
           forKey: "feat.savedCaptures")
@@ -428,7 +443,87 @@ final class FeatureStore: ObservableObject {
     caSerial = doc["serial"] ?? ""
     UserDefaults.standard.set(doc["key_pem"] ?? "", forKey: "feat.caKey")
     save()
-    return "CA 已生成，导出证书后到系统设置安装并信任"
+    return "CA 已生成，点安装证书在浏览器下载描述文件"
+  }
+
+  var caKeyPEM: String {
+    UserDefaults.standard.string(forKey: "feat.caKey") ?? ""
+  }
+
+  /// Master switch (home MitM card), default on when never set.
+  var mitmMasterOn: Bool {
+    let d = UserDefaults.standard
+    return d.object(forKey: "feature.mitm") == nil
+      || d.bool(forKey: "feature.mitm")
+  }
+
+  /// Interception can only run with a CA and at least one
+  /// hostname; TunnelModel checks this before injecting the
+  /// mitm section into the profile at start.
+  var mitmReady: Bool {
+    mitmMasterOn && !caCertPEM.isEmpty && !caKeyPEM.isEmpty
+      && !mitmHosts.isEmpty
+  }
+
+  /// Profile mitm section for CoreBuildProfile (route rules).
+  var mitmProfileSection: [String: Any] {
+    ["enabled": true, "hosts": mitmHosts,
+     "skip_verify": mitmSkipVerify, "http2": mitmHTTP2,
+     "block_quic": mitmBlockQUIC]
+  }
+
+  /// Runtime config for the extension MitM server, handed over
+  /// in providerConfiguration. upstreamPort comes from
+  /// BuildProfile (the sing-box mixed inbound to CONNECT back
+  /// through). Rewrite rules ride along; the rewrite master
+  /// switch empties them.
+  func mitmRuntimeJSON(upstreamPort: Int) -> String {
+    let d = UserDefaults.standard
+    let rewriteOn = d.object(forKey: "feature.rewrite") == nil
+      || d.bool(forKey: "feature.rewrite")
+    let rules = rewriteOn
+      ? rewrites.filter(\.enabled).map { item in
+          ["type": item.type, "pattern": item.pattern,
+           "replacement": item.replacement, "header": item.header,
+           "value": item.value, "status": item.status,
+           "body": item.body, "enabled": true] as [String: Any]
+        }
+      : []
+    let doc: [String: Any] = [
+      "hosts": mitmHosts, "ca_cert_pem": caCertPEM,
+      "ca_key_pem": caKeyPEM, "skip_verify": mitmSkipVerify,
+      "http2": mitmHTTP2, "rewrites": rules,
+      "listen_port": 18083, "upstream_port": upstreamPort,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: doc)
+    else { return "" }
+    return String(data: data, encoding: .utf8) ?? ""
+  }
+
+  /// System trust state for the CA, Surge 系统已信任 row.
+  /// Evaluates the self-signed CA against the system trust
+  /// store without adding it as an anchor: success only when
+  /// the profile is installed AND full trust is enabled in
+  /// Certificate Trust Settings.
+  func caTrustState() -> String {
+    if caCertPEM.isEmpty { return "未生成" }
+    let b64 = caCertPEM
+      .replacingOccurrences(of: "-----BEGIN CERTIFICATE-----", with: "")
+      .replacingOccurrences(of: "-----END CERTIFICATE-----", with: "")
+      .components(separatedBy: .whitespacesAndNewlines).joined()
+    guard let der = Data(base64Encoded: b64),
+      let cert = SecCertificateCreateWithData(nil, der as CFData)
+    else { return "证书数据损坏" }
+    var trust: SecTrust?
+    let policy = SecPolicyCreateBasicX509()
+    guard SecTrustCreateWithCertificates(
+      cert, policy, &trust) == errSecSuccess, let trust
+    else { return "未安装或未信任" }
+    var error: CFError?
+    if SecTrustEvaluateWithError(trust, &error) {
+      return "系统已信任"
+    }
+    return "未安装或未信任"
   }
 
   private func startCron() {
@@ -754,6 +849,12 @@ private struct RewriteTester: View {
 
 // MARK: MitM
 
+/// Surge HTTPS 解密 page: certificate row with system trust
+/// state, generate, install (loopback HTTP server + browser
+/// download of the mobileconfig, which triggers the system
+/// profile install flow), the three Surge options, crt/p12
+/// export, and the hostname list. Interception itself runs in
+/// the extension (core/mitm.go); changes apply on next connect.
 struct MitMView: View {
   @ObservedObject var store = FeatureStore.shared
   /// Home MitM card: 主机名 button puts the hosts section first.
@@ -761,56 +862,265 @@ struct MitMView: View {
   @AppStorage("feature.mitm") private var masterOn = true
   @State private var newHost = ""
   @State private var message = ""
+  @State private var trustState = ""
+  @State private var confirmRegenerate = false
+  @State private var crtFile: URL?
+  @State private var p12File: URL?
+
   var body: some View {
     List {
       Section {
         Toggle("MitM", isOn: $masterOn)
-        Text("CA 证书与主机名配置。关闭后不能生成证书或改主机名。")
+        Text("命中主机名的 HTTPS 流量在隧道内解密，可配合 HTTP 重写规则改请求与响应。改动在下次连接时生效；tsubasa 整机模式不拦截，sing-box 分流模式生效。")
           .font(.caption).foregroundColor(.secondary)
       }
       if focusHosts {
         hostsSection
-        caSection
+        caSections
       } else {
-        caSection
+        caSections
         hostsSection
       }
     }
-    .navigationTitle("MitM")
+    .navigationTitle("HTTPS 解密")
+    .onAppear {
+      trustState = store.caTrustState()
+      prepareExports()
+    }
+    .confirmationDialog("生成新的 CA 证书？", isPresented: $confirmRegenerate) {
+      Button("生成新的 CA 证书", role: .destructive) {
+        message = store.generateCA()
+        trustState = store.caTrustState()
+        prepareExports()
+      }
+      Button("取消", role: .cancel) {}
+    } message: {
+      Text("旧证书立即失效，需要重新安装并信任新证书。")
+    }
   }
 
-  private var caSection: some View {
-      Section {
-        if store.caCertPEM.isEmpty {
-          Button("生成 CA 证书") { message = store.generateCA() }
-        } else {
-          LabeledContent("名称", value: store.caName)
-          LabeledContent("序列号", value: store.caSerial)
-          ShareLink(item: store.caCertPEM) { Text("导出证书（.pem）") }
-          Text("安装：导出后用文件 App 打开安装描述文件，再到 设置→通用→关于本机→证书信任设置 打开完全信任。不要分享私钥。")
-            .font(.caption).foregroundColor(.secondary)
-          Button("重新生成", role: .destructive) { message = store.generateCA() }
+  @ViewBuilder private var caSections: some View {
+    Section {
+      if store.caCertPEM.isEmpty {
+        Button("生成 CA 证书") {
+          message = store.generateCA()
+          trustState = store.caTrustState()
+          prepareExports()
         }
-        if !message.isEmpty { Text(message).font(.caption) }
-      } header: { MaoSectionHeader("CA 证书") }
+      } else {
+        HStack(spacing: 12) {
+          Image(systemName: "doc.text.fill")
+            .font(.title2).foregroundColor(.blue)
+          VStack(alignment: .leading, spacing: 2) {
+            Text("\(store.caName) \(String(store.caSerial.prefix(8)))")
+            Text(trustState)
+              .font(.caption)
+              .foregroundColor(trustState == "系统已信任" ? .green : .orange)
+          }
+          Spacer()
+          Button("刷新") { trustState = store.caTrustState() }
+            .font(.caption)
+        }
+      }
+      if !message.isEmpty { Text(message).font(.caption) }
+    } header: { MaoSectionHeader("证书") }
       .disabled(!masterOn)
+
+    if !store.caCertPEM.isEmpty {
+      Section {
+        Button("生成新的 CA 证书") { confirmRegenerate = true }
+          .foregroundColor(.primary)
+      } footer: {
+        Text("序列号 \(store.caSerial)")
+          .font(.caption2)
+      }
+      .disabled(!masterOn)
+
+      Section {
+        Button {
+          installCertificate()
+        } label: {
+          HStack {
+            Text("安装证书").foregroundColor(.primary)
+            Spacer()
+            Image(systemName: "chevron.right")
+              .font(.caption).foregroundColor(.secondary)
+          }
+        }
+      } footer: {
+        Text(trustState == "系统已信任"
+          ? "CA 证书已安装且已被信任，不需要再次进行安装。"
+          : "点开后在浏览器下载描述文件，再到 设置→通用→VPN与设备管理 安装，然后在 设置→通用→关于本机→证书信任设置 打开完全信任。")
+      }
+      .disabled(!masterOn)
+
+      Section {
+        Toggle("跳过服务端证书验证", isOn: Binding(
+          get: { store.mitmSkipVerify },
+          set: { store.mitmSkipVerify = $0; store.save() }))
+        Toggle("MITM over HTTP/2", isOn: Binding(
+          get: { store.mitmHTTP2 },
+          set: { store.mitmHTTP2 = $0; store.save() }))
+        Text("使用 HTTP/2 协议进行 MITM 解密，可在高并发下优化性能。")
+          .font(.caption).foregroundColor(.secondary)
+        Toggle("自动屏蔽 QUIC", isOn: Binding(
+          get: { store.mitmBlockQUIC },
+          set: { store.mitmBlockQUIC = $0; store.save() }))
+        Text("当 QUIC 连接（即 HTTP/3）命中 MITM 主机名列表时，自动阻止该 QUIC 连接，使得连接回退至 HTTP/2 或 HTTP/1.1，以使得其可被 MITM。")
+          .font(.caption).foregroundColor(.secondary)
+      } header: { MaoSectionHeader("选项") }
+        .disabled(!masterOn)
+
+      Section {
+        if let crtFile {
+          ShareLink(item: crtFile) {
+            Text("将证书导出至 .crt 文件").foregroundColor(.primary)
+          }
+        }
+        if let p12File {
+          ShareLink(item: p12File) {
+            Text("将证书导出至 .p12 文件").foregroundColor(.primary)
+          }
+        }
+        Text(".p12 含私钥，不要分享给任何人。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      .disabled(!masterOn)
+    }
   }
 
   private var hostsSection: some View {
-      Section {
-        ForEach(store.mitmHosts, id: \.self) { Text($0) }
-          .onDelete { store.mitmHosts.remove(atOffsets: $0); store.save() }
-        HStack {
-          TextField("*.example.com", text: $newHost).autocapitalization(.none)
-          Button("添加") {
-            let host = newHost.trimmingCharacters(in: .whitespaces)
-            if !host.isEmpty && !store.mitmHosts.contains(host) {
-              store.mitmHosts.append(host); store.save(); newHost = ""
-            }
+    Section {
+      ForEach(store.mitmHosts, id: \.self) { Text($0) }
+        .onDelete { store.mitmHosts.remove(atOffsets: $0); store.save() }
+      HStack {
+        TextField("*.example.com", text: $newHost).autocapitalization(.none)
+        Button("添加") {
+          let host = newHost.trimmingCharacters(in: .whitespaces)
+          if !host.isEmpty && !store.mitmHosts.contains(host) {
+            store.mitmHosts.append(host); store.save(); newHost = ""
           }
         }
-      } header: { MaoSectionHeader("MitM 主机名") }
-      .disabled(!masterOn)
+      }
+    } header: { MaoSectionHeader("MitM 主机名") } footer: {
+      Text("*.example.com 匹配子域名，-*.example.com 排除。只解密列表内主机名，其余流量不拦截。")
+    }
+    .disabled(!masterOn)
+  }
+
+  /// Surge 安装证书: serve the mobileconfig from a loopback
+  /// HTTP server and open it in the browser; Safari handing a
+  /// downloaded profile to the system is what starts install.
+  private func installCertificate() {
+    var err: NSError?
+    let profile = CoreMobileConfig(store.caCertPEM, store.caName, &err)
+    if let err {
+      message = err.localizedDescription
+      return
+    }
+    CertInstallServer.shared.serve(profile: profile) { url in
+      DispatchQueue.main.async {
+        if let url {
+          message = "已在浏览器打开描述文件下载"
+          UIApplication.shared.open(url)
+        } else {
+          message = "本地安装服务启动失败"
+        }
+      }
+    }
+  }
+
+  private func prepareExports() {
+    crtFile = nil
+    p12File = nil
+    guard !store.caCertPEM.isEmpty else { return }
+    let dir = FileManager.default.temporaryDirectory
+    let crt = dir.appendingPathComponent("mao-mitm-ca.crt")
+    if (try? store.caCertPEM.write(to: crt, atomically: true,
+                                   encoding: .utf8)) != nil {
+      crtFile = crt
+    }
+    var err: NSError?
+    let p12 = CoreExportP12(store.caCertPEM, store.caKeyPEM,
+                            store.caName, &err)
+    if err == nil, let data = Data(base64Encoded: p12) {
+      let file = dir.appendingPathComponent("mao-mitm-ca.p12")
+      if (try? data.write(to: file)) != nil {
+        p12File = file
+      }
+    }
+  }
+}
+
+/// One-shot loopback HTTP server for the CA profile download.
+/// Listens on an ephemeral 127.0.0.1 port, answers any GET
+/// with the mobileconfig, and stops after the download or
+/// two minutes. Loopback only: the CA profile never leaves
+/// the device over the network.
+final class CertInstallServer {
+  static let shared = CertInstallServer()
+  private var listener: NWListener?
+  private var profile = ""
+  private let queue = DispatchQueue(label: "mao.cert-install")
+
+  func serve(profile: String, ready: @escaping (URL?) -> Void) {
+    self.profile = profile
+    listener?.cancel()
+    let params = NWParameters.tcp
+    params.allowLocalEndpointReuse = true
+    params.requiredLocalEndpoint = NWEndpoint.hostPort(
+      host: NWEndpoint.Host("127.0.0.1"), port: .any)
+    guard let listener = try? NWListener(using: params) else {
+      ready(nil)
+      return
+    }
+    self.listener = listener
+    var answered = false
+    listener.stateUpdateHandler = { [weak self] state in
+      switch state {
+      case .ready:
+        if !answered, let port = listener.port {
+          answered = true
+          ready(URL(string:
+            "http://127.0.0.1:\(port.rawValue)/mao-mitm.mobileconfig"))
+        }
+      case .failed, .cancelled:
+        if !answered {
+          answered = true
+          ready(nil)
+        }
+        self?.listener = nil
+      default:
+        break
+      }
+    }
+    listener.newConnectionHandler = { [weak self] connection in
+      self?.handle(connection)
+    }
+    listener.start(queue: queue)
+    queue.asyncAfter(deadline: .now() + 120) { [weak self] in
+      self?.listener?.cancel()
+      self?.listener = nil
+    }
+  }
+
+  private func handle(_ connection: NWConnection) {
+    connection.start(queue: queue)
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) {
+      [weak self] _, _, _, _ in
+      guard let self else { connection.cancel(); return }
+      let body = Data(self.profile.utf8)
+      let head = "HTTP/1.1 200 OK\r\n"
+        + "Content-Type: application/x-apple-aspen-config\r\n"
+        + "Content-Disposition: attachment; filename=\"mao-mitm.mobileconfig\"\r\n"
+        + "Content-Length: \(body.count)\r\n"
+        + "Connection: close\r\n\r\n"
+      var response = Data(head.utf8)
+      response.append(body)
+      connection.send(content: response, completion: .contentProcessed { _ in
+        connection.cancel()
+      })
+    }
   }
 }
 

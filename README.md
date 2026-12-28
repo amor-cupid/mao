@@ -56,7 +56,13 @@ Done (2026-12-28 大补齐, 真机确认 pending):
       规则命中检视 (GeoSite 浏览器)
 - [x] 覆写 (Override 本地/远程模块, 启用/禁用, 搜索,
       连接时合并进配置)
-- [x] MitM CA (Go 核心生成, 导出安装/信任, 主机名列表)
+- [x] MitM HTTPS 解密 (Surge 式: 证书行+系统信任状态, 安装证书
+      本地 HTTP 服务浏览器下载 mobileconfig, 跳过服务端验证/
+      HTTP2/自动屏蔽 QUIC 选项, 导出 .crt/.p12, 主机名列表含
+      -排除; 扩展内真实拦截引擎 core/mitm.go: sing-box 规则
+      把命中主机名 TCP 80/443 重定向 loopback MitM 服务,
+      CA 伪造叶子证书解密, 改写规则作用真实流量, 上游经
+      sing-box mixed 入站 CONNECT 回原分流)
 - [x] HTTP 改写 (URL/头部/正文/模拟响应 + 测试台真实执行)
 - [x] 脚本/面板/定时脚本 (JavaScriptCore, $done/$notification/
       $persistentStore/$httpClient)
@@ -88,8 +94,8 @@ Done (2026-12-28 DNS/规则/代理/配置/测速, 真机确认 pending):
       延迟/抖动/下载/上传/机房 colo/出口 IP/网络 AS
 
 Remaining gap:
-- [ ] MitM/改写/脚本作用于隧道内真实流量 (需扩展内 MitM 引擎,
-      现在 CA/主机名/规则/脚本在 App 内真实可用, 流量拦截未接)
+- [ ] 脚本改写作用于隧道内真实流量 (MitM/改写已接真实流量;
+      脚本 $request/$response 拦截未接)
 - [ ] 应用图标定制, iPerf
 
 Layout:

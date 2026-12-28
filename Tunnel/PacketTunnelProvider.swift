@@ -111,6 +111,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       startSingBox(config: config,
                    manifest: conf[Shared.ruleSetsKey] as? String ?? "{}",
                    tsubasaInitial: conf[Shared.tsubasaInitialKey] as? String ?? "",
+                   mitm: conf[Shared.mitmKey] as? String ?? "",
                    completionHandler: completionHandler)
     default:
       completionHandler(problem("unknown engine \(engine)"))
@@ -131,7 +132,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     DispatchQueue.global(qos: .userInitiated).async {
       switch self.engine {
       case "tsubasa": CoreStopTsubasa()
-      case "singbox": CoreStopTsubasaProxy(); CoreStopSingBox()
+      case "singbox": CoreStopMitM(); CoreStopTsubasaProxy(); CoreStopSingBox()
       default: break
       }
       completionHandler()
@@ -152,6 +153,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "connections": self.listConnections(completionHandler: completionHandler)
       case "select": self.selectOutbound(group: request.tag ?? "", member: request.url ?? "", completionHandler: completionHandler)
       case "selfcheck": self.selfCheck(completionHandler: completionHandler)
+      case "mitmStats": completionHandler?(CoreMitMStats().data(using: .utf8))
       case "tsubasa":
         self.switchTsubasaProxy(tag: request.tag ?? "")
         completionHandler?("ok".data(using: .utf8))
@@ -468,8 +470,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   private func startSingBox(config: String, manifest: String,
-                            tsubasaInitial: String,
+                            tsubasaInitial: String, mitm: String,
                             completionHandler: @escaping (Error?) -> Void) {
+    // MitM server first: the compiled route rules redirect
+    // listed hostnames to 127.0.0.1:18083, so if it cannot
+    // bind, starting sing-box would black-hole those hosts.
+    // Fail the tunnel start with the reason instead.
+    if !mitm.isEmpty {
+      var mitmError: NSError?
+      if CoreStartMitM(mitm, &mitmError) {
+        appendLog("mitm up 127.0.0.1:18083")
+      } else {
+        completionHandler(problem(
+          "mitm start failed: \(mitmError?.localizedDescription ?? "?")"))
+        return
+      }
+    }
     let base = stateDirectory()
     var error: NSError?
     // Bundled CN rule sets the generated config points at (local

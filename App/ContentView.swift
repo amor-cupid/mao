@@ -285,7 +285,7 @@ private struct HomeView: View {
 
   private var mitmCard: some View {
     ModuleCard(icon: "lock.slash.fill", title: "MitM", color: .pink,
-               desc: "生成 MitM CA 证书并配置主机名，为解密 HTTPS 流量做准备。主机名 \(store.mitmHosts.count) 个，证书\(store.caCertPEM.isEmpty ? "未生成" : "已生成")",
+               desc: "解密命中主机名的 HTTPS 流量，配合 HTTP 重写改请求与响应。主机名 \(store.mitmHosts.count) 个，证书\(store.caCertPEM.isEmpty ? "未生成" : "已生成")",
                toggle: $mitmOn) {
       ModuleButtons {
         ModuleLink("配置") { MitMView() }

@@ -67,6 +67,10 @@ type Profile struct {
 	// node tag. DialerProxy compiles to sing-box detour,
 	// InterfaceName to bind_interface.
 	NodeMeta map[string]NodeMeta `json:"node_meta,omitempty"`
+	// MitM: injected by the app at start from the MitM page
+	// (never stored in the YAML); compiles to intercept route
+	// rules plus a loopback upstream inbound. See mitm.go.
+	MitM *ProfileMitM `json:"mitm,omitempty"`
 }
 
 type NodeMeta struct {
@@ -280,9 +284,13 @@ func BuildProfile(profileJSON string) (string, error) {
 		}
 		tsubasaJSON = string(tb)
 	}
-	b, err := json.Marshal(map[string]string{
+	out := map[string]string{
 		"engine": "singbox", "config": cfg, "rulesets": manifestJSON,
-		"tsubasa": tsubasaJSON})
+		"tsubasa": tsubasaJSON}
+	if prof.MitM != nil && prof.MitM.Enabled {
+		out["mitmUpstream"] = fmt.Sprintf("%d", mitmUpstreamPort(&prof))
+	}
+	b, err := json.Marshal(out)
 	return string(b), err
 }
 
@@ -683,6 +691,13 @@ func (prof *Profile) compile() (string, map[string]string, map[string]string, er
 		rules = append(rules,
 			map[string]any{"protocol": "dns", "action": "hijack-dns"})
 	}
+	// MitM intercept rules sit right after sniff/hijack-dns so
+	// they win over user split rules (Surge semantics: listed
+	// hostnames decrypt regardless of policy), but only match
+	// tun-in flows; upstream re-entry cannot loop.
+	if prof.MitM != nil && prof.MitM.Enabled {
+		rules = append(rules, mitmRouteRules(prof.MitM)...)
+	}
 	rules = append(rules,
 		map[string]any{"ip_is_private": true, "outbound": "direct"})
 	ruleSets := map[string]string{}
@@ -867,6 +882,16 @@ func (prof *Profile) compile() (string, map[string]string, map[string]string, er
 			"listen": listen, "listen_port": port,
 		})
 	}
+	// MitM upstream re-entry: the interception server CONNECTs
+	// back through this loopback mixed inbound so decrypted
+	// traffic follows the normal groups/rules/final. Reuse the
+	// configured mixed port when one exists.
+	if prof.MitM != nil && prof.MitM.Enabled && prof.MixedPort <= 0 && !prof.ExternalAccess {
+		inbounds = append(inbounds, map[string]any{
+			"type": "mixed", "tag": "mitm-upstream",
+			"listen": "127.0.0.1", "listen_port": MitMUpstreamPort,
+		})
+	}
 	cfg := map[string]any{
 		// warn, not info: at info sing-box logs every connection and
 		// DNS query through WriteLog into the extension, which then
@@ -999,4 +1024,17 @@ func dnsServerEntry(entry, tag, detour, bootstrapTag string, known map[string]bo
 		server["domain_resolver"] = bootstrapTag
 	}
 	return server
+}
+
+// mitmUpstreamPort is where the MitM server CONNECTs back into
+// sing-box: the configured mixed port when present, else the
+// dedicated loopback inbound compile adds.
+func mitmUpstreamPort(prof *Profile) int {
+	if prof.MixedPort > 0 {
+		return prof.MixedPort
+	}
+	if prof.ExternalAccess {
+		return 7890
+	}
+	return MitMUpstreamPort
 }
