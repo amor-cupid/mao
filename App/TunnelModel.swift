@@ -436,14 +436,17 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  /// 切换打断: drop every live connection via the clash API so
-  /// traffic re-dials through the newly selected node.
+  /// 切换打断 / 断开全部: ask the extension to drop every live
+  /// connection (it DELETEs its own clash API) so traffic
+  /// re-dials through the newly selected node. The app process
+  /// must not call 127.0.0.1:9090 directly: that API only exists
+  /// inside the extension while sing-box runs.
   func closeAllConnections() async {
     guard connected else { return }
     guard let session = manager?.connection as? NETunnelProviderSession,
       let data = try? JSONEncoder().encode(TunnelRequest(op: "closeConnections"))
     else { return }
-    _ = try? await session.sendProviderMessage(data)
+    try? session.sendProviderMessage(data) { _ in }
   }
 
   private func setGroupDefault(_ groupTag: String, member: String) {
@@ -1278,13 +1281,6 @@ final class TunnelModel: ObservableObject {
       return "\(host):\(port)  \(chains)  ↑\(up) ↓\(down)"
     }
     return (rows, "共 \(rows.count) 条")
-  }
-
-  func closeAllConnections() async {
-    guard let url = URL(string: "http://127.0.0.1:9090/connections") else { return }
-    var request = URLRequest(url: url)
-    request.httpMethod = "DELETE"
-    _ = try? await URLSession.shared.data(for: request)
   }
 
   func setOnDemand(enabled: Bool, ssids: String) {
