@@ -182,11 +182,34 @@ private struct HomeView: View {
                color: .blue, desc: nil, toggle: nil) {
       VStack(alignment: .leading, spacing: 0) {
         modeRow("direct", "直接连接", "所有请求直连，不走代理")
-        modeRow("global", "全局代理", "所有请求走当前代理")
+        NavigationLink(destination: GlobalPickerView(model: model)) {
+          HStack(spacing: 12) {
+            Image(systemName: "checkmark")
+              .font(.headline).foregroundColor(.primary)
+              .opacity(model.mode == "global" ? 1 : 0)
+              .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+              Text("全局代理").font(.title3).foregroundColor(.primary)
+              Text("所有请求走 \(model.globalOutbound)，点开选节点")
+                .font(.subheadline).foregroundColor(.secondary)
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+              .font(.caption).foregroundColor(.secondary)
+          }
+          .padding(.vertical, 10)
+          .padding(.horizontal, 12)
+          .background(model.mode == "global"
+            ? Color.primary.opacity(0.07) : Color.clear)
+          .cornerRadius(12)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
         modeRow("rule", "规则模式", "使用规则系统决定如何处理请求")
       }
       ModuleButtons {
         ModuleLink("代理服务器") { ProxyListView(model: model) }
+        ModuleLink("应用分流") { ServiceSplitView(model: model) }
         ModuleLink("代理规则") { RulesListView(model: model) }
       }
     }

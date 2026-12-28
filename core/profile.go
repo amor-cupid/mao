@@ -30,6 +30,9 @@ type Profile struct {
 	DNS    ProfileDNS     `json:"dns"`
 	Rules  []ProfileRule  `json:"rules,omitempty"`
 	Final  string         `json:"final,omitempty"`
+	// GlobalOutbound: node/group picked on the global-mode page.
+	// Global mode sends everything there and skips user rules.
+	GlobalOutbound string `json:"global_outbound,omitempty"`
 	// RuleSetURLs: remote rule-set tag -> download URL (from Clash
 	// rule-providers). Compiled as remote sets via the proxy.
 	RuleSetURLs map[string]string `json:"rule_set_urls,omitempty"`
@@ -409,6 +412,10 @@ func (prof *Profile) compile() (string, error) {
 	if prof.Mode == "direct" {
 		proxyTag = "direct"
 	}
+	if prof.Mode == "global" && prof.GlobalOutbound != "" &&
+		known[prof.GlobalOutbound] && !tsubasaTags[prof.GlobalOutbound] {
+		proxyTag = prof.GlobalOutbound
+	}
 
 	// DNS, Clash/mihomo semantics mapped to sing-box:
 	// nameserver = primary (direct unless respect-rules), fallback
@@ -681,7 +688,13 @@ func (prof *Profile) compile() (string, error) {
 	seenRules := map[string]bool{}
 	hasGeositeCN := false
 	hasGeoIPCN := false
-	for i, r := range prof.Rules {
+	userRules := prof.Rules
+	if prof.Mode != "rule" {
+		// Global/direct: everything follows final, user split
+		// rules must not divert traffic (global picker bug).
+		userRules = nil
+	}
+	for i, r := range userRules {
 		// Exact duplicates (screenshot 2026-12-28: GEOSITE cn
 		// twice) collapse to one; first occurrence wins so rule
 		// order semantics stay.

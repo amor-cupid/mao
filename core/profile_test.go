@@ -42,7 +42,7 @@ func TestDefaultProfileBuilds(t *testing.T) {
 }
 
 func TestProfileCustomRuleAndMode(t *testing.T) {
-	prof := `{"name":"t","mode":"global","nodes":["` + hy2Link + `"],
+	prof := `{"name":"t","mode":"rule","nodes":["` + hy2Link + `"],
 		"dns":{"fake_ip":false,"remote":"8.8.8.8","local":"223.5.5.5","cn_direct":true},
 		"rules":[{"domain_suffix":["openai.com"],"outbound":"hy2-node"},
 		         {"geoip":"cn","outbound":"direct"}],
@@ -108,5 +108,61 @@ func TestProfileValidation(t *testing.T) {
 		if _, err := BuildProfile(bad); err == nil {
 			t.Fatalf("expected error for %s", bad)
 		}
+	}
+}
+
+// 应用分流页生成的规则形状: GEOSITE 服务 + 域名后缀服务,
+// 指向策略组与直达节点, 必须能编译并写回 Clash YAML。
+func TestServiceRouteRulesBuild(t *testing.T) {
+	prof := `{"name":"t","mode":"rule","nodes":["` + hy2Link + `","` + realityLink + `"],
+		"groups":[{"tag":"Proxy","type":"selector","outbounds":["hy2-node","reality-node","direct"],"default":"hy2-node"}],
+		"dns":{"fake_ip":true,"remote":"1.1.1.1","local":"223.5.5.5","cn_direct":true},
+		"rules":[{"geosite":"youtube","outbound":"reality-node"},
+		         {"domain_suffix":["douyin.com","snssdk.com"],"outbound":"direct"},
+		         {"geosite":"google-gemini","outbound":"Proxy"}],
+		"final":"Proxy"}`
+	out, err := BuildProfile(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`geosite-youtube`, `geosite-google-gemini`, `douyin.com`, `snssdk.com`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("built config missing %s", want)
+		}
+	}
+	yaml, err := ProfileToClashYAML(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"GEOSITE,YOUTUBE,reality-node",
+		"DOMAIN-SUFFIX,douyin.com,DIRECT",
+		"GEOSITE,GOOGLE-GEMINI,Proxy",
+	} {
+		if !strings.Contains(yaml, want) {
+			t.Fatalf("yaml missing %s\n%s", want, yaml)
+		}
+	}
+}
+
+// 全局模式选节点: final 指向所选节点, 分流规则不参与。
+func TestGlobalOutboundBuild(t *testing.T) {
+	prof := `{"name":"t","mode":"global","global_outbound":"reality-node",
+		"nodes":["` + hy2Link + `","` + realityLink + `"],
+		"groups":[{"tag":"Proxy","type":"selector","outbounds":["hy2-node","direct"],"default":"hy2-node"}],
+		"dns":{"fake_ip":true,"remote":"1.1.1.1","local":"223.5.5.5","cn_direct":true},
+		"rules":[{"geosite":"youtube","outbound":"hy2-node"}],
+		"final":"Proxy"}`
+	out, err := BuildProfile(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `\"final\":\"reality-node\"`) {
+		t.Fatalf("global final not picked node: %s", out)
+	}
+	if strings.Contains(out, "geosite-youtube") {
+		t.Fatalf("global mode must skip split rules: %s", out)
 	}
 }

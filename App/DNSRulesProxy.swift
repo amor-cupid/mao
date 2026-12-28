@@ -328,6 +328,18 @@ struct RulesListView: View {
 
   var body: some View {
     List {
+      Section("应用分流") {
+        NavigationLink(destination: ServiceSplitView(model: model)) {
+          HStack {
+            Image(systemName: "arrow.triangle.branch").foregroundColor(.blue)
+            VStack(alignment: .leading, spacing: 2) {
+              Text("哪个应用走哪个节点")
+              Text("点应用选策略组或节点，自动生成规则")
+                .font(.caption).foregroundColor(.secondary)
+            }
+          }
+        }
+      }
       Section("DNS") {
         NavigationLink(destination: DNSSettingsView(model: model)) {
           HStack {
@@ -426,6 +438,221 @@ struct RulesListView: View {
           ? Color.green.opacity(0.2) : Color.blue.opacity(0.2))
         .cornerRadius(6)
     }
+  }
+}
+
+// MARK: - 应用分流 (service -> group/node picker)
+
+struct ServiceSplitView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var search = ""
+
+  private var services: [TunnelModel.ServiceRoute] {
+    TunnelModel.serviceCatalog.filter {
+      search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
+    }
+  }
+
+  var body: some View {
+    List {
+      Section {
+        ForEach(services) { service in
+          NavigationLink(destination: ServiceRoutePickerView(
+            model: model, service: service)) {
+            HStack(spacing: 12) {
+              Image(systemName: service.icon)
+                .foregroundColor(.blue).frame(width: 26)
+              VStack(alignment: .leading, spacing: 2) {
+                Text(service.name)
+                Text(service.matchLabel)
+                  .font(.caption).foregroundColor(.secondary).lineLimit(1)
+              }
+              Spacer()
+              Text(model.serviceOutbound(service) ?? "跟随默认")
+                .font(.caption)
+                .padding(.horizontal, 8).padding(.vertical, 2)
+                .background(model.serviceOutbound(service) == nil
+                  ? Color.secondary.opacity(0.15)
+                  : Color.blue.opacity(0.2))
+                .cornerRadius(6)
+            }
+          }
+        }
+      } footer: {
+        Text("点应用选策略组或节点，保存即生成规则写回配置（置于规则最前优先命中），断开重连生效。iOS 隧道拿不到来源应用，按服务域名/GEOSITE 分流。抖音与 TikTok 共用部分域名，两边都设时排在规则前面的先生效。")
+          .font(.caption)
+      }
+    }
+    .navigationTitle("应用分流")
+    .searchable(text: $search, prompt: "搜索应用")
+  }
+}
+
+struct ServiceRoutePickerView: View {
+  @ObservedObject var model: TunnelModel
+  let service: TunnelModel.ServiceRoute
+  @Environment(\.dismiss) private var dismiss
+  @State private var saved = ""
+
+  private var current: String? { model.serviceOutbound(service) }
+  private var groups: [String] { (model.profile?.groups ?? []).map(\.tag) }
+  private var nodes: [String] { model.profileNodeTags }
+
+  var body: some View {
+    List {
+      Section {
+        choiceRow("跟随默认", detail: "不生成专属规则，走其余规则/兜底",
+                  selected: current == nil) {
+          pick(nil)
+        }
+        choiceRow("direct 直连", detail: "不走代理",
+                  selected: current == "direct") { pick("direct") }
+        choiceRow("block 阻止", detail: "拒绝连接",
+                  selected: current == "block") { pick("block") }
+      }
+      if !groups.isEmpty {
+        Section("策略组") {
+          ForEach(groups, id: \.self) { tag in
+            choiceRow(tag, detail: groupDetail(tag),
+                      selected: current == tag) { pick(tag) }
+          }
+        }
+      }
+      if !nodes.isEmpty {
+        Section("节点（直达该节点，不经策略组）") {
+          ForEach(nodes, id: \.self) { tag in
+            choiceRow(tag, detail: nodeDetail(tag),
+                      selected: current == tag) { pick(tag) }
+          }
+        }
+      }
+      if groups.isEmpty && nodes.isEmpty {
+        Section {
+          Text("配置里还没有策略组和节点，先导入配置或添加节点。")
+            .font(.caption).foregroundColor(.secondary)
+        }
+      }
+      if !saved.isEmpty {
+        Section { Text(saved).font(.caption).foregroundColor(.green) }
+      }
+    }
+    .navigationTitle(service.name)
+  }
+
+  private func pick(_ outbound: String?) {
+    model.setServiceRoute(service, outbound: outbound)
+    saved = outbound == nil
+      ? "已清除 \(service.name) 专属规则，断开重连生效"
+      : "已保存：\(service.name) → \(outbound ?? "")，断开重连生效"
+    dismiss()
+  }
+
+  private func groupDetail(_ tag: String) -> String {
+    guard let group = (model.profile?.groups ?? []).first(where: { $0.tag == tag })
+    else { return "" }
+    let kind = group.type == "urltest" ? "自动测速" : "手动选择"
+    let now = group.default.map { "，当前 \($0)" } ?? ""
+    return "\(kind) · \(group.outbounds.count) 个成员\(now)"
+  }
+
+  private func nodeDetail(_ tag: String) -> String {
+    guard let idx = model.profileNodeTags.firstIndex(of: tag) else { return "" }
+    let node = model.profileNodes[idx]
+    return "\(node.protocolName) · \(node.server):\(String(node.port))"
+  }
+
+  private func choiceRow(_ title: String, detail: String, selected: Bool,
+                         action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).foregroundColor(.primary)
+          if !detail.isEmpty {
+            Text(detail).font(.caption).foregroundColor(.secondary)
+              .lineLimit(1)
+          }
+        }
+        Spacer()
+        if selected {
+          Image(systemName: "checkmark").foregroundColor(.blue)
+        }
+      }
+    }
+  }
+}
+
+// MARK: - 全局代理选节点
+
+struct GlobalPickerView: View {
+  @ObservedObject var model: TunnelModel
+  @Environment(\.dismiss) private var dismiss
+
+  private var groups: [String] { (model.profile?.groups ?? []).map(\.tag) }
+  private var nodes: [String] { model.profileNodeTags }
+
+  var body: some View {
+    List {
+      Section {
+        Text("全局模式下所有请求都走选中的策略组或节点，分流规则不参与。选中即切换到全局模式\(model.connected ? "并自动重连生效" : "，连接后生效")。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      if !groups.isEmpty {
+        Section("策略组") {
+          ForEach(groups, id: \.self) { tag in
+            row(tag, detail: groupDetail(tag))
+          }
+        }
+      }
+      if !nodes.isEmpty {
+        Section("节点") {
+          ForEach(nodes, id: \.self) { tag in
+            row(tag, detail: nodeDetail(tag))
+          }
+        }
+      }
+      if groups.isEmpty && nodes.isEmpty {
+        Section {
+          Text("配置里还没有策略组和节点，先导入配置或添加节点。")
+            .font(.caption).foregroundColor(.secondary)
+        }
+      }
+    }
+    .navigationTitle("全局代理")
+  }
+
+  private func row(_ tag: String, detail: String) -> some View {
+    Button {
+      model.setGlobalOutbound(tag)
+      dismiss()
+    } label: {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(tag).foregroundColor(.primary)
+          if !detail.isEmpty {
+            Text(detail).font(.caption).foregroundColor(.secondary)
+              .lineLimit(1)
+          }
+        }
+        Spacer()
+        if model.mode == "global" && model.globalOutbound == tag {
+          Image(systemName: "checkmark").foregroundColor(.blue)
+        }
+      }
+    }
+  }
+
+  private func groupDetail(_ tag: String) -> String {
+    guard let group = (model.profile?.groups ?? []).first(where: { $0.tag == tag })
+    else { return "" }
+    let kind = group.type == "urltest" ? "自动测速" : "手动选择"
+    let now = group.default.map { "，当前 \($0)" } ?? ""
+    return "\(kind) · \(group.outbounds.count) 个成员\(now)"
+  }
+
+  private func nodeDetail(_ tag: String) -> String {
+    guard let idx = model.profileNodeTags.firstIndex(of: tag) else { return "" }
+    let node = model.profileNodes[idx]
+    return "\(node.protocolName) · \(node.server):\(String(node.port))"
   }
 }
 

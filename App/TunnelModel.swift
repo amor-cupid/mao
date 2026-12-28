@@ -27,6 +27,7 @@ struct ProfileDoc: Codable {
   var dns: DNS?
   var rules: [Rule]?
   var final: String?
+  var global_outbound: String?
   var subscriptions: [String]?
   var hosts: [String: [String]]?
   var node_meta: [String: NodeMeta]?
@@ -1159,6 +1160,27 @@ final class TunnelModel: ObservableObject {
     mutateProfile { $0["mode"] = mode }
     FeatureStore.shared.recordEvent("出站模式切换为 \(mode)")
   }
+  /// Node/group global mode sends everything through.
+  var globalOutbound: String {
+    profile?.global_outbound ?? profile?.final ?? "Proxy"
+  }
+  /// Pick the global-mode node/group: switches mode to global,
+  /// saves the choice, and restarts a live tunnel so it applies
+  /// immediately instead of waiting for a manual reconnect.
+  func setGlobalOutbound(_ tag: String) {
+    mutateProfile { doc in
+      doc["mode"] = "global"
+      doc["global_outbound"] = tag
+    }
+    FeatureStore.shared.recordEvent("全局代理节点切换为 \(tag)")
+    if connected {
+      stop()
+      Task {
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        await start()
+      }
+    }
+  }
   func setFakeIP(_ on: Bool) {
     mutateProfile { doc in
       var dns = doc["dns"] as? [String: Any] ?? [:]
@@ -1301,6 +1323,98 @@ final class TunnelModel: ObservableObject {
     out += profileNodeTags
     var seen = Set<String>()
     return out.filter { seen.insert($0).inserted }
+  }
+
+  // MARK: 应用分流 (service -> group/node, generates rules)
+
+  /// One app/service row on the 分流 page. Matching is by GEOSITE
+  /// category when sing-geosite has one, else by domain suffixes.
+  /// iOS tunnels cannot see the source app, so this is the honest
+  /// equivalent: pick where each service's traffic goes.
+  struct ServiceRoute: Identifiable {
+    let name: String
+    let icon: String
+    let geosite: String?
+    let domains: [String]
+    var id: String { name }
+    var matchLabel: String {
+      if let geosite { return "GEOSITE \(geosite)" }
+      return domains.prefix(2).joined(separator: ", ")
+    }
+  }
+
+  static let serviceCatalog: [ServiceRoute] = [
+    ServiceRoute(name: "YouTube", icon: "play.rectangle.fill", geosite: "youtube", domains: []),
+    ServiceRoute(name: "Telegram", icon: "paperplane.fill", geosite: "telegram", domains: []),
+    ServiceRoute(name: "Twitter / X", icon: "at", geosite: "twitter", domains: []),
+    ServiceRoute(name: "Instagram", icon: "camera.fill", geosite: "instagram", domains: []),
+    ServiceRoute(name: "Meta / Facebook", icon: "person.2.fill", geosite: "facebook", domains: []),
+    ServiceRoute(name: "WhatsApp", icon: "phone.fill", geosite: "whatsapp", domains: []),
+    ServiceRoute(name: "TikTok", icon: "music.note", geosite: "tiktok", domains: []),
+    ServiceRoute(name: "抖音", icon: "music.note.list", geosite: nil,
+                 domains: ["douyin.com", "douyinvod.com", "amemv.com", "snssdk.com", "bytecdn.cn", "zijieapi.com"]),
+    ServiceRoute(name: "BiliBili", icon: "play.tv.fill", geosite: "bilibili", domains: []),
+    ServiceRoute(name: "Netflix", icon: "film.fill", geosite: "netflix", domains: []),
+    ServiceRoute(name: "Disney+", icon: "sparkles.tv.fill", geosite: "disney", domains: []),
+    ServiceRoute(name: "Spotify", icon: "headphones", geosite: "spotify", domains: []),
+    ServiceRoute(name: "GitHub", icon: "chevron.left.forwardslash.chevron.right", geosite: "github", domains: []),
+    ServiceRoute(name: "Google", icon: "magnifyingglass", geosite: "google", domains: []),
+    ServiceRoute(name: "Gemini", icon: "sparkles", geosite: "google-gemini", domains: []),
+    ServiceRoute(name: "ChatGPT / AI", icon: "brain.head.profile", geosite: nil,
+                 domains: ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "anthropic.com", "claude.ai"]),
+    ServiceRoute(name: "Apple", icon: "apple.logo", geosite: "apple", domains: []),
+    ServiceRoute(name: "Microsoft", icon: "square.grid.2x2.fill", geosite: "microsoft", domains: []),
+    ServiceRoute(name: "Steam", icon: "gamecontroller.fill", geosite: "steam", domains: []),
+    ServiceRoute(name: "国内站点", icon: "house.fill", geosite: "cn", domains: []),
+  ]
+
+  /// Current outbound for a service, from the first matching rule.
+  /// nil means no dedicated rule: traffic follows the rest of the
+  /// rule list / final.
+  func serviceOutbound(_ service: ServiceRoute) -> String? {
+    for rule in profile?.rules ?? [] {
+      if let geosite = service.geosite,
+        rule.geosite?.lowercased() == geosite { return rule.outbound }
+      if !service.domains.isEmpty,
+        let suffixes = rule.domain_suffix,
+        !Set(suffixes).isDisjoint(with: service.domains) {
+        return rule.outbound
+      }
+    }
+    return nil
+  }
+
+  /// Point a service at a group/node/direct/block, or clear it
+  /// (outbound nil = follow default). Old rules for the same
+  /// service are removed and the new one goes to the top so it
+  /// wins over broader rules below. Writes back to YAML through
+  /// mutateProfile; reconnect applies it.
+  func setServiceRoute(_ service: ServiceRoute, outbound: String?) {
+    mutateProfile { doc in
+      var rules = doc["rules"] as? [[String: Any]] ?? []
+      rules.removeAll { rule in
+        if let geosite = service.geosite,
+          (rule["geosite"] as? String)?.lowercased() == geosite {
+          return true
+        }
+        if !service.domains.isEmpty,
+          let suffixes = rule["domain_suffix"] as? [String],
+          !Set(suffixes).isDisjoint(with: service.domains) {
+          return true
+        }
+        return false
+      }
+      if let outbound {
+        var rule: [String: Any] = ["outbound": outbound]
+        if let geosite = service.geosite {
+          rule["geosite"] = geosite
+        } else {
+          rule["domain_suffix"] = service.domains
+        }
+        rules.insert(rule, at: 0)
+      }
+      doc["rules"] = rules
+    }
   }
 
   // MARK: 节点增删改 (manual form / QR scan, write back to YAML)
