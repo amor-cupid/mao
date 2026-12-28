@@ -674,9 +674,11 @@ func (prof *Profile) compile() (string, map[string]string, map[string]string, er
 
 	// Route rules.
 	rules := []any{}
-	if prof.Sniffer == nil || *prof.Sniffer {
-		rules = append(rules, map[string]any{"action": "sniff"})
-	}
+	// Always sniff: domain rules must see TLS SNI / HTTP Host for
+	// traffic that arrives by IP (DoH clients, QUIC, direct IPs).
+	// Clash sniffer.enable=false still routes by fake-ip domain;
+	// sing-box without sniff sends those flows to final only.
+	rules = append(rules, map[string]any{"action": "sniff"})
 	if dnsCfg.enabled() {
 		rules = append(rules,
 			map[string]any{"protocol": "dns", "action": "hijack-dns"})

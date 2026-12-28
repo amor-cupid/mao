@@ -853,6 +853,17 @@ final class TunnelModel: ObservableObject {
 
   /// Tap a profile node: select it for the next start and point the
   /// Proxy selector (if present) at it, so rules/final follow.
+  /// Ask the extension to run the loopback tsubasa proxy for a
+  /// tag (single instance): selecting a tsubasa group/node must
+  /// bring that instance up or its socks outbound dials nothing.
+  func requestTsubasaProxy(tag: String) {
+    guard connected,
+      let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "tsubasa", tag: tag))
+    else { return }
+    try? session.sendProviderMessage(data) { _ in }
+  }
+
   func selectProfileNode(_ node: NodeItem) {
     selected = node
     tsubasaEngine = false
@@ -887,6 +898,11 @@ final class TunnelModel: ObservableObject {
       }
     }
     persist()
+    if case .node(let nodeTag, let node) = resolveDelayTarget(tag: member),
+      !node.isSingBox
+    {
+      requestTsubasaProxy(tag: nodeTag)
+    }
     Task {
       await applyLiveSelection(groupTag: groupTag, member: member)
       if switchBreaksConnections, connected {
@@ -1166,12 +1182,13 @@ final class TunnelModel: ObservableObject {
     delayStatus = "测速中: \(label)…"
     // Reply may never come (extension busy/dead): time out
     // visibly instead of spinning forever.
+    let timeoutSeconds: UInt64 = (node?.isSingBox == false) ? 25 : 8
     Task { @MainActor in
-      try? await Task.sleep(nanoseconds: 8_000_000_000)
+      try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
       if testingTags.contains(tag) {
         testingTags.remove(tag)
         delays[tag] = -1
-        delayStatus = "测速超时: \(label)（8秒无回复）"
+        delayStatus = "测速超时: \(label)（\(timeoutSeconds)秒无回复）"
       }
     }
     do {
@@ -2459,8 +2476,22 @@ final class TunnelModel: ObservableObject {
         if let kd = try? JSONEncoder().encode(derived),
           let ks = String(data: kd, encoding: .utf8)
         { tsubasaKeys = ks }
-        if let node = displayNode, !node.isSingBox, map[node.name] != nil {
-          tsubasaInitial = node.name
+        // Initial proxy instance: whatever final/PROXY resolves
+        // to, by outbound tag (node name may differ after dedupe).
+        for startTag in [profile?.final ?? "", "PROXY", "Proxy"] {
+          if case .node(let nodeTag, let node) =
+            resolveDelayTarget(tag: startTag),
+            !node.isSingBox, map[nodeTag] != nil
+          {
+            tsubasaInitial = nodeTag
+            break
+          }
+        }
+        if tsubasaInitial.isEmpty, let node = displayNode,
+          !node.isSingBox, let nodeTag = tag(forProfileNode: node),
+          map[nodeTag] != nil
+        {
+          tsubasaInitial = nodeTag
         }
       }
     } else {

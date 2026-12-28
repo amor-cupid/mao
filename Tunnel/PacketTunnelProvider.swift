@@ -152,6 +152,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "connections": self.listConnections(completionHandler: completionHandler)
       case "select": self.selectOutbound(group: request.tag ?? "", member: request.url ?? "", completionHandler: completionHandler)
       case "selfcheck": self.selfCheck(completionHandler: completionHandler)
+      case "tsubasa":
+        self.switchTsubasaProxy(tag: request.tag ?? "")
+        completionHandler?("ok".data(using: .utf8))
       default: completionHandler?(nil)
       }
     }
@@ -242,7 +245,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let now = entry["now"] as? String
           else { continue }
           lines.append("selfcheck selector \(name) -> \(now)")
-          if name == "Proxy" { proxyNow = now }
+          if name.lowercased() == "proxy" || name == "FINAL" {
+            proxyNow = now
+          }
         }
       }
       if lines.isEmpty { lines.append("selfcheck: clash API no selectors") }
@@ -300,6 +305,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     guard engine == "singbox" else {
       completionHandler?("engine:\(engine)".data(using: .utf8))
       return
+    }
+    // tsubasa nodes are socks outbounds to one loopback proxy
+    // instance: testing a tag that is not the running one dials
+    // a dead/wrong proxy and always fails. Bring it up first
+    // (blocking handshake, this runs on a global queue).
+    if tsubasaConfigs[tag] != nil {
+      switchTsubasaProxy(tag: tag)
     }
     let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
     let encoded = tag.addingPercentEncoding(withAllowedCharacters: allowed) ?? tag
