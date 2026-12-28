@@ -19,6 +19,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
 {
   private let log = Logger(subsystem: "maovpn", category: "singbox")
   weak var provider: PacketTunnelProvider?
+  var onLog: ((String) -> Void)?
   private var monitor: NWPathMonitor?
   private var listener: CoreInterfaceUpdateListenerProtocol?
 
@@ -172,7 +173,10 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   }
 
   func writeLog(_ message: String?) {
-    if let message { log.info("\(message, privacy: .public)") }
+    if let message {
+      log.info("\(message, privacy: .public)")
+      onLog?(message)
+    }
   }
 
   // Remaining PlatformInterface requirements (sing-box v1.12.7 libbox):

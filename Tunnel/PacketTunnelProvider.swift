@@ -21,6 +21,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private var reading = false
   private let adapter = Adapter()
   private var platform: SingBoxPlatform?
+  private(set) var logLines: [String] = []
+  func appendLog(_ line: String) {
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    logLines.append("[\(stamp)] \(line)")
+    if logLines.count > 500 { logLines.removeFirst(logLines.count - 500) }
+  }
 
   override func startTunnel(
     options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void
@@ -35,6 +41,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return
     }
     self.engine = engine
+    appendLog("start engine=\(engine)")
     CoreSetMemoryLimit(memoryLimit())
 
     switch engine {
@@ -69,7 +76,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     DispatchQueue.global(qos: .userInitiated).async {
       switch request.op {
-      case "logs": completionHandler?(CoreLogs().data(using: .utf8))
+      case "logs": completionHandler?((self.logLines.joined(separator: "\n") + "\n" + CoreLogs()).data(using: .utf8))
       case "engine": completionHandler?(self.engine.data(using: .utf8))
       default: completionHandler?(nil)
       }
@@ -193,6 +200,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return
     }
     let platform = SingBoxPlatform(provider: self)
+    platform.onLog = { [weak self] line in self?.appendLog(line) }
+    appendLog("sing-box starting")
     self.platform = platform
     DispatchQueue.global(qos: .userInitiated).async {
       var error: NSError?
