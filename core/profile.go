@@ -32,7 +32,10 @@ type ProfileGroup struct {
 	Tag       string   `json:"tag"`
 	Type      string   `json:"type"` // selector | urltest
 	Outbounds []string `json:"outbounds"`
-	Default   string   `json:"default,omitempty"`
+	// DefaultTag, not Default: gobind would emit an ObjC property
+	// named "default", a C keyword, and the generated header does
+	// not compile (Codemagic 2026-12-28, Core.objc.h:259).
+	DefaultTag string `json:"default,omitempty"`
 	URL       string   `json:"url,omitempty"`
 	Interval  string   `json:"interval,omitempty"`
 }
@@ -89,7 +92,7 @@ func DefaultProfile(linksBlob string) (string, error) {
 		Mode:  "rule",
 		Nodes: links,
 		Groups: []ProfileGroup{
-			{Tag: "Proxy", Type: "selector", Outbounds: append(tags, "direct"), Default: tags[0]},
+			{Tag: "Proxy", Type: "selector", Outbounds: append(tags, "direct"), DefaultTag: tags[0]},
 			{Tag: "Auto", Type: "urltest", Outbounds: tags, URL: "https://www.gstatic.com/generate_204", Interval: "3m"},
 		},
 		DNS:   ProfileDNS{FakeIP: true, Remote: "1.1.1.1", Local: "223.5.5.5", CNDirect: true},
@@ -185,8 +188,8 @@ func (prof *Profile) compile() (string, error) {
 			}
 		}
 		grp := map[string]any{"type": g.Type, "tag": g.Tag, "outbounds": g.Outbounds}
-		if g.Type == "selector" && g.Default != "" {
-			grp["default"] = g.Default
+		if g.Type == "selector" && g.DefaultTag != "" {
+			grp["default"] = g.DefaultTag
 		}
 		if g.Type == "urltest" {
 			url := g.URL
