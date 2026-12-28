@@ -634,9 +634,6 @@ struct ProxyListView: View {
         Text(tag).lineLimit(1)
         Text("\(node.protocolName) · \(node.server):\(String(node.port))")
           .font(.caption).foregroundColor(.secondary).lineLimit(1)
-        if let note = node.unsupportedNote {
-          Text(note).font(.caption2).foregroundColor(.orange)
-        }
         if let remark = model.profile?.node_meta?[tag]?.remark, !remark.isEmpty {
           Text(remark).font(.caption2).foregroundColor(.secondary)
         }
@@ -708,7 +705,6 @@ struct AddProxyView: View {
   @State private var downMbps = "100"
   @State private var congestion = "bbr"
   @State private var udpMode = "native"
-  @State private var snellVersion = "4"
   @State private var delayTestURL = "https://www.gstatic.com/generate_204"
   @State private var dialerProxy = ""
   @State private var interfaceName = ""
@@ -716,8 +712,8 @@ struct AddProxyView: View {
   @State private var message = ""
 
   static let types = [
-    "DIRECT", "HTTP", "SOCKS5", "Shadowsocks", "Snell", "Trojan",
-    "AnyTLS", "Hysteria", "Hysteria2", "TrustTunnel", "VLESS",
+    "DIRECT", "HTTP", "SOCKS5", "Shadowsocks", "Trojan",
+    "AnyTLS", "Hysteria", "Hysteria2", "VLESS",
     "VMess", "TUIC", "tsubasa",
   ]
 
@@ -726,10 +722,6 @@ struct AddProxyView: View {
       Section("类型") {
         Picker("代理类型", selection: $type) {
           ForEach(Self.types, id: \.self) { Text($0).tag($0) }
-        }
-        if type == "Snell" || type == "TrustTunnel" {
-          Text("sing-box 内核不支持 \(type)，节点会写回 YAML 保留，但不参与连接。")
-            .font(.caption).foregroundColor(.orange)
         }
       }
       Section("基本") {
@@ -777,15 +769,11 @@ struct AddProxyView: View {
       case "DIRECT":
         Text("直连出站，无服务器字段。")
           .font(.caption).foregroundColor(.secondary)
-      case "HTTP", "SOCKS5", "TrustTunnel":
+      case "HTTP", "SOCKS5":
         TextField("用户名", text: $username).autocapitalization(.none)
         SecureField("密码", text: $password)
         if type == "HTTP" {
           Toggle("TLS（https）", isOn: $tlsOn)
-          TextField("SNI", text: $sni).autocapitalization(.none)
-          Toggle("跳过证书验证", isOn: $skipCert)
-        }
-        if type == "TrustTunnel" {
           TextField("SNI", text: $sni).autocapitalization(.none)
           Toggle("跳过证书验证", isOn: $skipCert)
         }
@@ -796,11 +784,6 @@ struct AddProxyView: View {
                   id: \.self) { Text($0).tag($0) }
         }
         SecureField("密码", text: $password)
-      case "Snell":
-        SecureField("PSK", text: $password)
-        TextField("版本 version", text: $snellVersion).keyboardType(.numberPad)
-        TextField("obfs（http/tls，可空）", text: $obfs).autocapitalization(.none)
-        TextField("obfs-host", text: $hostHeader).autocapitalization(.none)
       case "Trojan", "AnyTLS":
         SecureField("密码", text: $password)
         TextField("SNI", text: $sni).autocapitalization(.none)
@@ -902,11 +885,6 @@ struct AddProxyView: View {
     case "Shadowsocks":
       add("method", cipher)
       return "ss://\(esc(cipher)):\(esc(password))@\(host):\(port)\(qs())\(frag)"
-    case "Snell":
-      add("version", snellVersion)
-      add("obfs", obfs)
-      add("obfs-host", hostHeader)
-      return "snell://\(esc(password))@\(host):\(port)\(qs())\(frag)"
     case "Trojan":
       add("sni", sni)
       if skipCert { add("allowInsecure", "1") }
@@ -934,10 +912,6 @@ struct AddProxyView: View {
       add("obfs-password", obfsPassword)
       if skipCert { add("insecure", "1") }
       return "hysteria2://\(esc(password))@\(host):\(port)\(qs())\(frag)"
-    case "TrustTunnel":
-      add("sni", sni)
-      if skipCert { add("insecure", "1") }
-      return "trusttunnel://\(esc(username)):\(esc(password))@\(host):\(port)\(qs())\(frag)"
     case "VLESS":
       add("sni", sni)
       add("flow", flow)

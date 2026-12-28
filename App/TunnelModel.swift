@@ -13,16 +13,7 @@ struct NodeItem: Identifiable, Codable, Equatable {
     case protocolName = "protocol"
     case name, server, port, raw
   }
-  var isSingBox: Bool {
-    protocolName != "tsubasa" && protocolName != "snell"
-      && protocolName != "trusttunnel"
-  }
-  var unsupportedNote: String? {
-    switch protocolName {
-    case "snell": return "sing-box 内核不支持 Snell，节点保留在配置里但不参与连接"
-    case "trusttunnel": return "sing-box 内核不支持 TrustTunnel，节点保留在配置里但不参与连接"
-    default: return nil
-    }
+  var isSingBox: Bool { protocolName != "tsubasa" }
   }
 }
 

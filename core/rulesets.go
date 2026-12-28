@@ -1,49 +1,53 @@
 package core
 
-// Bundled CN rule sets (SagerNet sing-geosite / sing-geoip, rule-set
-// branch, fetched 2026-12-28; ~97 KB total, base64 in
-// rulesets_data.go because the GitHub snapshot push only carries
-// UTF-8 text). They ship inside the Go core and are written to the
-// extension's working directory before sing-box starts, so first
-// start never depends on downloading them: a remote rule-set whose
-// initial download fails is a FATAL start error in sing-box
-// (verified with the v1.12.7 binary 2026-12-28), which is exactly
-// how the tunnel died on the phone. Refreshing them is a later,
-// non-blocking step; stale CN lists only misroute a few domains, a
-// dead tunnel routes nothing.
+// Bundled CN rule sets (SagerNet sing-geosite / sing-geoip, ~97 KB
+// base64 in rulesets_data.go). Decoded lazily one at a time in
+// WriteRuleSets and never retained: the old package-level map
+// decoded both at init in every process (app and extension) and
+// held the bytes for the process lifetime, pure jetsam waste in
+// the extension. Local files also avoid a remote rule-set whose
+// initial download failure is a FATAL sing-box start error.
 
 import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-func mustB64(s string) []byte {
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		panic(err)
-	}
-	return b
+var bundledRuleSetB64 = map[string]string{
+	"geosite-cn": geositeCNB64,
+	"geoip-cn":   geoipCNB64,
 }
 
-// bundledRuleSets maps rule-set tag to its .srs bytes.
-var bundledRuleSets = map[string][]byte{
-	"geosite-cn": mustB64(geositeCNB64),
-	"geoip-cn":   mustB64(geoipCNB64),
+func isBundledRuleSet(tag string) bool {
+	_, ok := bundledRuleSetB64[tag]
+	return ok
 }
 
-// WriteRuleSets writes the bundled rule sets under <dir>/rulesets/,
-// where the generated config's local rule-set paths point (relative
-// to the libbox working directory, which the extension sets to dir).
-// Called by the extension before StartSingBox; safe to call every
-// start (files are small).
-func WriteRuleSets(dir string) error {
+// WriteRuleSets writes only the bundled rule sets the config
+// actually references (config is the sing-box JSON; empty means
+// all), under <dir>/rulesets/. Existing files of the right size
+// are left alone, so a restart does not re-decode or rewrite.
+func WriteRuleSets(dir string, config string) error {
 	out := filepath.Join(dir, "rulesets")
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return err
 	}
-	for tag, data := range bundledRuleSets {
-		if err := os.WriteFile(filepath.Join(out, tag+".srs"), data, 0o644); err != nil {
+	for tag, encoded := range bundledRuleSetB64 {
+		if config != "" && !strings.Contains(config, "rulesets/"+tag+".srs") {
+			continue
+		}
+		path := filepath.Join(out, tag+".srs")
+		want := base64.StdEncoding.DecodedLen(len(encoded))
+		if info, err := os.Stat(path); err == nil && int(info.Size()) >= want-2 && int(info.Size()) <= want {
+			continue
+		}
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, data, 0o644); err != nil {
 			return err
 		}
 	}

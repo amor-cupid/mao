@@ -38,7 +38,6 @@ proxies:
     servername: www.microsoft.com
     client-fingerprint: chrome
     reality-opts: {public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, short-id: ab12}
-  - {name: snell-a, type: snell, server: 192.0.2.3, port: 10086, psk: fakepw}
   - {name: tsu-a, type: tsubasa, server: 192.0.2.9, port: 15300, password: fakepw, obfs: tls}
 proxy-groups:
   - {name: Proxy, type: select, proxies: [hy2-a, reality-a, tsu-a, DIRECT]}
@@ -65,9 +64,7 @@ func TestConvertClashYAML(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &prof); err != nil {
 		t.Fatal(err)
 	}
-	// Snell is kept as a node (YAML round-trip) even though
-	// sing-box has no Snell outbound; compile excludes it.
-	if len(prof.Nodes) != 4 || len(prof.Groups) != 3 {
+	if len(prof.Nodes) != 3 || len(prof.Groups) != 3 {
 		t.Fatalf("nodes=%d groups=%d", len(prof.Nodes), len(prof.Groups))
 	}
 	if len(prof.Skipped) != 0 {
@@ -158,7 +155,7 @@ func TestProfileToClashYAMLRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(again), &prof); err != nil {
 		t.Fatal(err)
 	}
-	if len(prof.Nodes) != 4 || prof.MixedPort != 7890 || prof.Sniffer == nil || !*prof.Sniffer {
+	if len(prof.Nodes) != 3 || prof.MixedPort != 7890 || prof.Sniffer == nil || !*prof.Sniffer {
 		t.Fatalf("roundtrip nodes=%d mixed=%d sniffer=%v", len(prof.Nodes), prof.MixedPort, prof.Sniffer)
 	}
 	built, err := BuildProfile(again)
@@ -330,7 +327,7 @@ rules:
 			t.Fatalf("built missing %s\n%s", want, built)
 		}
 	}
-	if strings.Count(built, `"rule_set": "geosite-cn"`) > 2 {
+	if strings.Count(built, `"rule_set":"geosite-cn"`) > 2 {
 		t.Fatalf("geosite-cn duplicated in built config\n%s", built)
 	}
 	yamlOut, err := ProfileToClashYAML(profJSON)
@@ -365,8 +362,6 @@ proxies:
   - {name: vless-a, type: vless, server: 192.0.2.8, port: 443, uuid: 00000000-0000-4000-8000-000000000001}
   - {name: vmess-a, type: vmess, server: 192.0.2.9, port: 443, uuid: 00000000-0000-4000-8000-000000000002, cipher: auto, network: ws, ws-opts: {path: /ws, headers: {Host: example.com}}, tls: true}
   - {name: tuic-a, type: tuic, server: 192.0.2.10, port: 443, uuid: 00000000-0000-4000-8000-000000000003, password: fakepw, congestion-controller: bbr}
-  - {name: snell-a, type: snell, server: 192.0.2.11, port: 10086, psk: fakepw, version: 4}
-  - {name: tt-a, type: trusttunnel, server: 192.0.2.12, port: 443, username: u, password: fakepw}
   - {name: tsu-a, type: tsubasa, server: 192.0.2.13, port: 15300, password: fakepw}
 proxy-groups:
   - {name: Proxy, type: select, proxies: [hy2-a, ss-a, trojan-a, vmess-a, tuic-a, DIRECT]}
@@ -381,7 +376,7 @@ rules:
 	if err := json.Unmarshal([]byte(profJSON), &prof); err != nil {
 		t.Fatal(err)
 	}
-	if len(prof.Nodes) != 14 {
+	if len(prof.Nodes) != 12 {
 		t.Fatalf("nodes=%d %v", len(prof.Nodes), prof.Skipped)
 	}
 	built, err := BuildProfile(profJSON)
@@ -389,24 +384,20 @@ rules:
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`\"type\": \"http\"`, `\"type\": \"socks\"`, `\"type\": \"shadowsocks\"`,
-		`\"type\": \"trojan\"`, `\"type\": \"hysteria\"`, `\"type\": \"vmess\"`,
-		`\"type\": \"tuic\"`, `\"type\": \"direct\"`, "congestion_control",
+		`\"type\":\"http\"`, `\"type\":\"socks\"`, `\"type\":\"shadowsocks\"`,
+		`\"type\":\"trojan\"`, `\"type\":\"hysteria\"`, `\"type\":\"vmess\"`,
+		`\"type\":\"tuic\"`, `\"type\":\"direct\"`, "congestion_control",
 	} {
 		if !strings.Contains(built, want) {
 			t.Fatalf("built missing %s", want)
 		}
-	}
-	if strings.Contains(built, "snell-a") || strings.Contains(built, "tt-a") {
-		t.Fatal("unsupported protocols must be excluded from sing-box config")
 	}
 	yamlOut, err := ProfileToClashYAML(profJSON)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"type: direct", "type: ss", "type: socks5",
-		"type: trojan", "type: vmess", "type: tuic", "type: snell",
-		"type: trusttunnel", "type: tsubasa"} {
+		"type: trojan", "type: vmess", "type: tuic", "type: tsubasa"} {
 		if !strings.Contains(yamlOut, want) {
 			t.Fatalf("yaml missing %s\n%s", want, yamlOut)
 		}

@@ -74,11 +74,10 @@ Done (2026-12-28 DNS/规则/代理/配置/测速, 真机确认 pending):
       (geoip/ipcidr/domain)/respect-rules/skip-cert-verify/UA,
       全部映射 sing-box (fallback geoip 为 CN 分流近似, UI 明示)
 - [x] 代理列表搜索/测速/删除, 手动表单类型选择 DIRECT/HTTP/
-      SOCKS5/Shadowsocks/Snell/Trojan/AnyTLS/Hysteria/Hysteria2/
-      TrustTunnel/VLESS/VMess/TUIC/tsubasa 动态字段 + 名称/
+      SOCKS5/Shadowsocks/Trojan/AnyTLS/Hysteria/Hysteria2/
+      VLESS/VMess/TUIC/tsubasa 动态字段 + 名称/
       延迟测试/代理链(dialer-proxy→detour)/接口(bind_interface)/
-      备注, 相机扫码添加; Snell/TrustTunnel sing-box 无 outbound,
-      保留 YAML 并明示不参与连接
+      备注, 相机扫码添加
 - [x] 配置列表多配置勾选/更新时间/复制/删除, URL/二维码/文件/
       粘贴导入, 订阅链接创建与一键更新, 空配置, 文本编辑 +
       可视化编辑器, 导出 YAML
@@ -91,7 +90,7 @@ Done (2026-12-28 DNS/规则/代理/配置/测速, 真机确认 pending):
 Remaining gap:
 - [ ] MitM/改写/脚本作用于隧道内真实流量 (需扩展内 MitM 引擎,
       现在 CA/主机名/规则/脚本在 App 内真实可用, 流量拦截未接)
-- [ ] Snell/TrustTunnel 内核 (sing-box 无 outbound), 应用图标定制, iPerf
+- [ ] 应用图标定制, iPerf
 
 Layout:
 - core/ — Go core: link parsing, profile compiler, engine entry points

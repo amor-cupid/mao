@@ -63,8 +63,7 @@ type Node struct {
 	HostHeader string `json:"hostHeader,omitempty"`
 	UpMbps     int    `json:"upMbps,omitempty"`
 	DownMbps   int    `json:"downMbps,omitempty"`
-	Auth       string `json:"auth,omitempty"`    // hysteria v1 auth_str
-	Version    int    `json:"version,omitempty"` // snell version
+	Auth       string `json:"auth,omitempty"` // hysteria v1 auth_str
 	TLS        bool   `json:"tls,omitempty"`
 	// Raw is the original link, kept so a tsubasa node can be handed to
 	// yamabiko verbatim (it parses its own link format, including options
@@ -282,30 +281,6 @@ func ParseLink(link string) (*Node, error) {
 		if a := q.Get("alpn"); a != "" {
 			n.ALPN = strings.Split(a, ",")
 		}
-	case "snell":
-		// Kept in config/YAML; sing-box has no Snell outbound, so
-		// compile excludes it like tsubasa and the app says so.
-		n.Protocol = "snell"
-		if u.User != nil {
-			n.Password = u.User.Username()
-		}
-		if n.Port == 0 {
-			n.Port = 10086
-		}
-		n.Version, _ = strconv.Atoi(q.Get("version"))
-		n.Obfs = q.Get("obfs")
-		n.HostHeader = q.Get("obfs-host")
-	case "trusttunnel":
-		n.Protocol = "trusttunnel"
-		if u.User != nil {
-			n.Username = u.User.Username()
-			n.Password, _ = u.User.Password()
-		}
-		if n.Port == 0 {
-			n.Port = 443
-		}
-		n.SNI = first(q, "sni", "peer")
-		n.Insecure = truthy(first(q, "insecure", "allowInsecure"))
 	default:
 		return nil, fmt.Errorf("unsupported scheme %q", u.Scheme)
 	}
@@ -386,7 +361,7 @@ func (n *Node) SingBoxConfig() (string, error) {
 	cfg := map[string]any{
 		// warn: info logs every connection into the extension;
 		// see profile.go (jetsam under a minute, 2026-12-28).
-		"log": map[string]any{"level": "warn", "timestamp": true},
+		"log": map[string]any{"level": "warn", "timestamp": false},
 		"dns": map[string]any{
 			"servers": []any{
 				map[string]any{"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy"},
@@ -421,7 +396,7 @@ func (n *Node) SingBoxConfig() (string, error) {
 			"default_domain_resolver": "local",
 		},
 	}
-	b, err := json.MarshalIndent(cfg, "", "  ")
+	b, err := json.Marshal(cfg)
 	return string(b), err
 }
 
@@ -576,15 +551,9 @@ func (n *Node) transport() map[string]any {
 }
 
 // SupportedBySingBox reports whether compile can emit an outbound.
-// Snell and TrustTunnel are in the Stash type list but sing-box
-// v1.12 has no outbound for them; they stay in YAML and are
-// excluded from the sing-box config with a visible note.
+// tsubasa runs its own engine instead.
 func (n *Node) SupportedBySingBox() bool {
-	switch n.Protocol {
-	case "snell", "trusttunnel", "tsubasa":
-		return false
-	}
-	return true
+	return n.Protocol != "tsubasa"
 }
 
 func decodeBase64Loose(s string) (string, error) {

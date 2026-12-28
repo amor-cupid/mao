@@ -310,7 +310,7 @@ func (prof *Profile) compile() (string, error) {
 		outbounds = append(outbounds, out)
 	}
 	if len(outbounds) == 0 {
-		return "", fmt.Errorf("profile has only tsubasa/unsupported nodes; select a tsubasa node to run its engine, Snell/TrustTunnel need another kernel")
+		return "", fmt.Errorf("profile has only tsubasa nodes; select a tsubasa node to run its engine")
 	}
 	for _, out := range outbounds {
 		if m, ok := out.(map[string]any); ok {
@@ -781,7 +781,7 @@ func (prof *Profile) compile() (string, error) {
 	if len(ruleSets) > 0 {
 		var sets []any
 		for tag, url := range ruleSets {
-			if _, bundled := bundledRuleSets[tag]; bundled {
+			if isBundledRuleSet(tag) {
 				// Local file the extension writes from the embedded
 				// copy before start (WriteRuleSets). A remote set
 				// whose first download fails aborts the whole
@@ -838,7 +838,7 @@ func (prof *Profile) compile() (string, error) {
 		// rewrote its whole log file per line; under real traffic
 		// that churn is a prime suspect for the extension being
 		// jetsammed under a minute after connecting (2026-12-28).
-		"log":       map[string]any{"level": logLevel(prof.LogLevel), "timestamp": true},
+		"log":       map[string]any{"level": logLevel(prof.LogLevel), "timestamp": false},
 		"dns":       dns,
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
@@ -847,13 +847,13 @@ func (prof *Profile) compile() (string, error) {
 			// No store_fakeip: persisting the fake-ip map keeps a
 			// bbolt file mmap'd and growing in the extension for no
 			// benefit here (mappings rebuild per session).
-			"cache_file": map[string]any{"enabled": true, "store_fakeip": false},
+			"cache_file": map[string]any{"enabled": true, "store_fakeip": false, "store_rdrc": false},
 			// Local-only dashboard API (traffic/connections) for the
 			// app home page; never exposed off-device.
 			"clash_api": clashAPI(prof),
 		},
 	}
-	b, err := json.MarshalIndent(cfg, "", "  ")
+	b, err := json.Marshal(cfg)
 	return string(b), err
 }
 

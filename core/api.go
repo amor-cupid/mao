@@ -89,7 +89,7 @@ func SetMemoryLimit(megabytes int) {
 	// Collect at half the usual heap growth: the extension jetsam
 	// budget (~50 MB) counts native + Go together, and a lazy GC
 	// lets the heap peak well past the soft limit between cycles.
-	debug.SetGCPercent(50)
+	debug.SetGCPercent(25)
 }
 
 // Logs returns the tsubasa core log tail.

@@ -25,11 +25,11 @@ func TestDefaultProfileBuilds(t *testing.T) {
 	}
 	cfg := made["config"]
 	for _, want := range []string{
-		`"tag": "Proxy"`, `"type": "selector"`, `"type": "urltest"`,
-		`"type": "fakeip"`, `"198.18.0.0/15"`, `"dns-remote"`, `"dns-local"`,
-		`"geosite-cn"`, `"geoip-cn"`, `"hijack-dns"`, `"store_fakeip": false`,
-		`"level": "warn"`,
-		`"tag": "hy2-node"`, `"tag": "reality-node"`,
+		`"tag":"Proxy"`, `"type":"selector"`, `"type":"urltest"`,
+		`"type":"fakeip"`, `"198.18.0.0/15"`, `"dns-remote"`, `"dns-local"`,
+		`"geosite-cn"`, `"geoip-cn"`, `"hijack-dns"`, `"store_fakeip":false`,
+		`"level":"warn"`,
+		`"tag":"hy2-node"`, `"tag":"reality-node"`,
 	} {
 		if !strings.Contains(cfg, want) {
 			t.Fatalf("config missing %s\n%s", want, cfg)
@@ -76,7 +76,7 @@ func TestProfileStartsWithoutNetwork(t *testing.T) {
 		}
 		if mode == "rule" {
 			for _, want := range []string{
-				`\"type\": \"local\"`, `rulesets/geosite-cn.srs`, `rulesets/geoip-cn.srs`,
+				`\"type\":\"local\"`, `rulesets/geosite-cn.srs`, `rulesets/geoip-cn.srs`,
 			} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("rule: config missing %s\n%s", want, out)
@@ -87,11 +87,11 @@ func TestProfileStartsWithoutNetwork(t *testing.T) {
 			}
 		}
 	}
-	if len(bundledRuleSets["geosite-cn"]) == 0 || len(bundledRuleSets["geoip-cn"]) == 0 {
+	if !isBundledRuleSet("geosite-cn") || !isBundledRuleSet("geoip-cn") {
 		t.Fatal("bundled rule sets empty")
 	}
 	dir := t.TempDir()
-	if err := WriteRuleSets(dir); err != nil {
+	if err := WriteRuleSets(dir, ""); err != nil {
 		t.Fatal(err)
 	}
 }

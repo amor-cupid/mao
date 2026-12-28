@@ -60,7 +60,7 @@ func TestParseAnyTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(cfg, `"type": "anytls"`) || !strings.Contains(cfg, `"server_name": "example.com"`) {
+	if !strings.Contains(cfg, `"type":"anytls"`) || !strings.Contains(cfg, `"server_name":"example.com"`) {
 		t.Fatalf("bad anytls config:\n%s", cfg)
 	}
 }
@@ -76,7 +76,7 @@ func TestParseVLESSReality(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"type": "vless"`, `"flow": "xtls-rprx-vision"`, `"public_key": "FAKEPUBLICKEY"`, `"short_id": "abcd"`, `"fingerprint": "chrome"`} {
+	for _, want := range []string{`"type":"vless"`, `"flow":"xtls-rprx-vision"`, `"public_key":"FAKEPUBLICKEY"`, `"short_id":"abcd"`, `"fingerprint":"chrome"`} {
 		if !strings.Contains(cfg, want) {
 			t.Fatalf("config missing %s:\n%s", want, cfg)
 		}

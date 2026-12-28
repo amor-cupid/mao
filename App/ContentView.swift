@@ -61,7 +61,7 @@ private struct HomeView: View {
   var body: some View {
     NavigationView {
       ScrollView {
-        VStack(spacing: 14) {
+        LazyVStack(spacing: 14) {
           header
           connectCard
           featureGrid
@@ -100,7 +100,7 @@ private struct HomeView: View {
       .task {
         while !Task.isCancelled {
           await model.fetchStats()
-          try? await Task.sleep(nanoseconds: 2_000_000_000)
+          try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
       }
     }

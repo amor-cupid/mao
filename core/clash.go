@@ -674,33 +674,9 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 		}
 		return fmt.Sprintf("tuic://%s:%s@%s:%d?%s%s",
 			url.PathEscape(uuid), url.PathEscape(pw), host, port, q.Encode(), frag), name, nil
-	case "snell":
-		psk, _ := p["psk"].(string)
-		if v, ok := p["version"].(int); ok {
-			q.Set("version", strconv.Itoa(v))
-		}
-		if obfsOpts, ok := p["obfs-opts"].(map[string]any); ok {
-			if mode, _ := obfsOpts["mode"].(string); mode != "" {
-				q.Set("obfs", mode)
-			}
-			if h, _ := obfsOpts["host"].(string); h != "" {
-				q.Set("obfs-host", h)
-			}
-		}
-		profNoteSnell(name)
-		return fmt.Sprintf("snell://%s@%s:%d?%s%s", url.PathEscape(psk), host, port, q.Encode(), frag), name, nil
-	case "trusttunnel":
-		user, _ := p["username"].(string)
-		pw, _ := p["password"].(string)
-		return fmt.Sprintf("trusttunnel://%s:%s@%s:%d?%s%s",
-			url.PathEscape(user), url.PathEscape(pw), host, port, q.Encode(), frag), name, nil
 	}
 	return "", name, fmt.Errorf("type %s unsupported", typ)
 }
-
-// profNoteSnell is a no-op hook: Snell/TrustTunnel exclusion is
-// surfaced by the app from the node protocol, not the converter.
-func profNoteSnell(name string) {}
 
 func stringList(v any) []string {
 	var out []string
@@ -737,8 +713,6 @@ type clashProxyOut struct {
 	Network           string            `yaml:"network,omitempty"`
 	WSOpts            map[string]any    `yaml:"ws-opts,omitempty"`
 	GRPCOpts          map[string]any    `yaml:"grpc-opts,omitempty"`
-	PSK               string            `yaml:"psk,omitempty"`
-	Version           int               `yaml:"version,omitempty"`
 	AuthStr           string            `yaml:"auth-str,omitempty"`
 	Up                int               `yaml:"up,omitempty"`
 	Down              int               `yaml:"down,omitempty"`
@@ -860,10 +834,6 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 			px.Type = "ss"
 		case "socks":
 			px.Type = "socks5"
-		case "snell":
-			px.PSK = n.Password
-			px.Password = ""
-			px.Version = n.Version
 		case "hysteria":
 			px.AuthStr = n.Auth
 			px.Up = n.UpMbps

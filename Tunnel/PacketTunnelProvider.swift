@@ -26,6 +26,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private let logLock = NSLock()
   private var lastLogFlush = Date.distantPast
   private var memoryTimer: DispatchSourceTimer?
+  private var minAvailableMB = Int.max
+  private var startAvailableMB = 0
   private static let stampFormatter = ISO8601DateFormatter()
   func appendLog(_ line: String) {
     // Cheap and throttled: the old version rewrote the whole
@@ -36,9 +38,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // under a minute after connecting (2026-12-28). Now: cap 200
     // lines, flush to the app group at most once a second.
     logLock.lock()
-    logLines.append("[\(Self.stampFormatter.string(from: Date()))] \(line)")
-    if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
-    let due = Date().timeIntervalSince(lastLogFlush) >= 1
+    logLines.append("[\(Self.stampFormatter.string(from: Date()))] \(String(line.prefix(512)))")
+    if logLines.count > 100 { logLines.removeFirst(logLines.count - 100) }
+    let due = Date().timeIntervalSince(lastLogFlush) >= 5
     if due { lastLogFlush = Date() }
     let snapshot = due ? logLines.joined(separator: "\n") : nil
     logLock.unlock()
@@ -62,9 +64,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private func startMemoryWatch() {
     memoryTimer?.cancel()
     let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-    timer.schedule(deadline: .now() + 15, repeating: 15)
+    timer.schedule(deadline: .now() + 30, repeating: 30)
     timer.setEventHandler { [weak self] in
-      self?.appendLog("memory available \(os_proc_available_memory() >> 20) MB")
+      guard let self else { return }
+      let left = Int(os_proc_available_memory()) >> 20
+      if self.startAvailableMB == 0 { self.startAvailableMB = left }
+      self.minAvailableMB = min(self.minAvailableMB, left)
+      // Only log on real movement or low headroom; a line every
+      // 30 s forever is itself allocation churn.
+      if left < 10 || self.startAvailableMB - left >= 4 {
+        self.appendLog("memory available \(left) MB peak-used~\(self.startAvailableMB - self.minAvailableMB) MB")
+      }
     }
     timer.resume()
     memoryTimer = timer
@@ -106,7 +116,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // Record why we stopped: user stop vs system kill look identical
     // from the app otherwise. reason 2 = userInitiated, 7 =
     // connectionFailed, 8 = configurationDisabled, etc.
-    appendLog("stop reason=\(reason.rawValue) engine=\(engine) memory available \(os_proc_available_memory() >> 20) MB")
+    appendLog("stop reason=\(reason.rawValue) engine=\(engine) memory available \(os_proc_available_memory() >> 20) MB min-available \(minAvailableMB == Int.max ? -1 : minAvailableMB) MB")
     flushLog()
     DispatchQueue.global(qos: .userInitiated).async {
       switch self.engine {
@@ -324,7 +334,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     var error: NSError?
     // Bundled CN rule sets the generated config points at (local
     // paths relative to the libbox working directory = base).
-    guard CoreWriteRuleSets(base, &error) else {
+    guard CoreWriteRuleSets(base, config, &error) else {
       completionHandler(problem("write rule sets: \(error?.localizedDescription ?? "?")"))
       return
     }
@@ -364,7 +374,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // the limit under traffic. Leave ~14 MB native headroom and
     // cap at 32 (yamabiko's extension lives at 32-35 MB total).
     let left = Int(os_proc_available_memory()) >> 20
-    return left == 0 ? 30 : max(min(left - 14, 32), 20)
+    return left == 0 ? 26 : max(min(left - 16, 28), 18)
   }
 
   private func stateDirectory() -> String {

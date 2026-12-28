@@ -183,9 +183,9 @@ func SetupSingBox(basePath, workingPath, tempPath string) error {
 func StartSingBox(config string, platform PlatformInterface, handler CommandServerHandler) error {
 	// sing-box v1.12.7 libbox API: NewCommandServer(handler, maxLines),
 	// service created separately and handed to the command server.
-	// 500 log lines, not 3000: the command server keeps them all in
+	// 100 log lines, not 3000: the command server keeps them all in
 	// extension memory (50 MB jetsam budget).
-	server := libbox.NewCommandServer(handlerAdapter{handler}, 500)
+	server := libbox.NewCommandServer(handlerAdapter{handler}, 100)
 	if err := server.Start(); err != nil {
 		return err
 	}
