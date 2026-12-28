@@ -121,4 +121,4 @@ rules:
   - DOMAIN-SUFFIX,example.jp,JP 日本
   - MATCH,Proxy
 ```
-节点拉取后按名称正则进地区组; exclude-filter 可排除 (如过期/剩余流量)。
+节点拉取后按名称正则进地区组 (香港/日本/美国/新加坡/韩国/德国/英国); filter 是普通 YAML, 在配置文件 proxy-groups 里改写即可; exclude-filter 可排除 (如过期/剩余流量)。

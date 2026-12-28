@@ -1165,11 +1165,15 @@ final class TunnelModel: ObservableObject {
       }
       ensure(["tag": "Proxy", "type": "selector", "outbounds": ["direct"],
               "default": "direct", "use": [provider]])
+      // Region groups; each filter is plain Clash YAML, editable
+      // in the config file (proxy-groups -> filter) afterwards.
       for (tag, filter) in [("HK 香港", "(?i)香港|HK|Hong ?Kong"),
-                            ("TW 台湾", "(?i)台湾|TW|Taiwan"),
                             ("JP 日本", "(?i)日本|JP|Japan|东京|大阪"),
+                            ("US 美国", "(?i)美国|US|USA|洛杉矶|纽约|西雅图|圣何塞|芝加哥"),
                             ("SG 新加坡", "(?i)新加坡|SG|Singapore|狮城"),
-                            ("US 美国", "(?i)美国|US|USA|洛杉矶|纽约|西雅图")] {
+                            ("KR 韩国", "(?i)韩国|KR|Korea|首尔"),
+                            ("DE 德国", "(?i)德国|DE|Germany|法兰克福|柏林"),
+                            ("UK 英国", "(?i)英国|UK|GB|United Kingdom|伦敦")] {
         ensure(["tag": tag, "type": "urltest", "outbounds": [String](),
                 "use": [provider], "filter": filter,
                 "url": "https://www.gstatic.com/generate_204", "interval": "300s"])

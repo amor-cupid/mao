@@ -568,7 +568,7 @@ struct ProxyListView: View {
         }
       }
       Section("机场订阅（proxy-providers）") {
-        Text("填机场订阅链接添加：节点自动进 Proxy 组，并按名称正则分到 HK/TW/JP/SG/US 地区自动测速组。规则里把域名指向地区组即可按地区分流，如 DOMAIN-SUFFIX,example.jp,JP 日本。")
+        Text("填机场订阅链接添加：节点自动进 Proxy 组，并按名称正则分到 HK/JP/US/SG/KR/DE/UK 地区自动测速组，filter 可在配置文件 proxy-groups 里改。规则里把域名指向地区组即可按地区分流，如 DOMAIN-SUFFIX,example.jp,JP 日本。")
           .font(.caption).foregroundColor(.secondary)
         TextField("机场名", text: $airportName).autocapitalization(.none)
         TextField("订阅链接 https://…", text: $airportURL)
