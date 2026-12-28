@@ -339,7 +339,7 @@ func (n *Node) YamabikoConfig() (string, error) {
 		return "", fmt.Errorf("node %s is not tsubasa", n.Name)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "nodes = [%q]\n", n.Raw)
+	fmt.Fprintf(&b, "nodes = [%q]\n", sanitizeTsubasaLink(n.Raw))
 	b.WriteString("tun-addr = \"10.9.0.3/24\"\n\n[fec]\nenabled = true\n\n[obfs]\nenabled = true\n")
 	return b.String(), nil
 }
@@ -657,4 +657,23 @@ func truthy(s string) bool {
 		return true
 	}
 	return false
+}
+
+// sanitizeTsubasaLink drops link parameters iOS cannot honour.
+// transport=faketcp/faketcp-auto needs raw-socket header rewriting
+// (Linux/Windows only); on iOS the core waits on a path that never
+// answers and the tunnel sits in "connecting" (104.129.15.197:443
+// node, 2026-12-28). Plain UDP + obfs is the iOS path.
+func sanitizeTsubasaLink(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	if strings.HasPrefix(strings.ToLower(q.Get("transport")), "faketcp") {
+		q.Del("transport")
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	return raw
 }

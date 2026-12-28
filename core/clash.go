@@ -505,7 +505,7 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 		// or url: tsubasa://... verbatim. Selecting it in a group
 		// switches the extension to the tsubasa engine.
 		if u, _ := p["url"].(string); strings.HasPrefix(u, "tsubasa://") {
-			return u, name, nil
+			return sanitizeTsubasaLink(u), name, nil
 		}
 		pw, _ := p["password"].(string)
 		if pw == "" {
@@ -514,7 +514,10 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 		if obfs, _ := p["obfs"].(string); obfs != "" {
 			q.Set("obfs", obfs)
 		}
-		if tr, _ := p["transport"].(string); tr != "" {
+		if tr, _ := p["transport"].(string); tr != "" &&
+			!strings.HasPrefix(strings.ToLower(tr), "faketcp") {
+			// faketcp is Linux/Windows only; iOS would hang
+			// in connecting. Drop it, keep UDP+obfs.
 			q.Set("transport", tr)
 		}
 		if ip, _ := p["ip"].(string); ip != "" {
@@ -1061,22 +1064,95 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 }
 
 // matchGroupFilter applies Clash filter/exclude-filter regexes
-// to a node name. Bad regex matches nothing for filter (group
-// stays empty rather than swallowing every node) and excludes
-// nothing for exclude-filter.
+// to a node name. Clash filters commonly use lookaheads
+// (^(?=.*(香港|HK))(?!.*(回国)).*$), which Go RE2 cannot compile;
+// those are decomposed into must-match / must-not-match parts so
+// region groups actually fill. Bad regex matches nothing for
+// filter and excludes nothing for exclude-filter.
 func matchGroupFilter(filter, excludeFilter, name string) bool {
 	if filter != "" {
-		re, err := regexp.Compile(filter)
-		if err != nil || !re.MatchString(name) {
+		ok, valid := matchClashRegex(filter, name)
+		if !valid || !ok {
 			return false
 		}
 	}
 	if excludeFilter != "" {
-		if re, err := regexp.Compile(excludeFilter); err == nil && re.MatchString(name) {
+		if ok, valid := matchClashRegex(excludeFilter, name); valid && ok {
 			return false
 		}
 	}
 	return true
+}
+
+// validGroupFilter reports whether matchClashRegex can run it.
+func validGroupFilter(filter string) bool {
+	_, valid := matchClashRegex(filter, "")
+	return valid
+}
+
+func matchClashRegex(pattern, name string) (bool, bool) {
+	rest := pattern
+	if m := regexp.MustCompile(`^\^\(\(\?!\((.+)\)\)\.\)\*\$$`).FindStringSubmatch(pattern); m != nil {
+		re, err := regexp.Compile(m[1])
+		if err != nil {
+			return false, false
+		}
+		return !re.MatchString(name), true
+	}
+	for _, kind := range []string{"(?=.*", "(?!.*"} {
+		for {
+			i := strings.Index(rest, kind)
+			if i < 0 {
+				break
+			}
+			inner, end, ok := balancedGroup(rest, i)
+			inner = strings.TrimPrefix(inner, kind[1:])
+			if !ok {
+				return false, false
+			}
+			re, err := regexp.Compile(inner)
+			if err != nil {
+				return false, false
+			}
+			matched := re.MatchString(name)
+			if kind == "(?=.*" && !matched {
+				return false, true
+			}
+			if kind == "(?!.*" && matched {
+				return false, true
+			}
+			rest = rest[:i] + rest[end:]
+		}
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" || rest == "^.*$" || rest == "^$" && name == "" {
+		return true, true
+	}
+	re, err := regexp.Compile(rest)
+	if err != nil {
+		return false, false
+	}
+	return re.MatchString(name), true
+}
+
+// balancedGroup returns the contents of the parenthesised group
+// starting at s[start]=='(' and the index just past its ')'.
+func balancedGroup(s string, start int) (string, int, bool) {
+	depth := 0
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return s[start+1 : i], i + 1, true
+			}
+		}
+	}
+	return "", 0, false
 }
 
 // decodeSubscriptionBase64 tolerates wrapped lines, url-safe

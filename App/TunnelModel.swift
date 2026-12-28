@@ -1,5 +1,6 @@
 import Core
 import Foundation
+import Network
 import NetworkExtension
 
 struct NodeItem: Identifiable, Codable, Equatable {
@@ -323,6 +324,10 @@ final class TunnelModel: ObservableObject {
   @Published var connected = false
   @Published var connecting = false
   @Published var error: String?
+  /// Save-time validation warnings (non-blocking), shown under
+  /// the editor; errors block saving and land in `error`.
+  @Published var validationWarning: String?
+  private var connectCancelled = false
   /// Internal profile JSON (conversion target only). The user-facing
   /// configuration format is Clash YAML: yamlText is what the
   /// editor, config list and import/export speak.
@@ -345,6 +350,9 @@ final class TunnelModel: ObservableObject {
   /// Latency from the clash API delay test, keyed by outbound tag.
   @Published var delays: [String: Int] = [:]
   @Published var testingTags: Set<String> = []
+  /// Last delay-test outcome, shown on group/proxy pages so a
+  /// tap always has visible feedback.
+  @Published var delayStatus = ""
   private var lastStatsAt: Date?
 
   private var manager: NETunnelProviderManager?
@@ -898,13 +906,19 @@ final class TunnelModel: ObservableObject {
   }
 
   func testDelay(tag: String) {
+    guard !testingTags.contains(tag) else { return }
+    // Unconnected (or tsubasa engine): direct TCP handshake to
+    // the node itself, so 测速 still answers instead of nothing.
     guard connected, selected?.isSingBox == true else {
-      error = "先选 Hy2/AnyTLS/Reality 节点并连接，再测速（tsubasa 模式没有测速）"
+      directTCPDelay(tag: tag)
       return
     }
-    guard !testingTags.contains(tag),
-      let session = manager?.connection as? NETunnelProviderSession
-    else { return }
+    guard let session = manager?.connection as? NETunnelProviderSession
+    else {
+      delayStatus = "测速失败: 隧道会话不存在，先重连"
+      error = delayStatus
+      return
+    }
     var testURL =
       profile?.node_meta?[tag]?.delay_test_url ?? "https://www.gstatic.com/generate_204"
     if delayMethod == "tcp",
@@ -915,26 +929,102 @@ final class TunnelModel: ObservableObject {
     }
     guard
       let data = try? JSONEncoder().encode(TunnelRequest(op: "delay", tag: tag, url: testURL))
-    else { return }
+    else {
+      delayStatus = "测速失败: 请求编码错误"
+      return
+    }
     testingTags.insert(tag)
-    try? session.sendProviderMessage(data) { [weak self] reply in
-      Task { @MainActor in
-        guard let self else { return }
-        self.testingTags.remove(tag)
-        if let reply, let text = String(data: reply, encoding: .utf8),
-          text.hasPrefix("engine:")
-        {
-          self.error = "当前是 tsubasa 模式，先切 Hy2/AnyTLS/Reality 节点连接再测速"
-          return
+    delayStatus = "测速中: \(tag)…"
+    // Reply may never come (extension busy/dead): time out
+    // visibly instead of spinning forever.
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 8_000_000_000)
+      if testingTags.contains(tag) {
+        testingTags.remove(tag)
+        delays[tag] = -1
+        delayStatus = "测速超时: \(tag)（8秒无回复）"
+      }
+    }
+    do {
+      try session.sendProviderMessage(data) { [weak self] reply in
+        Task { @MainActor in
+          guard let self, self.testingTags.contains(tag) else { return }
+          self.testingTags.remove(tag)
+          if let reply, let text = String(data: reply, encoding: .utf8),
+            text.hasPrefix("engine:")
+          {
+            self.delayStatus = "当前是 tsubasa 模式，改直连测速"
+            self.directTCPDelay(tag: tag)
+            return
+          }
+          if let reply,
+            let doc = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
+            let delay = (doc["delay"] as? NSNumber)?.intValue
+          {
+            self.delays[tag] = delay
+            self.delayStatus = delay < 0
+              ? "测速超时: \(tag)" : "测速完成: \(tag) \(delay) ms"
+          } else {
+            self.delays[tag] = -1
+            self.delayStatus = "测速失败: \(tag) 无回复"
+          }
         }
-        if let reply,
-          let doc = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
-          let delay = (doc["delay"] as? NSNumber)?.intValue
-        {
+      }
+    } catch {
+      testingTags.remove(tag)
+      delays[tag] = -1
+      delayStatus = "测速失败: \(error.localizedDescription)"
+      self.error = delayStatus
+    }
+  }
+
+  /// TCP handshake timing straight from the app; works before
+  /// connecting. UDP-only nodes (tsubasa/hy2/tuic) may refuse
+  /// TCP, which is reported as such, not as node-down.
+  private func directTCPDelay(tag: String) {
+    guard let node = profileNodes.first(where: { $0.name == tag })
+      ?? nodes.first(where: { $0.name == tag }), node.port > 0,
+      let port = NWEndpoint.Port(rawValue: UInt16(node.port))
+    else {
+      delayStatus = "测速失败: 找不到节点 \(tag)"
+      error = delayStatus
+      return
+    }
+    testingTags.insert(tag)
+    delayStatus = "直连测速中: \(tag)…"
+    let start = Date()
+    let conn = NWConnection(
+      host: NWEndpoint.Host(node.server), port: port, using: .tcp)
+    let done = DoneFlag()
+    conn.stateUpdateHandler = { [weak self] state in
+      let finish: (Int, String) -> Void = { delay, note in
+        guard done.claim() else { return }
+        conn.cancel()
+        Task { @MainActor in
+          guard let self else { return }
+          self.testingTags.remove(tag)
           self.delays[tag] = delay
-        } else {
-          self.delays[tag] = -1
+          self.delayStatus = note
         }
+      }
+      switch state {
+      case .ready:
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        finish(ms, "直连测速: \(tag) \(ms) ms（TCP 握手）")
+      case .failed, .cancelled:
+        finish(-1, "直连测速失败: \(tag)（UDP 节点 TCP 不通属正常，连接后测）")
+      default:
+        break
+      }
+    }
+    conn.start(queue: .global(qos: .utility))
+    Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 5_000_000_000)
+      if testingTags.contains(tag) {
+        conn.cancel()
+        testingTags.remove(tag)
+        delays[tag] = -1
+        delayStatus = "直连测速超时: \(tag)（5秒）"
       }
     }
   }
@@ -1012,7 +1102,34 @@ final class TunnelModel: ObservableObject {
 
   /// Editor save: Clash YAML is the format. Legacy JSON still
   /// accepted and immediately rendered back as YAML.
+  /// Save-time校错: parse, duplicates, dangling refs, ports,
+  /// with line numbers from CoreValidateConfig. Errors block,
+  /// warnings are surfaced but allow saving.
+  @discardableResult
+  func validateConfigText(_ text: String) -> Bool {
+    var err: NSError?
+    let json = CoreValidateConfig(text, &err)
+    if let err { error = "校错失败: \(err.localizedDescription)"; return false }
+    struct Issue: Decodable { let line: Int; let severity: String; let message: String }
+    let issues = (try? JSONDecoder().decode(
+      [Issue].self, from: Data(json.utf8))) ?? []
+    func fmt(_ i: Issue) -> String {
+      i.line > 0 ? "第\(i.line)行: \(i.message)" : i.message
+    }
+    let errors = issues.filter { $0.severity == "error" }
+    let warnings = issues.filter { $0.severity != "error" }
+    validationWarning = warnings.isEmpty ? nil
+      : "警告（已保存）:\n" + warnings.map(fmt).joined(separator: "\n")
+    if !errors.isEmpty {
+      error = "配置有 \(errors.count) 处错误，未保存:\n"
+        + errors.map(fmt).joined(separator: "\n")
+      return false
+    }
+    return true
+  }
+
   func saveProfile(_ text: String) -> Bool {
+    guard validateConfigText(text) else { return false }
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.hasPrefix("{") {
       var err: NSError?
@@ -1434,6 +1551,7 @@ final class TunnelModel: ObservableObject {
     if let i = profiles.firstIndex(where: { $0.id == currentProfileID }) {
       profiles[i].text = yamlText
     }
+    guard validateConfigText(entry.text) else { return }
     currentProfileID = entry.id
     let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.hasPrefix("{") {
@@ -1557,6 +1675,9 @@ final class TunnelModel: ObservableObject {
   /// Clash YAML goes through the Go converter; skipped entries are
   /// reported, not hidden.
   func importAny(_ text: String, name: String, sourceURL: String? = nil) -> String {
+    guard validateConfigText(text) else {
+      return error ?? "配置校验失败，未导入"
+    }
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     var profileJSON = trimmed
     var note = ""
@@ -1983,6 +2104,7 @@ final class TunnelModel: ObservableObject {
       if let file = Shared.lastErrorFile {
         try? FileManager.default.removeItem(at: file)
       }
+      connectCancelled = false
       connecting = true
       statusText = "连接中…"
       try manager.connection.startVPNTunnel()
@@ -1994,9 +2116,16 @@ final class TunnelModel: ObservableObject {
       // and surface the extension's own error instead of leaving
       // "轻点连接一直不行" with no reason on screen.
       var sawConnecting = false
-      for tick in 0..<24 {
+      for tick in 0..<60 {
         try await Task.sleep(nanoseconds: 500_000_000)
         refreshStatus()
+        if connectCancelled {
+          manager.connection.stopVPNTunnel()
+          connecting = false
+          statusText = "未连接"
+          error = nil
+          return
+        }
         if connected { error = nil; return }
         if connecting { sawConnecting = true }
         // Ignore the initial disconnected before the system picks
@@ -2011,7 +2140,12 @@ final class TunnelModel: ObservableObject {
         }
       }
       if !connected {
-        error = lastExtensionError() ?? "连接超时，工具页看日志"
+        manager.connection.stopVPNTunnel()
+        connecting = false
+        statusText = "未连接"
+        error = lastExtensionError()
+          ?? "连接超时（30秒）: \(selected.name)，已自动停止，工具页看日志"
+        fetchLogs()
       }
     } catch {
       connecting = false
@@ -2021,7 +2155,24 @@ final class TunnelModel: ObservableObject {
   }
 
   func stop() {
+    connectCancelled = true
     manager?.connection.stopVPNTunnel()
+    connecting = false
+    if !connected { statusText = "未连接" }
     refreshStatus()
+    if !connected { connecting = false; statusText = "未连接" }
+  }
+}
+
+/// One-shot claim for NWConnection callbacks (Features.swift has
+/// its own; this one is file-local to the delay test).
+private final class DoneFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var claimed = false
+  func claim() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    if claimed { return false }
+    claimed = true
+    return true
   }
 }

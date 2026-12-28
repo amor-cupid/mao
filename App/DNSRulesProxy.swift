@@ -555,6 +555,12 @@ struct ProxyListView: View {
 
   var body: some View {
     List {
+      if !model.delayStatus.isEmpty {
+        Section {
+          Text(model.delayStatus).font(.caption)
+            .foregroundColor(.secondary)
+        }
+      }
       Section("配置节点（\(profileRows.count)）") {
         ForEach(profileRows, id: \.tag) { row in
           nodeRow(tag: row.tag, node: row.node, inProfile: true)
@@ -674,7 +680,10 @@ struct ProxyListView: View {
       }
       Spacer()
       delayLabel(model: model, tag: tag)
-      Button("测速") { model.testDelay(tag: tag) }
+      Button(model.testingTags.contains(tag) ? "测速中…" : "测速") {
+          model.testDelay(tag: tag)
+        }
+        .disabled(model.testingTags.contains(tag))
         .font(.caption)
         .buttonStyle(.borderless)
     }
@@ -1531,6 +1540,11 @@ struct ConfigTextEditorView: View {
       }
       if let error = model.error {
         Text(error).font(.caption).foregroundColor(.red)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      if let warning = model.validationWarning {
+        Text(warning).font(.caption).foregroundColor(.orange)
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
       HStack {
         Button("保存并校验") {

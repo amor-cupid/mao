@@ -122,9 +122,9 @@ private struct HomeView: View {
       }
       Spacer()
       Button {
-        Task { if model.connected { model.stop() } else { await model.start() } }
+        Task { if model.connected || model.connecting { model.stop() } else { await model.start() } }
       } label: {
-        Text(model.connected ? "停止" : "启动")
+        Text(model.connected ? "停止" : (model.connecting ? "取消" : "启动"))
           .font(.headline)
           .foregroundColor(model.connected ? .white : .primary)
           .padding(.horizontal, 26).padding(.vertical, 9)
@@ -132,17 +132,17 @@ private struct HomeView: View {
             ? Color.green : Color.secondary.opacity(0.18))
           .cornerRadius(22)
       }
-      .disabled(model.selected == nil || model.connecting)
+      .disabled(model.selected == nil)
     }
   }
 
   private var connectCard: some View {
     Button {
-      Task { if model.connected { model.stop() } else { await model.start() } }
+      Task { if model.connected || model.connecting { model.stop() } else { await model.start() } }
     } label: {
       VStack(alignment: .leading, spacing: 6) {
         Text(model.statusText)
-          .font(.system(size: 30, weight: .bold))
+          .font(.system(.largeTitle, design: .default).weight(.semibold))
           .foregroundColor(model.connected ? .green : .primary)
         if let node = model.selected {
           Text("\(node.name) · \(node.protocolName) · \(node.server):\(String(node.port))")
@@ -151,7 +151,7 @@ private struct HomeView: View {
           Text("先到「策略组」页添加节点")
             .font(.subheadline).foregroundColor(.secondary)
         }
-        Text(model.connected ? "轻点断开" : "轻点连接")
+        Text(model.connected ? "轻点断开" : (model.connecting ? "连接中，轻点取消" : "轻点连接"))
           .font(.subheadline).foregroundColor(.secondary)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -170,7 +170,7 @@ private struct HomeView: View {
       .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
     }
     .buttonStyle(.plain)
-    .disabled(model.selected == nil || model.connecting)
+    .disabled(model.selected == nil)
   }
 
   // MARK: Surge-style module cards. Every switch and button lands
@@ -425,7 +425,7 @@ private struct ModuleCard<Content: View>: View {
         Image(systemName: icon)
           .font(.title2).foregroundColor(color)
         Text(title)
-          .font(.title2).fontWeight(.bold).foregroundColor(color)
+          .font(.title3).fontWeight(.semibold).foregroundColor(color)
         Spacer()
         if let toggle {
           Toggle("", isOn: toggle).labelsHidden()
@@ -813,7 +813,9 @@ private struct GroupDetailView: View {
         } header: {
           Text(group.type == "urltest" ? "自动测速，引擎选最快" : "点选成员，重连生效")
         } footer: {
-          Text("测速需要先连接 sing-box 节点。")
+          Text(model.delayStatus.isEmpty
+            ? "未连接时直连测 TCP 握手；连接 sing-box 后测真实延迟。"
+            : model.delayStatus)
         }
       } else {
         Text("策略组不存在").foregroundColor(.secondary)
@@ -833,7 +835,10 @@ private struct GroupDetailView: View {
       }
       Spacer()
       delayLabel(model, tag: member)
-      Button("测速") { model.testDelay(tag: member) }
+      Button(model.testingTags.contains(member) ? "测速中…" : "测速") {
+          model.testDelay(tag: member)
+        }
+        .disabled(model.testingTags.contains(member))
         .font(.caption)
         .buttonStyle(.bordered)
       if isCurrent {
@@ -1100,6 +1105,11 @@ private struct ConfigView: View {
       }
       if let error = model.error {
         Text(error).font(.footnote).foregroundColor(.red)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      if let warning = model.validationWarning {
+        Text(warning).font(.footnote).foregroundColor(.orange)
+          .frame(maxWidth: .infinity, alignment: .leading)
       }
       HStack {
         Button("保存并校验") {
