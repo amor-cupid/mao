@@ -254,134 +254,6 @@ struct DNSSettingsView: View {
     ffDomain = dns?.fallback_filter?.domain ?? []
   }
 
-  /// Full Clash proxy mapping written into the user YAML, so
-  /// Mihomo dials exactly what the form shows (tsubasa and
-  /// Snell included), joining main groups via PatchClashYAML.
-  private func proxyMapping() -> [String: Any] {
-    var proxy: [String: Any] = ["name": name]
-    let portValue = Int(port) ?? 443
-    switch type {
-    case "DIRECT":
-      proxy["type"] = "direct"
-    case "tsubasa":
-      proxy["type"] = "tsubasa"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      proxy["password"] = password
-      if !obfs.isEmpty { proxy["obfs"] = obfs }
-      if !sni.isEmpty { proxy["sni"] = sni }
-    case "Snell":
-      proxy["type"] = "snell"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      proxy["psk"] = password
-      proxy["version"] = Int(alterID) ?? 4
-      proxy["udp"] = true
-      if !obfs.isEmpty {
-        proxy["obfs-opts"] = ["mode": obfs, "host": hostHeader]
-      }
-    case "VLESS":
-      proxy["type"] = "vless"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      proxy["uuid"] = uuid
-      proxy["tls"] = true
-      if !sni.isEmpty { proxy["servername"] = sni }
-      if !flow.isEmpty { proxy["flow"] = flow }
-      if !fingerprint.isEmpty {
-        proxy["client-fingerprint"] = fingerprint
-      }
-      if !realityKey.isEmpty {
-        proxy["reality-opts"] = [
-          "public-key": realityKey, "short-id": realitySID]
-      }
-    case "VMess":
-      proxy["type"] = "vmess"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      proxy["uuid"] = uuid
-      proxy["alterId"] = Int(alterID) ?? 0
-      proxy["cipher"] = cipher
-      proxy["tls"] = tlsOn
-      if !sni.isEmpty { proxy["servername"] = sni }
-      if network != "tcp" {
-        proxy["network"] = network
-        if network == "ws" {
-          proxy["ws-opts"] = ["path": path,
-                              "headers": ["Host": hostHeader]]
-        }
-        if network == "grpc" {
-          proxy["grpc-opts"] = ["grpc-service-name": path]
-        }
-      }
-    case "Shadowsocks":
-      proxy["type"] = "ss"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      proxy["cipher"] = cipher
-      proxy["password"] = password
-    case "TUIC":
-      proxy["type"] = "tuic"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      proxy["uuid"] = uuid
-      proxy["password"] = password
-      if !sni.isEmpty { proxy["sni"] = sni }
-      proxy["congestion-controller"] = congestion
-      proxy["udp-relay-mode"] = udpMode
-      proxy["skip-cert-verify"] = skipCert
-    case "Hysteria":
-      proxy["type"] = "hysteria"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      proxy["auth-str"] = password
-      proxy["up"] = Int(upMbps) ?? 50
-      proxy["down"] = Int(downMbps) ?? 100
-      if !sni.isEmpty { proxy["sni"] = sni }
-      if !obfs.isEmpty { proxy["obfs"] = obfs }
-      proxy["skip-cert-verify"] = skipCert
-    case "HTTP":
-      proxy["type"] = "http"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      if !username.isEmpty { proxy["username"] = username }
-      if !password.isEmpty { proxy["password"] = password }
-      proxy["tls"] = tlsOn
-      if !sni.isEmpty { proxy["sni"] = sni }
-      proxy["skip-cert-verify"] = skipCert
-    case "SOCKS5":
-      proxy["type"] = "socks5"
-      proxy["server"] = server
-      proxy["port"] = portValue
-      if !username.isEmpty { proxy["username"] = username }
-      if !password.isEmpty { proxy["password"] = password }
-    default: // Trojan / AnyTLS / Hysteria2
-      proxy["type"] = type.lowercased()
-      proxy["server"] = server
-      proxy["port"] = portValue
-      proxy["password"] = password
-      if !sni.isEmpty { proxy["sni"] = sni }
-      proxy["skip-cert-verify"] = skipCert
-      if type == "Hysteria2", !obfs.isEmpty {
-        proxy["obfs"] = obfs
-        proxy["obfs-password"] = obfsPassword
-      }
-      if type == "Trojan", network != "tcp" {
-        proxy["network"] = network
-        if network == "ws" {
-          proxy["ws-opts"] = ["path": path,
-                              "headers": ["Host": hostHeader]]
-        }
-        if network == "grpc" {
-          proxy["grpc-opts"] = ["grpc-service-name": path]
-        }
-      }
-    }
-    if !dialerProxy.isEmpty { proxy["dialer-proxy"] = dialerProxy }
-    if !interfaceName.isEmpty { proxy["interface-name"] = interfaceName }
-    return proxy
-  }
-
   private func save() {
     model.mutateDNS { dns in
       dns["enable"] = enable
@@ -425,7 +297,6 @@ struct RulesListView: View {
   @State private var search = ""
   @State private var editing: RuleEditTarget?
   @State private var adding = false
-  @State private var editingNode: NodeItem?
 
   struct RuleEditTarget: Identifiable {
     let index: Int
@@ -808,6 +679,7 @@ extension Array {
 
 struct ProxyListView: View {
   @ObservedObject var model: TunnelModel
+  @State private var editingNode: NodeItem?
   @State private var search = ""
   @State private var adding = false
   @State private var scanning = false
@@ -1327,6 +1199,134 @@ struct AddProxyView: View {
     default:
       return ""
     }
+  }
+
+  /// Full Clash proxy mapping written into the user YAML, so
+  /// Mihomo dials exactly what the form shows (tsubasa and
+  /// Snell included), joining main groups via PatchClashYAML.
+  private func proxyMapping() -> [String: Any] {
+    var proxy: [String: Any] = ["name": name]
+    let portValue = Int(port) ?? 443
+    switch type {
+    case "DIRECT":
+      proxy["type"] = "direct"
+    case "tsubasa":
+      proxy["type"] = "tsubasa"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["password"] = password
+      if !obfs.isEmpty { proxy["obfs"] = obfs }
+      if !sni.isEmpty { proxy["sni"] = sni }
+    case "Snell":
+      proxy["type"] = "snell"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["psk"] = password
+      proxy["version"] = Int(alterID) ?? 4
+      proxy["udp"] = true
+      if !obfs.isEmpty {
+        proxy["obfs-opts"] = ["mode": obfs, "host": hostHeader]
+      }
+    case "VLESS":
+      proxy["type"] = "vless"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["uuid"] = uuid
+      proxy["tls"] = true
+      if !sni.isEmpty { proxy["servername"] = sni }
+      if !flow.isEmpty { proxy["flow"] = flow }
+      if !fingerprint.isEmpty {
+        proxy["client-fingerprint"] = fingerprint
+      }
+      if !realityKey.isEmpty {
+        proxy["reality-opts"] = [
+          "public-key": realityKey, "short-id": realitySID]
+      }
+    case "VMess":
+      proxy["type"] = "vmess"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["uuid"] = uuid
+      proxy["alterId"] = Int(alterID) ?? 0
+      proxy["cipher"] = cipher
+      proxy["tls"] = tlsOn
+      if !sni.isEmpty { proxy["servername"] = sni }
+      if network != "tcp" {
+        proxy["network"] = network
+        if network == "ws" {
+          proxy["ws-opts"] = ["path": path,
+                              "headers": ["Host": hostHeader]]
+        }
+        if network == "grpc" {
+          proxy["grpc-opts"] = ["grpc-service-name": path]
+        }
+      }
+    case "Shadowsocks":
+      proxy["type"] = "ss"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["cipher"] = cipher
+      proxy["password"] = password
+    case "TUIC":
+      proxy["type"] = "tuic"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["uuid"] = uuid
+      proxy["password"] = password
+      if !sni.isEmpty { proxy["sni"] = sni }
+      proxy["congestion-controller"] = congestion
+      proxy["udp-relay-mode"] = udpMode
+      proxy["skip-cert-verify"] = skipCert
+    case "Hysteria":
+      proxy["type"] = "hysteria"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["auth-str"] = password
+      proxy["up"] = Int(upMbps) ?? 50
+      proxy["down"] = Int(downMbps) ?? 100
+      if !sni.isEmpty { proxy["sni"] = sni }
+      if !obfs.isEmpty { proxy["obfs"] = obfs }
+      proxy["skip-cert-verify"] = skipCert
+    case "HTTP":
+      proxy["type"] = "http"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      if !username.isEmpty { proxy["username"] = username }
+      if !password.isEmpty { proxy["password"] = password }
+      proxy["tls"] = tlsOn
+      if !sni.isEmpty { proxy["sni"] = sni }
+      proxy["skip-cert-verify"] = skipCert
+    case "SOCKS5":
+      proxy["type"] = "socks5"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      if !username.isEmpty { proxy["username"] = username }
+      if !password.isEmpty { proxy["password"] = password }
+    default: // Trojan / AnyTLS / Hysteria2
+      proxy["type"] = type.lowercased()
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["password"] = password
+      if !sni.isEmpty { proxy["sni"] = sni }
+      proxy["skip-cert-verify"] = skipCert
+      if type == "Hysteria2", !obfs.isEmpty {
+        proxy["obfs"] = obfs
+        proxy["obfs-password"] = obfsPassword
+      }
+      if type == "Trojan", network != "tcp" {
+        proxy["network"] = network
+        if network == "ws" {
+          proxy["ws-opts"] = ["path": path,
+                              "headers": ["Host": hostHeader]]
+        }
+        if network == "grpc" {
+          proxy["grpc-opts"] = ["grpc-service-name": path]
+        }
+      }
+    }
+    if !dialerProxy.isEmpty { proxy["dialer-proxy"] = dialerProxy }
+    if !interfaceName.isEmpty { proxy["interface-name"] = interfaceName }
+    return proxy
   }
 
   private func save() {
