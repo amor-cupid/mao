@@ -20,7 +20,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   private let log = Logger(subsystem: "maovpn", category: "singbox")
   weak var provider: PacketTunnelProvider?
   var onLog: ((String) -> Void)?
-  private var monitor: NWPathMonitor?
+  private var monitor: Network.NWPathMonitor?
   private var listener: CoreInterfaceUpdateListenerProtocol?
 
   init(provider: PacketTunnelProvider) {
@@ -157,7 +157,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   /// then report every change.
   func startDefaultInterfaceMonitor(_ listener: CoreInterfaceUpdateListenerProtocol?) throws {
     self.listener = listener
-    let monitor = NWPathMonitor()
+    let monitor = Network.NWPathMonitor()
     self.monitor = monitor
     let sem = DispatchSemaphore(value: 0)
     var first = true
@@ -174,7 +174,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     _ = sem.wait(timeout: .now() + 3)
   }
 
-  private func reportDefaultInterface(_ path: NWPath) {
+  private func reportDefaultInterface(_ path: Network.NWPath) {
     guard let listener else { return }
     guard path.status != .unsatisfied,
       let iface = path.availableInterfaces.first
