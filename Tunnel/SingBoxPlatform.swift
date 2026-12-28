@@ -63,12 +63,22 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
                   userInfo: [NSLocalizedDescriptionKey: "openTun fd bridge not implemented yet (ci-spike)"])
   }
 
-  // Swift importer renames (no NS_SWIFT_NAME in gomobile headers):
+  // Swift importer renames (no NS_SWIFT_NAME in gomobile headers),
+  // each verified against a real gomobile-libbox Swift implementation
+  // (Hiddify ExtensionPlatformInterface) and Codemagic logs 2026-12-28:
   // usePlatformAutoDetectInterfaceControl -> usePlatformAutoDetectControl,
-  // sendNotification(_:) -> send(_:). Verified by Codemagic log 2026-12-28;
-  // all other protocol methods checked, no further renames reported.
+  // autoDetectInterfaceControl(_:) -> autoDetectControl(_:),
+  // sendNotification(_:) -> send(_:),
+  // packageNameByUid -> packageName(byUid:error:),
+  // uidByPackageName -> uid(byPackageName:ret0_:).
+  // All other protocol method names below match that implementation
+  // verbatim (openTun, writeLog, clearDNSCache, start/closeDefault-
+  // InterfaceMonitor, getInterfaces, localDNSTransport, useProcFS,
+  // findConnectionOwner, readWIFIState, systemCertificates,
+  // underNetworkExtension, includeAllNetworks, serviceReload,
+  // postServiceClose, getSystemProxyStatus, setSystemProxyEnabled).
   func usePlatformAutoDetectControl() -> Bool { false }
-  func autoDetectInterfaceControl(_ fd: Int32) throws {}
+  func autoDetectControl(_ fd: Int32) throws {}
   func underNetworkExtension() -> Bool { true }
   func includeAllNetworks() -> Bool { false }
   func clearDNSCache() {}
