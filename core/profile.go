@@ -94,6 +94,12 @@ type ProfileGroup struct {
 	// Use: proxy-provider names whose fetched nodes join this
 	// group (Clash use:). Members materialise on provider fetch.
 	Use []string `json:"use,omitempty"`
+	// Filter/ExcludeFilter: Clash group regexes matched against
+	// node names (region groups: filter "(?i)香港|HK"). Applied
+	// to include-all members and to provider nodes joining via Use.
+	Filter        string `json:"filter,omitempty"`
+	ExcludeFilter string `json:"exclude_filter,omitempty"`
+	IncludeAll    bool   `json:"include_all,omitempty"`
 }
 
 type ProfileDNS struct {

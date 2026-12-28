@@ -532,6 +532,8 @@ struct ProxyListView: View {
   @State private var scanning = false
   @State private var pasteLink = ""
   @State private var message = ""
+  @State private var airportName = "Airport1"
+  @State private var airportURL = ""
 
   private var profileRows: [(tag: String, node: NodeItem)] {
     Array(zip(model.profileNodeTags, model.profileNodes))
@@ -563,6 +565,28 @@ struct ProxyListView: View {
           ForEach(manualRows) { node in
             nodeRow(tag: node.name, node: node, inProfile: false)
           }
+        }
+      }
+      Section("机场订阅（proxy-providers）") {
+        Text("填机场订阅链接添加：节点自动进 Proxy 组，并按名称正则分到 HK/TW/JP/SG/US 地区自动测速组。规则里把域名指向地区组即可按地区分流，如 DOMAIN-SUFFIX,example.jp,JP 日本。")
+          .font(.caption).foregroundColor(.secondary)
+        TextField("机场名", text: $airportName).autocapitalization(.none)
+        TextField("订阅链接 https://…", text: $airportURL)
+          .autocapitalization(.none).font(.footnote)
+        Button("添加机场并拉取节点") {
+          model.addAirportProvider(
+            name: airportName.trimmingCharacters(in: .whitespaces),
+            url: airportURL.trimmingCharacters(in: .whitespaces))
+          message = "已写入配置 proxy-providers，正在拉取节点进地区组"
+          airportURL = ""
+        }
+        .disabled(airportURL.isEmpty)
+        ForEach(model.profile?.subscriptions ?? [], id: \.self) { sub in
+          Text(sub.split(separator: "=").first.map(String.init) ?? sub)
+            .font(.caption)
+        }
+        if !message.isEmpty {
+          Text(message).font(.caption).foregroundColor(.secondary)
         }
       }
       Section("粘贴链接添加") {

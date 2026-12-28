@@ -58,3 +58,4 @@
 - 配置列表 (2026-12-28): 多配置勾选/更新时间/复制, URL/二维码/文件/粘贴导入, 订阅链接创建后存 sourceURL 一键更新, 空配置, 文本编辑 + 可视化编辑器 (模式/兜底/节点/规则/DNS 结构化入口), 导出 YAML。订阅纯链接列表 (非 YAML) 合并节点进当前配置。
 - 不支持的协议不做入口 (2026-12-28 用户定): Snell/TrustTunnel 已全删——类型表/表单/链接解析/Clash 转换/YAML 写回/明示文案/测试/README 全部移除, 导入含这两类按不支持跳过, 不保留占位。
 - 扩展内存专项 (2026-12-28 用户要求防闪退): 规则集 base64 懒解码、只写 config 引用的、已有同尺寸不重写、不再包级 map 常驻; Go GCPercent 25、内存上限 min(available-16,28); command server 日志 500→100、扩展日志 200→100 行+单行截 512+flush 5 秒、内存 watch 30 秒且只在低水位/变化大时记、stop 记 min-available 峰值; sing-box config 紧凑 JSON+log timestamp 关+cache_file store_rdrc 关; 首页 LazyVStack、仪表盘轮询 2→5 秒。真机峰值以工具页日志 min-available 为准, 本地测不了 jetsam。
+- 机场地区分流 (2026-12-28): group filter/exclude-filter/include-all 必须存进 ProfileGroup 并在 MergeProviderNodes 按节点名正则过滤, 之前只在导入时对本地节点用一次、provider 节点全进组; 纯 proxy-providers 无 proxies 的配置要放行 (机场-only), selector use-only 组 DefaultTag 防 members[0] 越界。代理页加机场入口自动建 Proxy+HK/TW/JP/SG/US 地区组。

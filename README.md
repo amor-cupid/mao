@@ -108,3 +108,17 @@ Local check (Linux/macOS, no Xcode needed):
 Licenses: yamabiko/tsubasa PolyForm Noncommercial 1.0.0; sing-box
 GPL-3.0. Personal/noncommercial use; do not distribute closed-source.
 Never commit real node links (they carry credentials).
+
+机场订阅按地区分流示例 (代理页「机场订阅」填链接即自动生成):
+```yaml
+proxy-providers:
+  Airport1: {type: http, url: "https://机场订阅链接", interval: 3600}
+proxy-groups:
+  - {name: Proxy, type: select, use: [Airport1]}
+  - {name: HK 香港, type: url-test, use: [Airport1], filter: "(?i)香港|HK", url: "https://www.gstatic.com/generate_204", interval: 300}
+  - {name: JP 日本, type: url-test, use: [Airport1], filter: "(?i)日本|JP", url: "https://www.gstatic.com/generate_204", interval: 300}
+rules:
+  - DOMAIN-SUFFIX,example.jp,JP 日本
+  - MATCH,Proxy
+```
+节点拉取后按名称正则进地区组; exclude-filter 可排除 (如过期/剩余流量)。

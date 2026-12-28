@@ -193,6 +193,44 @@ func TestMergeProviderNodes(t *testing.T) {
 	}
 }
 
+func TestProviderRegionFilter(t *testing.T) {
+	yamlText := "proxy-providers:\n  Airport1: {type: http, url: \"https://example.com/sub\", interval: 3600}\nproxy-groups:\n  - {name: Proxy, type: select, use: [Airport1]}\n  - {name: HK, type: url-test, use: [Airport1], filter: \"(?i)香港|HK\", url: \"https://www.gstatic.com/generate_204\", interval: 300}\n  - {name: JP, type: url-test, use: [Airport1], filter: \"(?i)日本|JP\", exclude-filter: \"过期\", url: \"https://www.gstatic.com/generate_204\", interval: 300}\nrules:\n  - DOMAIN-SUFFIX,example.jp,JP\n  - MATCH,Proxy\n"
+	profJSON, err := ConvertClashYAML(yamlText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := "proxies:\n  - {name: 香港01, type: anytls, server: 192.0.2.5, port: 8443, password: fakepw}\n  - {name: 日本01, type: anytls, server: 192.0.2.6, port: 8443, password: fakepw}\n  - {name: 日本过期, type: anytls, server: 192.0.2.7, port: 8443, password: fakepw}\n"
+	merged, err := MergeProviderNodes(profJSON, "Airport1", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prof Profile
+	if err := json.Unmarshal([]byte(merged), &prof); err != nil {
+		t.Fatal(err)
+	}
+	byTag := map[string]ProfileGroup{}
+	for _, g := range prof.Groups {
+		byTag[g.Tag] = g
+	}
+	if len(byTag["Proxy"].Outbounds) != 3 || len(byTag["HK"].Outbounds) != 1 ||
+		byTag["HK"].Outbounds[0] != "香港01" || len(byTag["JP"].Outbounds) != 1 ||
+		byTag["JP"].Outbounds[0] != "日本01" {
+		t.Fatalf("groups=%+v", prof.Groups)
+	}
+	if _, err := BuildProfile(merged); err != nil {
+		t.Fatal(err)
+	}
+	yamlOut, err := ProfileToClashYAML(merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"proxy-providers:", "Airport1:", "use:", "filter:"} {
+		if !strings.Contains(yamlOut, want) {
+			t.Fatalf("yaml missing %s\n%s", want, yamlOut)
+		}
+	}
+}
+
 func TestClashYAMLAnchors(t *testing.T) {
 	yamlText := `
 proxy-template: &tpl

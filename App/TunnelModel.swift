@@ -41,6 +41,8 @@ struct ProfileDoc: Codable {
     var type: String
     var outbounds: [String]
     var `default`: String?
+    var use: [String]?
+    var filter: String?
   }
   struct NodeMeta: Codable {
     var dialer_proxy: String?
@@ -1139,6 +1141,45 @@ final class TunnelModel: ObservableObject {
   /// merge its nodes into the groups that use it. Fetched nodes
   /// live in the internal profile only; the YAML keeps the
   /// provider declaration, like Clash.
+  /// Add an airport subscription as a Clash proxy-provider:
+  /// writes proxy-providers + a Proxy selector using it + region
+  /// url-test groups (filter regex on node names) into the
+  /// profile, then fetches nodes into those groups.
+  func addAirportProvider(name: String, url: String) {
+    let provider = name.isEmpty ? "Airport1" : name
+    mutateProfile { doc in
+      var subs = doc["subscriptions"] as? [String] ?? []
+      subs.removeAll { $0.hasPrefix(provider + "=") }
+      subs.append("\(provider)=\(url)|3600")
+      doc["subscriptions"] = subs
+      var groups = doc["groups"] as? [[String: Any]] ?? []
+      func ensure(_ group: [String: Any]) {
+        if let i = groups.firstIndex(where: { ($0["tag"] as? String) == (group["tag"] as? String) }) {
+          var use = groups[i]["use"] as? [String] ?? []
+          if !use.contains(provider) { use.append(provider) }
+          groups[i]["use"] = use
+          if groups[i]["filter"] == nil { groups[i]["filter"] = group["filter"] }
+        } else {
+          groups.append(group)
+        }
+      }
+      ensure(["tag": "Proxy", "type": "selector", "outbounds": ["direct"],
+              "default": "direct", "use": [provider]])
+      for (tag, filter) in [("HK 香港", "(?i)香港|HK|Hong ?Kong"),
+                            ("TW 台湾", "(?i)台湾|TW|Taiwan"),
+                            ("JP 日本", "(?i)日本|JP|Japan|东京|大阪"),
+                            ("SG 新加坡", "(?i)新加坡|SG|Singapore|狮城"),
+                            ("US 美国", "(?i)美国|US|USA|洛杉矶|纽约|西雅图")] {
+        ensure(["tag": tag, "type": "urltest", "outbounds": [String](),
+                "use": [provider], "filter": filter,
+                "url": "https://www.gstatic.com/generate_204", "interval": "300s"])
+      }
+      doc["groups"] = groups
+    }
+    startProviderSchedule()
+    Task { await fetchProviders() }
+  }
+
   func fetchProviders() async {
     guard let subs = profile?.subscriptions, !subs.isEmpty else { return }
     for sub in subs {

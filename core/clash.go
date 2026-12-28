@@ -211,8 +211,9 @@ func ConvertClashYAML(text string) (string, error) {
 			prof.NodeMeta[name] = meta
 		}
 	}
-	if len(prof.Nodes) == 0 {
-		return "", fmt.Errorf("clash yaml: no supported proxies (hysteria2/anytls/vless/tsubasa); skipped: %s", strings.Join(prof.Skipped, ", "))
+	_, hasProviders := doc["proxy-providers"].(map[string]any)
+	if len(prof.Nodes) == 0 && !hasProviders {
+		return "", fmt.Errorf("clash yaml: no supported proxies; skipped: %s", strings.Join(prof.Skipped, ", "))
 	}
 	known := map[string]bool{"direct": true, "block": true}
 	for _, t := range nodeTags {
@@ -266,14 +267,11 @@ func ConvertClashYAML(text string) (string, error) {
 		}
 		includeAll, _ := g["include-all"].(bool)
 		use := stringList(g["use"])
+		filter, _ := g["filter"].(string)
+		excludeFilter, _ := g["exclude-filter"].(string)
 		if includeAll || len(members) == 0 && len(use) == 0 {
-			filter, _ := g["filter"].(string)
-			var re *regexp.Regexp
-			if filter != "" {
-				re, _ = regexp.Compile(filter)
-			}
 			for _, t := range nodeTags {
-				if re == nil || re.MatchString(t) {
+				if matchGroupFilter(filter, excludeFilter, t) {
 					add(t)
 				}
 			}
@@ -283,8 +281,9 @@ func ConvertClashYAML(text string) (string, error) {
 			prof.Skipped = append(prof.Skipped, "group "+name+" (no members)")
 			continue
 		}
-		grp := ProfileGroup{Tag: name, Type: gtype, Outbounds: members, Use: use}
-		if gtype == "selector" {
+		grp := ProfileGroup{Tag: name, Type: gtype, Outbounds: members, Use: use,
+			Filter: filter, ExcludeFilter: excludeFilter, IncludeAll: includeAll}
+		if gtype == "selector" && len(members) > 0 {
 			grp.DefaultTag = members[0]
 		} else {
 			grp.URL, _ = g["url"].(string)
@@ -295,8 +294,12 @@ func ConvertClashYAML(text string) (string, error) {
 		prof.Groups = append(prof.Groups, grp)
 	}
 	if len(prof.Groups) == 0 {
+		def := "direct"
+		if len(nodeTags) > 0 {
+			def = nodeTags[0]
+		}
 		prof.Groups = []ProfileGroup{{Tag: "Proxy", Type: "selector",
-			Outbounds: append(append([]string{}, nodeTags...), "direct"), DefaultTag: nodeTags[0]}}
+			Outbounds: append(append([]string{}, nodeTags...), "direct"), DefaultTag: def}}
 		known["Proxy"] = true
 	}
 	if !known[prof.Final] {
@@ -725,12 +728,15 @@ type clashProxyOut struct {
 }
 
 type clashGroupOut struct {
-	Name     string   `yaml:"name"`
-	Type     string   `yaml:"type"`
-	Proxies  []string `yaml:"proxies,omitempty"`
-	Use      []string `yaml:"use,omitempty"`
-	URL      string   `yaml:"url,omitempty"`
-	Interval int      `yaml:"interval,omitempty"`
+	Name          string   `yaml:"name"`
+	Type          string   `yaml:"type"`
+	Proxies       []string `yaml:"proxies,omitempty"`
+	Use           []string `yaml:"use,omitempty"`
+	IncludeAll    bool     `yaml:"include-all,omitempty"`
+	Filter        string   `yaml:"filter,omitempty"`
+	ExcludeFilter string   `yaml:"exclude-filter,omitempty"`
+	URL           string   `yaml:"url,omitempty"`
+	Interval      int      `yaml:"interval,omitempty"`
 }
 
 type clashDNSOut struct {
@@ -880,7 +886,8 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 		for _, m := range g.Outbounds {
 			members = append(members, mapBack(m))
 		}
-		grp := clashGroupOut{Name: g.Tag, Type: typ, Proxies: members, Use: g.Use, URL: g.URL}
+		grp := clashGroupOut{Name: g.Tag, Type: typ, Proxies: members, Use: g.Use,
+			IncludeAll: g.IncludeAll, Filter: g.Filter, ExcludeFilter: g.ExcludeFilter, URL: g.URL}
 		if g.Interval != "" {
 			if secs, err := strconv.Atoi(strings.TrimSuffix(g.Interval, "s")); err == nil {
 				grp.Interval = secs
@@ -1052,6 +1059,25 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 	return "# mao Clash YAML 配置（节点/策略组/规则/DNS/嗅探/tun 都可直接改）\n" + string(b), nil
 }
 
+// matchGroupFilter applies Clash filter/exclude-filter regexes
+// to a node name. Bad regex matches nothing for filter (group
+// stays empty rather than swallowing every node) and excludes
+// nothing for exclude-filter.
+func matchGroupFilter(filter, excludeFilter, name string) bool {
+	if filter != "" {
+		re, err := regexp.Compile(filter)
+		if err != nil || !re.MatchString(name) {
+			return false
+		}
+	}
+	if excludeFilter != "" {
+		if re, err := regexp.Compile(excludeFilter); err == nil && re.MatchString(name) {
+			return false
+		}
+	}
+	return true
+}
+
 // MergeProviderNodes merges one fetched proxy-provider body into
 // the profile: body may be a Clash YAML with proxies, a base64
 // link subscription, or plain share links. Fetched nodes join
@@ -1117,12 +1143,13 @@ func MergeProviderNodes(profileJSON, providerName, body string) (string, error) 
 					have[m] = true
 				}
 				for _, t := range newTags {
-					if !have[t] {
-						prof.Groups[i].Outbounds = append(prof.Groups[i].Outbounds, t)
+					if have[t] || !matchGroupFilter(g.Filter, g.ExcludeFilter, t) {
+						continue
 					}
-				}
-				if prof.Groups[i].Type == "selector" && prof.Groups[i].DefaultTag == "" && len(newTags) > 0 {
-					prof.Groups[i].DefaultTag = newTags[0]
+					prof.Groups[i].Outbounds = append(prof.Groups[i].Outbounds, t)
+					if prof.Groups[i].Type == "selector" && prof.Groups[i].DefaultTag == "" {
+						prof.Groups[i].DefaultTag = t
+					}
 				}
 			}
 		}
