@@ -44,6 +44,12 @@ workflows:
           # Pinned sing-box (AnyTLS since 1.12.0); not in go.mod so local
           # builds never resolve its graph. See core/singbox.go.
           go get github.com/sagernet/sing-box@v1.12.7
+          # go get only adds the direct requirement; gomobile bind with
+          # the withsingbox tags needs the full transitive graph in
+          # go.mod/go.sum or it fails with "updates to go.mod needed".
+          # tidy loads all build configurations, so no -tags flag needed
+          # (go mod tidy has none). Verified locally 2026-12-28.
+          GOFLAGS=-mod=mod go mod tidy
           "$(go env GOPATH)/bin/gomobile" init
           # Trimmed sing-box: with_quic=hysteria2, with_utls=Reality,
           # with_gvisor=tun stack for libbox. AnyTLS needs no tag (>=1.12).
