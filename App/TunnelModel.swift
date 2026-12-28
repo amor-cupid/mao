@@ -334,7 +334,12 @@ final class TunnelModel: ObservableObject {
 
   private func refreshStatus() {
     let status = manager?.connection.status ?? .disconnected
+    let wasConnected = connected
     connected = status == .connected
+    if connected != wasConnected {
+      FeatureStore.shared.recordEvent(
+        connected ? "隧道已连接 \(selected?.name ?? "")" : "隧道已断开")
+    }
     connecting = status == .connecting || status == .reasserting
     statusText = connected ? "已连接" : (connecting ? "连接中…" : "未连接")
   }
@@ -641,7 +646,10 @@ final class TunnelModel: ObservableObject {
     return true
   }
 
-  func setMode(_ mode: String) { mutateProfile { $0["mode"] = mode } }
+  func setMode(_ mode: String) {
+    mutateProfile { $0["mode"] = mode }
+    FeatureStore.shared.recordEvent("出站模式切换为 \(mode)")
+  }
   func setFakeIP(_ on: Bool) {
     mutateProfile { doc in
       var dns = doc["dns"] as? [String: Any] ?? [:]
@@ -911,8 +919,7 @@ final class TunnelModel: ObservableObject {
   /// exposes on 127.0.0.1:9090 (sing-box engine only).
   func fetchStats() async {
     guard connected,
-      let url = URL(string: "http://127.0.0.1:9090/connections"),
-      let (data, _) = try? await URLSession.shared.data(from: url),
+      let data = await connectionsData(),
       let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     else { return }
     let up = (doc["uploadTotal"] as? NSNumber)?.int64Value ?? 0
@@ -1279,23 +1286,84 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  func fetchConnections() async -> (rows: [String], message: String) {
+  /// One live connection from the clash API, structured for
+  /// capture rows and traffic aggregation.
+  struct ConnItem {
+    var id: String
+    var host: String
+    var port: String
+    var chains: [String]
+    var network: String
+    var upload: Int64
+    var download: Int64
+    var row: String {
+      "\(host):\(port)  \(chains.joined(separator: " → "))  ↑\(upload) ↓\(download)"
+    }
+    /// Policy for grouping: first chain entry is the matched
+    /// outbound/group in sing-box clash output.
+    var policy: String { chains.first ?? "?" }
+  }
+
+  /// Raw clash /connections JSON via provider message: the API
+  /// lives in the extension, app->127.0.0.1:9090 is unreliable.
+  private func connectionsData() async -> Data? {
     guard connected,
-      let url = URL(string: "http://127.0.0.1:9090/connections"),
-      let (data, _) = try? await URLSession.shared.data(from: url),
+      let session = manager?.connection as? NETunnelProviderSession,
+      let request = try? JSONEncoder().encode(TunnelRequest(op: "connections"))
+    else { return nil }
+    return await withCheckedContinuation { continuation in
+      let lock = NSLock()
+      var resumed = false
+      func resumeOnce(_ value: Data?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !resumed {
+          resumed = true
+          continuation.resume(returning: value)
+        }
+      }
+      do {
+        try session.sendProviderMessage(request) { reply in
+          resumeOnce(reply)
+        }
+      } catch {
+        resumeOnce(nil)
+        return
+      }
+      DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
+        resumeOnce(nil)
+      }
+    }
+  }
+
+  func fetchConnectionItems() async -> [ConnItem] {
+    guard let data = await connectionsData(),
       let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
       let conns = doc["connections"] as? [[String: Any]]
-    else { return ([], "先连接 sing-box 节点再看连接列表") }
-    let rows = conns.map { conn -> String in
+    else { return [] }
+    return conns.map { conn in
       let meta = conn["metadata"] as? [String: Any] ?? [:]
-      let host = (meta["host"] as? String) ?? (meta["destinationIP"] as? String) ?? "?"
-      let port = (meta["destinationPort"] as? String) ?? ""
-      let chains = (conn["chains"] as? [String])?.joined(separator: " → ") ?? ""
-      let up = (conn["upload"] as? NSNumber)?.int64Value ?? 0
-      let down = (conn["download"] as? NSNumber)?.int64Value ?? 0
-      return "\(host):\(port)  \(chains)  ↑\(up) ↓\(down)"
+      return ConnItem(
+        id: (conn["id"] as? String) ?? UUID().uuidString,
+        host: (meta["host"] as? String)
+          ?? (meta["destinationIP"] as? String) ?? "?",
+        port: (meta["destinationPort"] as? String) ?? "",
+        chains: (conn["chains"] as? [String]) ?? [],
+        network: (meta["network"] as? String) ?? "",
+        upload: (conn["upload"] as? NSNumber)?.int64Value ?? 0,
+        download: (conn["download"] as? NSNumber)?.int64Value ?? 0)
     }
-    return (rows, "共 \(rows.count) 条")
+  }
+
+  func fetchConnections() async -> (rows: [String], message: String) {
+    guard connected else {
+      return ([], "先连接 sing-box 节点再看连接列表")
+    }
+    let items = await fetchConnectionItems()
+    if items.isEmpty {
+      return ([], "暂无活动连接（或先连接 sing-box 节点）")
+    }
+    return (items.map(\.row), "共 \(items.count) 条")
   }
 
   func setOnDemand(enabled: Bool, ssids: String) {
@@ -1381,6 +1449,27 @@ final class TunnelModel: ObservableObject {
         var oErr: NSError?
         let merged = CoreApplyOverrides(profileText, overridesJSON, &oErr)
         if oErr == nil, !merged.isEmpty { effectiveProfile = merged }
+      }
+      // 临时规则: live temp rules go to the very front so they
+      // win over profile rules; expired ones are pruned by the
+      // store and never reach the config.
+      let tempRules = FeatureStore.shared.activeTempRules
+      if !tempRules.isEmpty,
+        let data = effectiveProfile.data(using: .utf8),
+        var doc = (try? JSONSerialization.jsonObject(with: data))
+          as? [String: Any]
+      {
+        let injected = tempRules.compactMap {
+          Self.ruleDict(kind: $0.kind, value: $0.value,
+                        outbound: $0.outbound)
+        }
+        let existing = doc["rules"] as? [[String: Any]] ?? []
+        doc["rules"] = injected + existing
+        if let merged = try? JSONSerialization.data(withJSONObject: doc),
+          let text = String(data: merged, encoding: .utf8)
+        {
+          effectiveProfile = text
+        }
       }
       var err: NSError?
       let json = CoreBuildProfile(effectiveProfile, &err)

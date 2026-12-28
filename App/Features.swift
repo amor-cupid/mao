@@ -2,7 +2,9 @@ import Core
 import Foundation
 import JavaScriptCore
 import Network
+import NetworkExtension
 import SwiftUI
+import UniformTypeIdentifiers
 
 // Real feature modules (覆写 / 改写 / MitM / 脚本 / 工具), persisted
 // in UserDefaults as JSON. Every entry here does work: overrides are
@@ -51,6 +53,26 @@ struct ResourceItem: Identifiable, Codable {
   var nodeCount: Int = 0
 }
 
+struct TempRule: Identifiable, Codable {
+  var id = UUID().uuidString
+  var kind: String = "DOMAIN-SUFFIX"
+  var value: String = ""
+  var outbound: String = "direct"
+  var expiresAt: String = ""
+  var isExpired: Bool {
+    guard let date = ISO8601DateFormatter().date(from: expiresAt)
+    else { return true }
+    return date < Date()
+  }
+}
+
+struct SavedCapture: Identifiable, Codable {
+  var id = UUID().uuidString
+  var name: String
+  var createdAt: String
+  var rows: [String]
+}
+
 @MainActor
 final class FeatureStore: ObservableObject {
   static let shared = FeatureStore()
@@ -62,9 +84,21 @@ final class FeatureStore: ObservableObject {
   @Published var caCertPEM = ""
   @Published var caName = ""
   @Published var caSerial = ""
+  /// 捕获流量: when on, the home loop records live connection
+  /// metadata (host/chains/bytes from the clash API, fetched via
+  /// the extension) into capturedRequests. This is connection
+  /// capture, not raw packet capture — the kernel has no pcap.
+  @Published var captureOn = false
+  @Published var capturedRequests: [String] = []
+  @Published var captureLimit = 300
+  @Published var tempRules: [TempRule] = []
+  @Published var savedCaptures: [SavedCapture] = []
+  @Published var events: [String] = []
+  @Published var wifiTimeline: [String] = []
   private var cronTimer: Timer?
+  private var pathMonitor: NWPathMonitor?
 
-  private init() { load(); startCron() }
+  private init() { load(); startCron(); startPathMonitor() }
 
   private func load() {
     let d = UserDefaults.standard
@@ -76,6 +110,54 @@ final class FeatureStore: ObservableObject {
     caCertPEM = d.string(forKey: "feat.caCert") ?? ""
     caName = d.string(forKey: "feat.caName") ?? ""
     caSerial = d.string(forKey: "feat.caSerial") ?? ""
+    tempRules = decode(d.data(forKey: "feat.tempRules")) ?? []
+    savedCaptures = decode(d.data(forKey: "feat.savedCaptures")) ?? []
+    trafficAgg = decode(d.data(forKey: "feat.trafficAgg")) ?? [:]
+    events = d.stringArray(forKey: "feat.events") ?? []
+    wifiTimeline = d.stringArray(forKey: "feat.wifiTimeline") ?? []
+    captureOn = d.bool(forKey: "feature.capture")
+    capturedRequests = d.stringArray(forKey: "feat.captured") ?? []
+    let limit = d.integer(forKey: "feat.captureLimit")
+    captureLimit = limit > 0 ? limit : 300
+  }
+
+  func setCapture(_ on: Bool) {
+    captureOn = on
+    UserDefaults.standard.set(on, forKey: "feature.capture")
+  }
+
+  func setCaptureLimit(_ limit: Int) {
+    captureLimit = limit
+    UserDefaults.standard.set(limit, forKey: "feat.captureLimit")
+    trimCaptured()
+  }
+
+  func clearCaptured() {
+    capturedRequests = []
+    UserDefaults.standard.set(capturedRequests, forKey: "feat.captured")
+  }
+
+  /// Record one poll of live connections. Rows already in the
+  /// previous batch are skipped so a long-lived connection is
+  /// logged once, not every 5 seconds.
+  func recordCaptured(_ rows: [String]) {
+    guard captureOn, !rows.isEmpty else { return }
+    let stamp = DateFormatter.localizedString(
+      from: Date(), dateStyle: .none, timeStyle: .medium)
+    let recent = Array(capturedRequests.suffix(50))
+    let fresh = rows.filter { row in
+      !recent.contains { $0.hasSuffix(row) }
+    }
+    guard !fresh.isEmpty else { return }
+    capturedRequests.append(contentsOf: fresh.map { "\(stamp) \($0)" })
+    trimCaptured()
+    UserDefaults.standard.set(capturedRequests, forKey: "feat.captured")
+  }
+
+  private func trimCaptured() {
+    if capturedRequests.count > captureLimit {
+      capturedRequests.removeFirst(capturedRequests.count - captureLimit)
+    }
   }
   private func decode<T: Decodable>(_ data: Data?) -> T? {
     guard let data else { return nil }
@@ -91,7 +173,225 @@ final class FeatureStore: ObservableObject {
     d.set(caCertPEM, forKey: "feat.caCert")
     d.set(caName, forKey: "feat.caName")
     d.set(caSerial, forKey: "feat.caSerial")
+    d.set(try? JSONEncoder().encode(tempRules), forKey: "feat.tempRules")
+    d.set(try? JSONEncoder().encode(savedCaptures),
+          forKey: "feat.savedCaptures")
+    d.set(events, forKey: "feat.events")
+    d.set(wifiTimeline, forKey: "feat.wifiTimeline")
   }
+
+  // MARK: 事件 / WiFi 时间轴 / 临时规则 / 已保存捕获
+  // All lists capped for memory: events 300, timeline 200,
+  // saved captures 20 snapshots.
+
+  func recordEvent(_ text: String) {
+    let stamp = DateFormatter.localizedString(
+      from: Date(), dateStyle: .short, timeStyle: .medium)
+    events.append("\(stamp) \(text)")
+    if events.count > 300 { events.removeFirst(events.count - 300) }
+    UserDefaults.standard.set(events, forKey: "feat.events")
+  }
+
+  func clearEvents() {
+    events = []
+    UserDefaults.standard.set(events, forKey: "feat.events")
+  }
+
+  /// Live temp rules, expired ones pruned. TunnelModel prepends
+  /// these to the profile rules at start.
+  var activeTempRules: [TempRule] {
+    let live = tempRules.filter { !$0.isExpired }
+    if live.count != tempRules.count {
+      tempRules = live
+      save()
+    }
+    return live
+  }
+
+  func saveCaptureSnapshot() {
+    guard !capturedRequests.isEmpty else { return }
+    let stamp = DateFormatter.localizedString(
+      from: Date(), dateStyle: .short, timeStyle: .short)
+    savedCaptures.insert(
+      SavedCapture(name: "捕获 \(stamp)", createdAt: stamp,
+                   rows: capturedRequests), at: 0)
+    if savedCaptures.count > 20 {
+      savedCaptures.removeLast(savedCaptures.count - 20)
+    }
+    save()
+    recordEvent("保存捕获快照 \(capturedRequests.count) 条")
+  }
+
+  /// WiFi/网络时间轴: one NWPathMonitor for the app lifetime,
+  /// records interface changes; SSID via NEHotspotNetwork when
+  /// the system lets us read it (wifi-info entitlement in
+  /// App.entitlements, applied by ldid for TrollStore).
+  private func startPathMonitor() {
+    let monitor = NWPathMonitor()
+    pathMonitor = monitor
+    monitor.pathUpdateHandler = { [weak self] path in
+      let label: String
+      if path.status != .satisfied {
+        label = "无网络"
+      } else if path.usesInterfaceType(.wifi) {
+        label = "Wi-Fi"
+      } else if path.usesInterfaceType(.cellular) {
+        label = "蜂窝"
+      } else if path.usesInterfaceType(.wiredEthernet) {
+        label = "有线"
+      } else {
+        label = "其他网络"
+      }
+      Task { @MainActor in
+        self?.recordNetwork(label, wifi: label == "Wi-Fi")
+      }
+    }
+    monitor.start(queue: DispatchQueue(label: "mao.pathmonitor"))
+  }
+
+  private func recordNetwork(_ label: String, wifi: Bool) {
+    currentInterface = label
+    if wifi {
+      NEHotspotNetwork.fetchCurrent { [weak self] network in
+        Task { @MainActor in
+          let ssid = network?.ssid ?? ""
+          self?.appendTimeline(ssid.isEmpty ? label : "\(label) \(ssid)")
+        }
+      }
+    } else {
+      appendTimeline(label)
+    }
+  }
+
+  private func appendTimeline(_ label: String) {
+    if let last = wifiTimeline.last, last.hasSuffix(label) { return }
+    let stamp = DateFormatter.localizedString(
+      from: Date(), dateStyle: .short, timeStyle: .medium)
+    wifiTimeline.append("\(stamp) \(label)")
+    if wifiTimeline.count > 200 {
+      wifiTimeline.removeFirst(wifiTimeline.count - 200)
+    }
+    UserDefaults.standard.set(wifiTimeline, forKey: "feat.wifiTimeline")
+  }
+
+  func clearTimeline() {
+    wifiTimeline = []
+    UserDefaults.standard.set(wifiTimeline, forKey: "feat.wifiTimeline")
+  }
+  // MARK: 流量统计 aggregation
+  // Key "yyyy-MM-dd|group|name" -> [requests, upload, download].
+  // Groups: host / policy / interface. Kept ~70 days so 今日/
+  // 本月/上月 all have data; entry cap prunes oldest days first.
+
+  @Published var trafficAgg: [String: [Int64]] = [:]
+  @Published var currentInterface = "未知"
+  private var lastConnBytes: [String: (up: Int64, down: Int64)] = [:]
+
+  static func dayKey(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd"
+    f.locale = Locale(identifier: "en_US_POSIX")
+    return f.string(from: date)
+  }
+
+  /// Diff live connections against the previous poll: a new
+  /// connection id counts one request, byte deltas accumulate.
+  func recordTraffic(_ items: [TunnelModel.ConnItem]) {
+    guard !items.isEmpty else { return }
+    let day = Self.dayKey(Date())
+    var seen = Set<String>()
+    for item in items {
+      seen.insert(item.id)
+      let prev = lastConnBytes[item.id]
+      let dUp = max(item.upload - (prev?.up ?? 0), 0)
+      let dDown = max(item.download - (prev?.down ?? 0), 0)
+      let isNew = prev == nil
+      lastConnBytes[item.id] = (item.upload, item.download)
+      if !isNew, dUp == 0, dDown == 0 { continue }
+      for (group, name) in [("host", item.host),
+                            ("policy", item.policy),
+                            ("interface", currentInterface)] {
+        let key = "\(day)|\(group)|\(name)"
+        var agg = trafficAgg[key] ?? [0, 0, 0]
+        if isNew { agg[0] += 1 }
+        agg[1] += dUp
+        agg[2] += dDown
+        trafficAgg[key] = agg
+      }
+    }
+    // Forget closed connections; cap the diff table.
+    lastConnBytes = lastConnBytes.filter { seen.contains($0.key) }
+    pruneTraffic()
+    UserDefaults.standard.set(
+      try? JSONEncoder().encode(trafficAgg), forKey: "feat.trafficAgg")
+  }
+
+  private func pruneTraffic() {
+    let cutoff = Self.dayKey(
+      Calendar.current.date(byAdding: .day, value: -70, to: Date())
+        ?? Date())
+    trafficAgg = trafficAgg.filter {
+      String($0.key.prefix(10)) >= cutoff
+    }
+    if trafficAgg.count > 6000 {
+      let days = Set(trafficAgg.keys.map { String($0.prefix(10)) })
+        .sorted()
+      for day in days where trafficAgg.count > 6000 {
+        trafficAgg = trafficAgg.filter {
+          !$0.key.hasPrefix(day + "|")
+        }
+      }
+    }
+  }
+
+  /// Rows for one period + grouping, sorted by total bytes.
+  func trafficRows(period: String, group: String)
+    -> [(name: String, requests: Int64, up: Int64, down: Int64)]
+  {
+    let cal = Calendar.current
+    let now = Date()
+    let days: Set<String>
+    switch period {
+    case "today":
+      days = [Self.dayKey(now)]
+    case "lastMonth":
+      let first = cal.date(
+        from: cal.dateComponents([.year, .month], from: now)) ?? now
+      let prev = cal.date(byAdding: .month, value: -1, to: first) ?? now
+      let count = cal.range(of: .day, in: .month, for: prev)?.count ?? 30
+      days = Set((0..<count).compactMap {
+        cal.date(byAdding: .day, value: $0, to: prev).map(Self.dayKey)
+      })
+    default: // month
+      let first = cal.date(
+        from: cal.dateComponents([.year, .month], from: now)) ?? now
+      let count = cal.component(.day, from: now)
+      days = Set((0..<count).compactMap {
+        cal.date(byAdding: .day, value: $0, to: first).map(Self.dayKey)
+      })
+    }
+    var merged: [String: [Int64]] = [:]
+    for (key, agg) in trafficAgg {
+      let parts = key.split(separator: "|", maxSplits: 2).map(String.init)
+      guard parts.count == 3, days.contains(parts[0]),
+        parts[1] == group
+      else { continue }
+      var row = merged[parts[2]] ?? [0, 0, 0]
+      row[0] += agg[0]; row[1] += agg[1]; row[2] += agg[2]
+      merged[parts[2]] = row
+    }
+    return merged.map {
+      (name: $0.key, requests: $0.value[0],
+       up: $0.value[1], down: $0.value[2])
+    }.sorted { $0.up + $0.down > $1.up + $1.down }
+  }
+
+  func clearTraffic() {
+    trafficAgg = [:]
+    lastConnBytes = [:]
+    UserDefaults.standard.removeObject(forKey: "feat.trafficAgg")
+  }
+
 
   /// Enabled override fragments as a JSON array for CoreApplyOverrides.
   var enabledOverridesJSON: String {
@@ -137,6 +437,10 @@ final class FeatureStore: ObservableObject {
     }
   }
   private func runDueCron() {
+    // Home 脚本 card master switch (default on when never set).
+    let d = UserDefaults.standard
+    if d.object(forKey: "feature.script") != nil,
+      !d.bool(forKey: "feature.script") { return }
     let now = Date()
     for script in scripts where script.enabled && script.kind == "cron" {
       let last = ISO8601DateFormatter().date(from: script.lastRun) ?? .distantPast
@@ -318,14 +622,19 @@ private struct OverrideEditor: View {
 
 struct RewritesView: View {
   @ObservedObject var store = FeatureStore.shared
+  /// Home HTTP重写 card: Mock button opens mock-only, 重写规则
+  /// opens url/header/body. nil shows everything (设置页入口).
+  var focusKinds: [String]? = nil
+  @AppStorage("feature.rewrite") private var masterOn = true
   @State private var editing: RewriteItem?
   var body: some View {
     List {
       Section {
+        Toggle("HTTP 重写", isOn: $masterOn)
         Text("URL/头部/正文改写与模拟响应。规则在下方测试台真实执行；配合 MitM 主机名使用。")
           .font(.caption).foregroundColor(.secondary)
       }
-      ForEach(["url", "header", "body", "mock"], id: \.self) { kind in
+      ForEach(focusKinds ?? ["url", "header", "body", "mock"], id: \.self) { kind in
         Section(kindName(kind)) {
           ForEach(store.rewrites.filter { $0.type == kind }) { item in
             HStack {
@@ -420,13 +729,14 @@ private struct RewriteEditor: View {
 }
 
 private struct RewriteTester: View {
+  @AppStorage("feature.rewrite") private var masterOn = true
   @State private var url = "http://www.example.com/"
   @State private var bodyText = ""
   @State private var result = ""
   var body: some View {
     TextField("测试 URL", text: $url).autocapitalization(.none)
     TextField("测试正文", text: $bodyText)
-    Button("执行改写") {
+    Button(masterOn ? "执行改写" : "HTTP 重写已关闭") {
       let store = FeatureStore.shared
       let rules = (try? JSONEncoder().encode(store.rewrites)) ?? Data()
       var err: NSError?
@@ -434,6 +744,7 @@ private struct RewriteTester: View {
                                  url, "{}", bodyText, &err)
       result = err?.localizedDescription ?? out
     }
+    .disabled(!masterOn)
     if !result.isEmpty {
       Text(result).font(.system(.caption, design: .monospaced))
         .textSelection(.enabled)
@@ -445,10 +756,30 @@ private struct RewriteTester: View {
 
 struct MitMView: View {
   @ObservedObject var store = FeatureStore.shared
+  /// Home MitM card: 主机名 button puts the hosts section first.
+  var focusHosts = false
+  @AppStorage("feature.mitm") private var masterOn = true
   @State private var newHost = ""
   @State private var message = ""
   var body: some View {
     List {
+      Section {
+        Toggle("MitM", isOn: $masterOn)
+        Text("CA 证书与主机名配置。关闭后不能生成证书或改主机名。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      if focusHosts {
+        hostsSection
+        caSection
+      } else {
+        caSection
+        hostsSection
+      }
+    }
+    .navigationTitle("MitM")
+  }
+
+  private var caSection: some View {
       Section("CA 证书") {
         if store.caCertPEM.isEmpty {
           Button("生成 CA 证书") { message = store.generateCA() }
@@ -462,6 +793,10 @@ struct MitMView: View {
         }
         if !message.isEmpty { Text(message).font(.caption) }
       }
+      .disabled(!masterOn)
+  }
+
+  private var hostsSection: some View {
       Section("MitM 主机名") {
         ForEach(store.mitmHosts, id: \.self) { Text($0) }
           .onDelete { store.mitmHosts.remove(atOffsets: $0); store.save() }
@@ -475,8 +810,7 @@ struct MitMView: View {
           }
         }
       }
-    }
-    .navigationTitle("MitM")
+      .disabled(!masterOn)
   }
 }
 
@@ -484,11 +818,16 @@ struct MitMView: View {
 
 struct ScriptsView: View {
   @ObservedObject var store = FeatureStore.shared
+  /// Home 脚本 card 编辑器 button: open a new script editor at once.
+  var openEditorOnAppear = false
+  @AppStorage("feature.script") private var masterOn = true
   @State private var editing: ScriptItem?
+  @State private var didAutoOpen = false
   var body: some View {
     List {
       Section {
-        Text("JavaScriptCore 真运行：$done / $notification / $persistentStore / $httpClient。面板脚本点运行看输出，定时脚本在 App 打开时按间隔跑。")
+        Toggle("脚本", isOn: $masterOn)
+        Text("JavaScriptCore 真运行：$done / $notification / $persistentStore / $httpClient。面板脚本点运行看输出，定时脚本在 App 打开时按间隔跑；关闭总开关后定时脚本暂停。")
           .font(.caption).foregroundColor(.secondary)
       }
       ForEach(["panel", "cron", "rewrite"], id: \.self) { kind in
@@ -530,6 +869,12 @@ struct ScriptsView: View {
       }
     }
     .navigationTitle("脚本")
+    .onAppear {
+      if openEditorOnAppear, !didAutoOpen {
+        didAutoOpen = true
+        editing = ScriptItem(name: "新脚本")
+      }
+    }
     .sheet(item: $editing) { script in
       ScriptEditor(script: script) { saved in
         if let i = store.scripts.firstIndex(where: { $0.id == saved.id }) {
@@ -550,25 +895,90 @@ struct ScriptsView: View {
 private struct ScriptEditor: View {
   @State var script: ScriptItem
   var onSave: (ScriptItem) -> Void
+  @State private var loadURL = ""
+  @State private var output = ""
+  @State private var message = ""
+  @State private var importing = false
   var body: some View {
     NavigationView {
       Form {
         TextField("名称", text: $script.name)
+        Picker("类型", selection: $script.kind) {
+          Text("面板").tag("panel")
+          Text("定时脚本").tag("cron")
+          Text("脚本改写").tag("rewrite")
+        }
         if script.kind == "cron" {
           Stepper("间隔 \(String(script.intervalMinutes)) 分钟",
                   value: $script.intervalMinutes, in: 1...1440)
+        }
+        Section("载入") {
+          HStack {
+            TextField("远程脚本 URL", text: $loadURL)
+              .autocapitalization(.none)
+              .font(.system(.footnote, design: .monospaced))
+            Button("载入") { loadRemote() }
+              .disabled(loadURL.isEmpty)
+          }
+          Button("从文件载入") { importing = true }
+          if !message.isEmpty {
+            Text(message).font(.caption).foregroundColor(.secondary)
+          }
         }
         Section("代码") {
           TextEditor(text: $script.code)
             .font(.system(.footnote, design: .monospaced))
             .frame(minHeight: 200)
         }
+        Section("执行") {
+          Button("运行脚本") {
+            output = ScriptRunner.run(
+              code: script.code, requestURL: "", responseBody: "")
+          }
+          if !output.isEmpty {
+            Text(output)
+              .font(.system(.caption, design: .monospaced))
+              .textSelection(.enabled)
+          }
+          ShareLink(item: script.code) { Text("导出脚本") }
+        }
       }
-      .navigationTitle("脚本")
+      .navigationTitle("脚本编辑器")
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           Button("保存") { onSave(script) }
         }
+      }
+      .fileImporter(isPresented: $importing,
+                    allowedContentTypes: [.plainText, .sourceCode]) {
+        result in
+        if case .success(let url) = result,
+          url.startAccessingSecurityScopedResource(),
+          let text = try? String(contentsOf: url, encoding: .utf8)
+        {
+          script.code = text
+          message = "已载入 \(url.lastPathComponent)"
+          url.stopAccessingSecurityScopedResource()
+        } else {
+          message = "载入失败"
+        }
+      }
+    }
+  }
+
+  private func loadRemote() {
+    guard let url = URL(string: loadURL),
+      url.scheme?.hasPrefix("http") == true
+    else { message = "URL 无效"; return }
+    message = "载入中…"
+    Task {
+      if let (data, _) = try? await URLSession.shared.data(from: url),
+        let text = String(data: data, encoding: .utf8), !text.isEmpty
+      {
+        script.code = text
+        message = "已载入 \(data.count) 字节，保存后生效"
+      } else {
+        message = "载入失败"
       }
     }
   }
@@ -597,13 +1007,80 @@ struct ConnectionsView: View {
         }
       }
     }
-    .navigationTitle("连接列表")
+    .navigationTitle("数据包会话")
     .task { await refresh() }
   }
   private func refresh() async {
     let result = await model.fetchConnections()
     rows = result.rows
     message = result.message
+    FeatureStore.shared.recordCaptured(result.rows)
+  }
+}
+
+// MARK: 捕获流量 (connection metadata capture, not pcap)
+
+struct CaptureRequestsView: View {
+  @ObservedObject var store = FeatureStore.shared
+  var body: some View {
+    List {
+      Section {
+        Toggle("捕获流量", isOn: Binding(
+          get: { store.captureOn },
+          set: { store.setCapture($0) }))
+        Text("开启后首页每 5 秒记录活动连接（主机、链路、上下行字节），长连接只记一次。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      Section("最近请求 (\(store.capturedRequests.count))") {
+        if store.capturedRequests.isEmpty {
+          Text(store.captureOn
+            ? "暂无记录，连接 sing-box 节点后等几秒"
+            : "捕获未开启，打开上面开关后开始记录")
+            .font(.caption).foregroundColor(.secondary)
+        }
+        ForEach(Array(store.capturedRequests.reversed().enumerated()),
+                id: \.offset) { _, row in
+          Text(row).font(.system(.caption, design: .monospaced))
+            .textSelection(.enabled)
+        }
+      }
+    }
+    .navigationTitle("最近请求")
+    .toolbar {
+      if !store.capturedRequests.isEmpty {
+        Button("保存快照") { store.saveCaptureSnapshot() }
+        ShareLink(item: store.capturedRequests.joined(separator: "\n")) {
+          Image(systemName: "square.and.arrow.up")
+        }
+        Button("清空", role: .destructive) { store.clearCaptured() }
+      }
+    }
+  }
+}
+
+struct CaptureSettingsView: View {
+  @ObservedObject var store = FeatureStore.shared
+  var body: some View {
+    List {
+      Section {
+        Toggle("捕获流量", isOn: Binding(
+          get: { store.captureOn },
+          set: { store.setCapture($0) }))
+        Picker("最多保留", selection: Binding(
+          get: { store.captureLimit },
+          set: { store.setCaptureLimit($0) })) {
+          Text("100 条").tag(100)
+          Text("300 条").tag(300)
+          Text("1000 条").tag(1000)
+        }
+        LabeledContent("已记录", value: "\(store.capturedRequests.count) 条")
+        Button("清空记录", role: .destructive) { store.clearCaptured() }
+          .disabled(store.capturedRequests.isEmpty)
+      } footer: {
+        Text("记录的是连接元数据（主机、策略链、字节数），保存在本机。原始数据包捕获内核不支持，不做。")
+      }
+    }
+    .navigationTitle("捕获设置")
   }
 }
 
@@ -863,14 +1340,43 @@ struct ResourcesView: View {
 
 struct RemoteControllerView: View {
   @State private var base = "http://127.0.0.1:9090"
+  @State private var secret = ""
+  @State private var group = "Proxy"
+  @State private var member = ""
   @State private var output = ""
   var body: some View {
     Form {
       Section("clash API 地址") {
-        TextField("http://127.0.0.1:9090", text: $base).autocapitalization(.none)
+        TextField("http://127.0.0.1:9090", text: $base)
+          .autocapitalization(.none)
+          .font(.system(.footnote, design: .monospaced))
+        SecureField("secret（可选）", text: $secret)
+        Text("本机引擎开外部访问后，局域网其他设备也能用本机 IP:9090 控制。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      Section("查询") {
         Button("查版本") { Task { await fetch("/version") } }
         Button("查策略组") { Task { await fetch("/proxies") } }
         Button("查连接") { Task { await fetch("/connections") } }
+        Button("查配置") { Task { await fetch("/configs") } }
+      }
+      Section("切换节点") {
+        TextField("策略组", text: $group).autocapitalization(.none)
+        TextField("成员节点名", text: $member).autocapitalization(.none)
+        Button("切换") { Task { await switchMember() } }
+          .disabled(group.isEmpty || member.isEmpty)
+      }
+      Section("模式") {
+        HStack {
+          Button("规则") { Task { await setMode("rule") } }
+          Spacer()
+          Button("全局") { Task { await setMode("global") } }
+          Spacer()
+          Button("直连") { Task { await setMode("direct") } }
+        }
+        Button("断开全部连接", role: .destructive) {
+          Task { await send("/connections", method: "DELETE", body: nil) }
+        }
       }
       if !output.isEmpty {
         Section("响应") {
@@ -881,12 +1387,56 @@ struct RemoteControllerView: View {
     }
     .navigationTitle("远程控制器")
   }
+
+  private func request(_ path: String, method: String,
+                       body: [String: Any]?) -> URLRequest? {
+    let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+    guard let url = URL(string: trimmed + path) else { return nil }
+    var request = URLRequest(url: url)
+    request.httpMethod = method
+    request.timeoutInterval = 8
+    if !secret.isEmpty {
+      request.setValue("Bearer \(secret)",
+                       forHTTPHeaderField: "Authorization")
+    }
+    if let body {
+      request.httpBody = try? JSONSerialization.data(
+        withJSONObject: body)
+      request.setValue("application/json",
+                       forHTTPHeaderField: "Content-Type")
+    }
+    return request
+  }
+
   private func fetch(_ path: String) async {
-    guard let url = URL(string: base + path) else { output = "地址无效"; return }
-    if let (data, _) = try? await URLSession.shared.data(from: url) {
-      output = String(data: data.prefix(4000), encoding: .utf8) ?? "无响应"
-    } else {
-      output = "连接失败（引擎未运行或地址不对）"
+    await send(path, method: "GET", body: nil)
+  }
+
+  private func switchMember() async {
+    let allowed = CharacterSet.urlPathAllowed
+      .subtracting(CharacterSet(charactersIn: "/"))
+    let encoded = group.addingPercentEncoding(
+      withAllowedCharacters: allowed) ?? group
+    await send("/proxies/\(encoded)", method: "PUT",
+               body: ["name": member])
+  }
+
+  private func setMode(_ mode: String) async {
+    await send("/configs", method: "PATCH", body: ["mode": mode])
+  }
+
+  private func send(_ path: String, method: String,
+                    body: [String: Any]?) async {
+    guard let request = request(path, method: method, body: body)
+    else { output = "地址无效"; return }
+    do {
+      let (data, response) = try await URLSession.shared.data(
+        for: request)
+      let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+      let text = String(data: data.prefix(4000), encoding: .utf8) ?? ""
+      output = "HTTP \(code)\n\(text.isEmpty ? "（无响应体，操作已发送）" : text)"
+    } catch {
+      output = "连接失败（引擎未运行或地址不对）: \(error.localizedDescription)"
     }
   }
 }

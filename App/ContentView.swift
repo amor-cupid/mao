@@ -61,7 +61,10 @@ private func modeName(_ mode: String) -> String {
 
 private struct HomeView: View {
   @ObservedObject var model: TunnelModel
-  @State private var featureSheet: String?
+  @ObservedObject var store = FeatureStore.shared
+  @AppStorage("feature.mitm") private var mitmOn = true
+  @AppStorage("feature.script") private var scriptOn = true
+  @AppStorage("feature.rewrite") private var rewriteOn = true
   @State private var exitIP = ""
   @State private var fetchingIP = false
 
@@ -71,8 +74,14 @@ private struct HomeView: View {
         LazyVStack(spacing: 14) {
           header
           connectCard
-          featureGrid
-          rulesDNSCard
+          outboundModeCard
+          dnsCard
+          modulesCard
+          captureCard
+          mitmCard
+          scriptCard
+          rewriteCard
+          meshCard
           subscriptionCard
           exitCard
           networkCard
@@ -84,29 +93,16 @@ private struct HomeView: View {
         .padding()
       }
       .navigationBarHidden(true)
-      .sheet(isPresented: Binding(
-        get: { featureSheet != nil },
-        set: { if !$0 { featureSheet = nil } }
-      )) {
-        NavigationView {
-          Group {
-            switch featureSheet ?? "" {
-            case "覆写": OverridesView()
-            case "改写": RewritesView()
-            case "MitM": MitMView()
-            default: ScriptsView()
-            }
-          }
-          .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-              Button("关闭") { featureSheet = nil }
-            }
-          }
-        }
-      }
       .task {
         while !Task.isCancelled {
           await model.fetchStats()
+          if model.connected {
+            let items = await model.fetchConnectionItems()
+            store.recordTraffic(items)
+            if store.captureOn {
+              store.recordCaptured(items.map(\.row))
+            }
+          }
           try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
       }
@@ -119,17 +115,18 @@ private struct HomeView: View {
       Text(model.profile?.name ?? "mao")
         .font(.headline).lineLimit(1)
       Spacer()
-      Menu {
-        Button("规则") { model.setMode("rule") }
-        Button("全局") { model.setMode("global") }
-        Button("直连") { model.setMode("direct") }
+      Button {
+        Task { if model.connected { model.stop() } else { await model.start() } }
       } label: {
-        HStack(spacing: 2) {
-          Text(modeName(model.mode))
-          Image(systemName: "chevron.down").font(.caption)
-        }
-        .foregroundColor(.primary)
+        Text(model.connected ? "停止" : "启动")
+          .font(.headline)
+          .foregroundColor(model.connected ? .white : .primary)
+          .padding(.horizontal, 26).padding(.vertical, 9)
+          .background(model.connected
+            ? Color.green : Color.secondary.opacity(0.18))
+          .cornerRadius(22)
       }
+      .disabled(model.selected == nil || model.connecting)
     }
   }
 
@@ -170,16 +167,132 @@ private struct HomeView: View {
     .disabled(model.selected == nil || model.connecting)
   }
 
-  private var featureGrid: some View {
-    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 14) {
-      FeatureTile(title: "覆写", icon: "star.fill", color: .purple,
-                  storageKey: "feature.override") { featureSheet = "覆写" }
-      FeatureTile(title: "改写", icon: "hammer.fill", color: .purple,
-                  storageKey: "feature.rewrite") { featureSheet = "改写" }
-      FeatureTile(title: "MitM", icon: "lock.fill", color: .blue,
-                  storageKey: "feature.mitm") { featureSheet = "MitM" }
-      FeatureTile(title: "脚本", icon: "function", color: .blue,
-                  storageKey: "feature.script") { featureSheet = "脚本" }
+  // MARK: Surge-style module cards. Every switch and button lands
+  // on a real page or flips real state; 数据包捕获 (raw pcap) is
+  // not supported by the kernel, so no card for it.
+
+  private var outboundModeCard: some View {
+    ModuleCard(icon: "arrow.triangle.branch", title: "出站模式",
+               color: .blue, desc: nil, toggle: nil) {
+      VStack(alignment: .leading, spacing: 0) {
+        modeRow("direct", "直接连接", "所有请求直连，不走代理")
+        modeRow("global", "全局代理", "所有请求走当前代理")
+        modeRow("rule", "规则模式", "使用规则系统决定如何处理请求")
+      }
+      ModuleButtons {
+        ModuleLink("代理服务器") { ProxyListView(model: model) }
+        ModuleLink("代理规则") { RulesListView(model: model) }
+      }
+    }
+  }
+
+  private func modeRow(_ mode: String, _ title: String,
+                       _ desc: String) -> some View {
+    Button { model.setMode(mode) } label: {
+      HStack(spacing: 12) {
+        Image(systemName: "checkmark")
+          .font(.headline).foregroundColor(.primary)
+          .opacity(model.mode == mode ? 1 : 0)
+          .frame(width: 22)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(title).font(.title3)
+          if model.mode == mode {
+            Text(desc).font(.subheadline).foregroundColor(.secondary)
+          }
+        }
+        Spacer()
+      }
+      .padding(.vertical, 10)
+      .padding(.horizontal, 12)
+      .background(model.mode == mode
+        ? Color.primary.opacity(0.07) : Color.clear)
+      .cornerRadius(12)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+
+  private var dnsCard: some View {
+    ModuleCard(icon: "safari.fill", title: "DNS", color: .green,
+               desc: "覆盖系统 DNS 设置，加密 DNS 和配置本地 DNS 映射记录",
+               toggle: nil) {
+      ModuleButtons {
+        ModuleLink("DNS 设置") { DNSSettingsView(model: model) }
+        ModuleLink("本地 DNS 映射") { LocalDNSHostsView(model: model) }
+      }
+    }
+  }
+
+  private var modulesCard: some View {
+    ModuleCard(icon: "puzzlepiece.extension.fill", title: "模块",
+               color: .purple,
+               desc: "模块是一系列设置的集合，可用于覆盖当前配置的部分设定。已启用 \(store.overrides.filter(\.enabled).count) / 共 \(store.overrides.count) 个，连接时合并进配置",
+               toggle: nil) {
+      ModuleButtons {
+        ModuleLink("模块") { OverridesView() }
+      }
+    }
+  }
+
+  private var captureCard: some View {
+    ModuleCard(icon: "dot.scope", title: "捕获流量", color: .orange,
+               desc: "记录活动连接的主机、策略链与字节数并保存，也可查看全部 TCP 和 UDP 会话。已记录 \(store.capturedRequests.count) 条",
+               toggle: Binding(get: { store.captureOn },
+                               set: { store.setCapture($0) })) {
+      ModuleButtons {
+        ModuleLink("最近请求") { CaptureRequestsView() }
+        ModuleLink("设置") { CaptureSettingsView() }
+      }
+    }
+  }
+
+  private var mitmCard: some View {
+    ModuleCard(icon: "lock.slash.fill", title: "MitM", color: .pink,
+               desc: "生成 MitM CA 证书并配置主机名，为解密 HTTPS 流量做准备。主机名 \(store.mitmHosts.count) 个，证书\(store.caCertPEM.isEmpty ? "未生成" : "已生成")",
+               toggle: $mitmOn) {
+      ModuleButtons {
+        ModuleLink("配置") { MitMView() }
+        ModuleLink("主机名") { MitMView(focusHosts: true) }
+      }
+    }
+  }
+
+  private var scriptCard: some View {
+    ModuleCard(icon: "chevron.left.forwardslash.chevron.right",
+               title: "脚本", color: .purple,
+               desc: "使用 JavaScript 扩展 mao 的各项功能，或修改网络请求与响应。共 \(store.scripts.count) 个脚本，定时脚本\(scriptOn ? "运行中" : "已暂停")",
+               toggle: $scriptOn) {
+      ModuleButtons {
+        ModuleLink("编辑器") { ScriptsView(openEditorOnAppear: true) }
+        ModuleLink("脚本") { ScriptsView() }
+      }
+    }
+  }
+
+  private var rewriteCard: some View {
+    ModuleCard(icon: "arrow.uturn.right", title: "HTTP 重写",
+               color: .orange,
+               desc: "重定向 HTTP 请求或者修改请求或响应的 Header 和 Body。共 \(store.rewrites.count) 条规则",
+               toggle: $rewriteOn) {
+      ModuleButtons {
+        ModuleLink("Mock") { RewritesView(focusKinds: ["mock"]) }
+        ModuleLink("重写规则") {
+          RewritesView(focusKinds: ["url", "header", "body"])
+        }
+      }
+    }
+  }
+
+  private var meshCard: some View {
+    let tsubasaCount = model.nodes.filter { !$0.isSingBox }.count
+      + model.profileNodes.filter { !$0.isSingBox }.count
+    return ModuleCard(icon: "globe", title: "tsubasa mesh",
+               color: .orange,
+               desc: "tsubasa 节点组成的私有 Mesh 网络，FEC 纠错隧道互联。共 \(tsubasaCount) 个节点，选中即走 tsubasa 内核",
+               toggle: nil) {
+      ModuleButtons {
+        ModuleLink("配置") { MeshView(model: model) }
+      }
     }
   }
 
@@ -209,42 +322,6 @@ private struct HomeView: View {
                        total: 1)
             .tint(.red)
         }
-      }
-    }
-  }
-
-  private var rulesDNSCard: some View {
-    Card {
-      VStack(alignment: .leading, spacing: 10) {
-        HStack {
-          Image(systemName: "arrow.triangle.branch").foregroundColor(.indigo)
-          Text("规则 / DNS").font(.headline)
-          Spacer()
-          Text(modeName(model.mode)).font(.caption).foregroundColor(.secondary)
-        }
-        NavigationLink(destination: RulesListView(model: model)) {
-          HStack {
-            Text("分流规则")
-            Spacer()
-            Text("\(model.profile?.rules?.count ?? 0) 条")
-              .foregroundColor(.secondary)
-            Image(systemName: "chevron.right").font(.caption)
-              .foregroundColor(.secondary)
-          }
-        }
-        .foregroundColor(.primary)
-        NavigationLink(destination: DNSSettingsView(model: model)) {
-          HStack {
-            Text("DNS 设置")
-            Spacer()
-            Text(model.profile?.dns?.enhanced_mode
-              ?? ((model.profile?.dns?.fake_ip ?? true) ? "fake-ip" : "redir-host"))
-              .foregroundColor(.secondary)
-            Image(systemName: "chevron.right").font(.caption)
-              .foregroundColor(.secondary)
-          }
-        }
-        .foregroundColor(.primary)
       }
     }
   }
@@ -327,42 +404,176 @@ private struct HomeView: View {
   }
 }
 
-/// One of the four Stash home tiles. The switch state persists;
-/// tapping the tile opens the real feature page.
-/// override/rewrite/MitM/script engines are in Features.swift.
-private struct FeatureTile: View {
-  let title: String
+/// Surge-style home module card: big colored title, description,
+/// optional master switch, pill buttons into the real feature page.
+private struct ModuleCard<Content: View>: View {
   let icon: String
+  let title: String
   let color: Color
-  let onTap: () -> Void
-  @AppStorage var on: Bool
-  init(title: String, icon: String, color: Color, storageKey: String,
-       onTap: @escaping () -> Void) {
+  let desc: String?
+  let toggle: Binding<Bool>?
+  @ViewBuilder var content: Content
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 10) {
+        Image(systemName: icon)
+          .font(.title2).foregroundColor(color)
+        Text(title)
+          .font(.title2).fontWeight(.bold).foregroundColor(color)
+        Spacer()
+        if let toggle {
+          Toggle("", isOn: toggle).labelsHidden()
+        }
+      }
+      if let desc {
+        Text(desc).font(.subheadline).foregroundColor(.secondary)
+      }
+      content
+    }
+    .padding(18)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.secondary.opacity(0.10))
+    .cornerRadius(20)
+    .overlay(
+      RoundedRectangle(cornerRadius: 20)
+        .stroke(Color.secondary.opacity(0.15), lineWidth: 1))
+    .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
+  }
+}
+
+private struct ModuleButtons<Content: View>: View {
+  @ViewBuilder var content: Content
+  var body: some View {
+    HStack(spacing: 12) {
+      Spacer()
+      content
+    }
+  }
+}
+
+private struct ModuleLink<Destination: View>: View {
+  let title: String
+  @ViewBuilder var destination: Destination
+  init(_ title: String, @ViewBuilder destination: () -> Destination) {
     self.title = title
-    self.icon = icon
-    self.color = color
-    self.onTap = onTap
-    _on = AppStorage(wrappedValue: false, storageKey)
+    self.destination = destination()
   }
   var body: some View {
-    VStack(alignment: .leading, spacing: 18) {
-      HStack {
-        Image(systemName: icon)
-          .foregroundColor(.white)
-          .frame(width: 36, height: 36)
-          .background(color)
-          .clipShape(Circle())
-        Spacer()
-        Toggle("", isOn: $on).labelsHidden()
-      }
-      Text(title).font(.headline)
+    NavigationLink(destination: destination) {
+      Text(title)
+        .font(.body).fontWeight(.medium)
+        .foregroundColor(.primary)
+        .padding(.horizontal, 20).padding(.vertical, 10)
+        .background(Color.primary.opacity(0.08))
+        .cornerRadius(12)
     }
-    .padding(16)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.12))
-    .cornerRadius(16)
-    .contentShape(Rectangle())
-    .onTapGesture { onTap() }
+    .buttonStyle(.plain)
+  }
+}
+
+/// 本地 DNS 映射: profile hosts, written back via setHosts and
+/// compiled into the sing-box hosts DNS server on reconnect.
+private struct LocalDNSHostsView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var hosts: [String: [String]] = [:]
+  @State private var loaded = false
+  @State private var message = ""
+  var body: some View {
+    List {
+      KeyValueListEditor(title: "hosts 映射",
+                         keyPlaceholder: "域名，如 router.local",
+                         valuePlaceholder: "IP，多个逗号分隔",
+                         pairs: $hosts)
+      Section {
+        Button("保存") {
+          model.setHosts(hosts)
+          message = "已保存，重连生效"
+        }
+        .buttonStyle(.borderedProminent)
+        if !message.isEmpty {
+          Text(message).font(.caption).foregroundColor(.secondary)
+        }
+      } footer: {
+        Text("映射在连接时编译进 DNS hosts 服务器，优先于上游解析。")
+      }
+    }
+    .navigationTitle("本地 DNS 映射")
+    .onAppear {
+      if !loaded {
+        hosts = model.profile?.hosts ?? [:]
+        loaded = true
+      }
+    }
+  }
+}
+
+/// tsubasa mesh: every tsubasa node (manual + profile), tap to
+/// select it as the tunnel node; paste a tsubasa:// link to join.
+private struct MeshView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var pasted = ""
+  private var manual: [NodeItem] { model.nodes.filter { !$0.isSingBox } }
+  private var profileNodes: [NodeItem] {
+    model.profileNodes.filter { !$0.isSingBox }
+  }
+  var body: some View {
+    List {
+      Section {
+        Text("选中节点后回首页连接，走 tsubasa 内核（FEC 纠错隧道）。mesh 出口由服务端组网决定。")
+          .font(.caption).foregroundColor(.secondary)
+        LabeledContent("状态", value: model.statusText)
+        LabeledContent("当前节点", value: model.selected?.name ?? "无")
+      }
+      if !manual.isEmpty {
+        Section("手动节点") {
+          ForEach(manual) { node in
+            Button { model.select(node) } label: { meshRow(node) }
+          }
+        }
+      }
+      if !profileNodes.isEmpty {
+        Section("配置节点") {
+          ForEach(profileNodes) { node in
+            Button { model.selectProfileNode(node) } label: { meshRow(node) }
+          }
+        }
+      }
+      if manual.isEmpty, profileNodes.isEmpty {
+        Section {
+          Text("还没有 tsubasa 节点，粘贴 tsubasa:// 链接加入。")
+            .font(.caption).foregroundColor(.secondary)
+        }
+      }
+      Section("加入 mesh") {
+        TextEditor(text: $pasted)
+          .font(.system(.footnote, design: .monospaced))
+          .frame(minHeight: 70)
+        Button("添加 tsubasa 链接") {
+          model.addLinks(pasted)
+          pasted = ""
+        }
+        .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        if let error = model.error {
+          Text(error).font(.caption).foregroundColor(.red)
+        }
+      }
+    }
+    .navigationTitle("tsubasa mesh")
+  }
+
+  private func meshRow(_ node: NodeItem) -> some View {
+    HStack {
+      Image(systemName: "waveform.circle").foregroundColor(.orange)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(node.name).foregroundColor(.primary)
+        Text("\(node.server):\(String(node.port))")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      Spacer()
+      if model.selected?.id == node.id {
+        Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+      }
+    }
   }
 }
 
@@ -668,49 +879,107 @@ private struct ToolsView: View {
   var body: some View {
     NavigationView {
       List {
-        Section("实用") {
-          NavigationLink(destination: LogsView(model: model)) {
-            ToolRow(title: "日志", icon: "doc.text.magnifyingglass", color: .blue)
+        Section("捕获") {
+          NavigationLink(destination: CaptureRequestsView()) {
+            ToolRow(title: "最近请求", icon: "clock.arrow.circlepath",
+                    color: .orange)
           }
-          NavigationLink(destination: DNSLookupView()) {
-            ToolRow(title: "检视 DNS", icon: "list.clipboard", color: .green)
+          NavigationLink(destination: SavedCapturesView()) {
+            ToolRow(title: "已保存捕获", icon: "archivebox.fill",
+                    color: .brown)
+          }
+          NavigationLink(destination: ConnectionsView(model: model)) {
+            ToolRow(title: "数据包会话", icon: "camera.viewfinder",
+                    color: .red)
+          }
+          NavigationLink(destination: CaptureSettingsView()) {
+            ToolRow(title: "捕获设置", icon: "dot.scope", color: .gray)
+          }
+        }
+        Section("统计") {
+          NavigationLink(destination: RealtimeStatsView(model: model)) {
+            ToolRow(title: "实时统计", icon: "waveform.path.ecg",
+                    color: .green)
+          }
+          NavigationLink(destination: TrafficStatsView(model: model)) {
+            ToolRow(title: "流量统计", icon: "chart.bar.fill",
+                    color: .blue)
+          }
+          NavigationLink(destination: PiPView(model: model)) {
+            ToolRow(title: "实时浮窗", icon: "pip.fill", color: .indigo)
           }
           NavigationLink(destination: SpeedTestFullView(model: model)) {
             ToolRow(title: "网速测试", icon: "gauge", color: .teal)
           }
-          NavigationLink(destination: RulesView(model: model)) {
-            ToolRow(title: "规则与 DNS", icon: "arrow.triangle.branch", color: .indigo)
-          }
-          NavigationLink(destination: ConnectionsView(model: model)) {
-            ToolRow(title: "连接列表 / 请求日志", icon: "camera.viewfinder", color: .red)
-          }
-          NavigationLink(destination: GeoSiteView(model: model)) {
-            ToolRow(title: "GeoSite 浏览器", icon: "magnifyingglass.circle.fill", color: .blue)
-          }
-          NavigationLink(destination: RemoteControllerView()) {
-            ToolRow(title: "远程控制器", icon: "antenna.radiowaves.left.and.right", color: .purple)
+          NavigationLink(destination: IPerfView()) {
+            ToolRow(title: "iPerf 测试", icon: "speedometer",
+                    color: .purple)
           }
         }
         Section("诊断") {
+          NavigationLink(destination: DNSLookupView()) {
+            ToolRow(title: "DNS 结果", icon: "list.clipboard",
+                    color: .green)
+          }
           NavigationLink(destination: DiagnosticsView()) {
             ToolRow(title: "网络诊断", icon: "stethoscope", color: .red)
+          }
+          NavigationLink(destination: EventsView(model: model)) {
+            ToolRow(title: "事件", icon: "bell.badge.fill", color: .pink)
+          }
+          NavigationLink(destination: WiFiTimelineView()) {
+            ToolRow(title: "WiFi 时间轴", icon: "wifi", color: .cyan)
+          }
+          NavigationLink(destination: RouteTableView(model: model)) {
+            ToolRow(title: "路由表", icon: "tablecells", color: .indigo)
+          }
+          NavigationLink(destination: LogsView(model: model)) {
+            ToolRow(title: "日志簿", icon: "doc.text.magnifyingglass",
+                    color: .blue)
+          }
+        }
+        Section("规则") {
+          NavigationLink(destination: TempRulesView(model: model)) {
+            ToolRow(title: "临时规则", icon: "timer", color: .orange)
+          }
+          NavigationLink(destination: RulesView(model: model)) {
+            ToolRow(title: "规则与 DNS", icon: "arrow.triangle.branch",
+                    color: .indigo)
+          }
+          NavigationLink(destination: GeoSiteView(model: model)) {
+            ToolRow(title: "GeoSite 浏览器",
+                    icon: "magnifyingglass.circle.fill", color: .blue)
+          }
+        }
+        Section("其他") {
+          NavigationLink(destination: RemoteControllerView()) {
+            ToolRow(title: "远程控制器",
+                    icon: "antenna.radiowaves.left.and.right",
+                    color: .purple)
+          }
+          NavigationLink(destination: CloudNotifyView()) {
+            ToolRow(title: "云通知", icon: "icloud.and.arrow.up.fill",
+                    color: .sky)
+          }
+          NavigationLink(destination: ScriptsView()) {
+            ToolRow(title: "脚本编辑器", icon: "function", color: .indigo)
           }
           NavigationLink(destination: TerminalView()) {
             ToolRow(title: "终端", icon: "terminal.fill", color: .purple)
           }
           NavigationLink(destination: SystemInfoView(model: model)) {
-            ToolRow(title: "系统信息", icon: "info.circle.fill", color: .cyan)
-          }
-        }
-        Section("脚本") {
-          NavigationLink(destination: ScriptsView()) {
-            ToolRow(title: "脚本 / 面板 / 定时", icon: "function", color: .indigo)
+            ToolRow(title: "系统信息", icon: "info.circle.fill",
+                    color: .cyan)
           }
         }
       }
       .navigationTitle("工具")
     }
   }
+}
+
+private extension Color {
+  static var sky: Color { Color(red: 0.2, green: 0.6, blue: 1.0) }
 }
 
 private struct DNSLookupView: View {
@@ -734,7 +1003,7 @@ private struct DNSLookupView: View {
         }
       }
     }
-    .navigationTitle("检视 DNS")
+    .navigationTitle("DNS 结果")
   }
   private func lookup() {
     busy = true
@@ -892,7 +1161,7 @@ private struct LogsView: View {
         .padding()
         .textSelection(.enabled)
     }
-    .navigationTitle("日志")
+    .navigationTitle("日志簿")
     .toolbar { Button("刷新") { model.fetchLogs() } }
     .onAppear { model.fetchLogs() }
   }

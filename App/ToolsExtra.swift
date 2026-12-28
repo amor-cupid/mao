@@ -1,0 +1,894 @@
+import AVFoundation
+import AVKit
+import Charts
+import Network
+import SwiftUI
+import UIKit
+import UserNotifications
+
+// Surge-style tools: 实时统计 / 流量统计 / 事件 / 临时规则 /
+// 已保存捕获 / WiFi 时间轴 / 路由表 / 云通知 / iPerf / 实时浮窗.
+// Everything here reads real state or records real data; lists
+// are capped in FeatureStore for memory.
+
+private func fmtBytes(_ value: Int64) -> String {
+  let units = ["B", "KB", "MB", "GB", "TB"]
+  var v = Double(value)
+  var i = 0
+  while v >= 1024, i < units.count - 1 { v /= 1024; i += 1 }
+  return i == 0 ? "\(value) B" : String(format: "%.1f %@", v, units[i])
+}
+
+// MARK: 实时统计
+
+struct RealtimeStatsView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var samples: [(down: Int64, up: Int64)] = []
+  private var appMemoryMB: Int {
+    var info = mach_task_basic_info()
+    var count = mach_msg_type_number_t(
+      MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+    let result = withUnsafeMutablePointer(to: &info) {
+      $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+        task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO),
+                  $0, &count)
+      }
+    }
+    return result == KERN_SUCCESS
+      ? Int(info.resident_size / 1_048_576) : -1
+  }
+  private var extensionMemoryLine: String {
+    model.logs.split(separator: "\n").reversed()
+      .first { $0.contains("memory available") }
+      .map(String.init) ?? "暂无（连接后工具页日志记录）"
+  }
+  var body: some View {
+    List {
+      Section("当前") {
+        LabeledContent("状态", value: model.statusText)
+        LabeledContent("下载速度",
+                       value: "\(fmtBytes(model.downloadSpeed))/s")
+        LabeledContent("上传速度",
+                       value: "\(fmtBytes(model.uploadSpeed))/s")
+        LabeledContent("活动连接", value: "\(model.connectionCount)")
+        LabeledContent("本次下载", value: fmtBytes(model.downloadTotal))
+        LabeledContent("本次上传", value: fmtBytes(model.uploadTotal))
+      }
+      Section("速度曲线（近 60 秒）") {
+        if samples.count < 2 {
+          Text("连接 sing-box 节点后开始采样")
+            .font(.caption).foregroundColor(.secondary)
+        } else {
+          Chart {
+            ForEach(Array(samples.enumerated()), id: \.offset) { idx, s in
+              LineMark(x: .value("秒", idx),
+                       y: .value("下载", Double(s.down) / 1024))
+                .foregroundStyle(.green)
+              LineMark(x: .value("秒", idx),
+                       y: .value("上传", Double(s.up) / 1024))
+                .foregroundStyle(.orange)
+            }
+          }
+          .frame(height: 160)
+          Text("单位 KB/s，绿=下载 橙=上传")
+            .font(.caption).foregroundColor(.secondary)
+        }
+      }
+      Section("内存") {
+        LabeledContent("App 占用",
+                       value: appMemoryMB >= 0 ? "\(appMemoryMB) MB" : "未知")
+        Text("扩展: \(extensionMemoryLine)")
+          .font(.system(.caption, design: .monospaced))
+          .foregroundColor(.secondary)
+      }
+    }
+    .navigationTitle("实时统计")
+    .task {
+      model.fetchLogs()
+      while !Task.isCancelled {
+        await model.fetchStats()
+        if model.connected {
+          samples.append((model.downloadSpeed, model.uploadSpeed))
+          if samples.count > 60 {
+            samples.removeFirst(samples.count - 60)
+          }
+        }
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+      }
+    }
+  }
+}
+
+// MARK: 流量统计
+
+struct TrafficStatsView: View {
+  @ObservedObject var model: TunnelModel
+  @ObservedObject var store = FeatureStore.shared
+  @State private var period = "today"
+  @State private var group = "host"
+  var body: some View {
+    let rows = store.trafficRows(period: period, group: group)
+    let totalReq = rows.reduce(Int64(0)) { $0 + $1.requests }
+    let totalUp = rows.reduce(Int64(0)) { $0 + $1.up }
+    let totalDown = rows.reduce(Int64(0)) { $0 + $1.down }
+    List {
+      Section {
+        Picker("周期", selection: $period) {
+          Text("今日").tag("today")
+          Text("本月").tag("month")
+          Text("上月").tag("lastMonth")
+        }
+        .pickerStyle(.segmented)
+        Picker("分组", selection: $group) {
+          Text("主机名").tag("host")
+          Text("策略").tag("policy")
+          Text("接口").tag("interface")
+        }
+        .pickerStyle(.segmented)
+        HStack {
+          VStack(alignment: .leading) {
+            Text("\(totalReq)").font(.title3).fontWeight(.semibold)
+            Text("请求数").font(.caption).foregroundColor(.secondary)
+          }
+          Spacer()
+          VStack(alignment: .leading) {
+            Text(fmtBytes(totalDown)).font(.title3).fontWeight(.semibold)
+            Text("下载").font(.caption).foregroundColor(.secondary)
+          }
+          Spacer()
+          VStack(alignment: .leading) {
+            Text(fmtBytes(totalUp)).font(.title3).fontWeight(.semibold)
+            Text("上传").font(.caption).foregroundColor(.secondary)
+          }
+        }
+      }
+      Section(groupName) {
+        if rows.isEmpty {
+          Text("暂无数据。连接 sing-box 节点并打开首页停留几秒开始记录，数据保存在本机约 70 天。")
+            .font(.caption).foregroundColor(.secondary)
+        }
+        ForEach(rows.prefix(100), id: \.name) { row in
+          VStack(alignment: .leading, spacing: 3) {
+            Text(row.name).lineLimit(1)
+            HStack(spacing: 12) {
+              Text("请求 \(row.requests)")
+              Text("↓ \(fmtBytes(row.down))")
+              Text("↑ \(fmtBytes(row.up))")
+              Spacer()
+              Text(fmtBytes(row.up + row.down)).fontWeight(.medium)
+            }
+            .font(.caption).foregroundColor(.secondary)
+          }
+        }
+      }
+      Section {
+        Button("清空流量统计", role: .destructive) {
+          store.clearTraffic()
+        }
+      }
+    }
+    .navigationTitle("流量统计")
+    .task {
+      while !Task.isCancelled {
+        if model.connected {
+          let items = await model.fetchConnectionItems()
+          store.recordTraffic(items)
+        }
+        try? await Task.sleep(nanoseconds: 5_000_000_000)
+      }
+    }
+  }
+  private var groupName: String {
+    ["host": "主机名", "policy": "策略", "interface": "接口"][group]
+      ?? group
+  }
+}
+
+// MARK: 事件
+
+struct EventsView: View {
+  @ObservedObject var model: TunnelModel
+  @ObservedObject var store = FeatureStore.shared
+  private var extensionEvents: [String] {
+    let keys = ["stop reason", "selfcheck", "error", "failed",
+                "memory available", "select "]
+    return model.logs.split(separator: "\n").map(String.init)
+      .filter { line in keys.contains { line.contains($0) } }
+      .suffix(100).reversed()
+  }
+  var body: some View {
+    List {
+      Section("应用事件 (\(store.events.count))") {
+        if store.events.isEmpty {
+          Text("连接/断开/模式切换等事件会记录在这里")
+            .font(.caption).foregroundColor(.secondary)
+        }
+        ForEach(Array(store.events.reversed().enumerated()),
+                id: \.offset) { _, row in
+          Text(row).font(.system(.caption, design: .monospaced))
+        }
+      }
+      Section("扩展事件") {
+        if extensionEvents.isEmpty {
+          Text("暂无，点右上刷新拉取扩展日志")
+            .font(.caption).foregroundColor(.secondary)
+        }
+        ForEach(Array(extensionEvents.enumerated()),
+                id: \.offset) { _, row in
+          Text(row).font(.system(.caption, design: .monospaced))
+        }
+      }
+    }
+    .navigationTitle("事件")
+    .toolbar {
+      Button("刷新") { model.fetchLogs() }
+      if !store.events.isEmpty {
+        Button("清空", role: .destructive) { store.clearEvents() }
+      }
+    }
+    .onAppear { model.fetchLogs() }
+  }
+}
+
+// MARK: 临时规则
+
+struct TempRulesView: View {
+  @ObservedObject var model: TunnelModel
+  @ObservedObject var store = FeatureStore.shared
+  @State private var kind = "DOMAIN-SUFFIX"
+  @State private var value = ""
+  @State private var outbound = "direct"
+  @State private var hours = 1.0
+  private var outbounds: [String] {
+    var list = ["direct", "Proxy", "block"]
+    for group in model.profile?.groups ?? []
+    where !list.contains(group.tag) {
+      list.append(group.tag)
+    }
+    return list
+  }
+  var body: some View {
+    List {
+      Section("生效中 (\(store.activeTempRules.count))") {
+        if store.activeTempRules.isEmpty {
+          Text("暂无临时规则").font(.caption).foregroundColor(.secondary)
+        }
+        ForEach(store.activeTempRules) { rule in
+          VStack(alignment: .leading, spacing: 2) {
+            Text("\(rule.kind),\(rule.value),\(rule.outbound)")
+              .font(.system(.footnote, design: .monospaced))
+            Text("到期 \(rule.expiresAt)")
+              .font(.caption).foregroundColor(.secondary)
+          }
+        }
+        .onDelete { offsets in
+          let ids = offsets.map { store.activeTempRules[$0].id }
+          store.tempRules.removeAll { ids.contains($0.id) }
+          store.save()
+        }
+      }
+      Section("添加") {
+        Picker("类型", selection: $kind) {
+          Text("DOMAIN-SUFFIX").tag("DOMAIN-SUFFIX")
+          Text("DOMAIN").tag("DOMAIN")
+          Text("DOMAIN-KEYWORD").tag("DOMAIN-KEYWORD")
+          Text("IP-CIDR").tag("IP-CIDR")
+        }
+        TextField("值，如 example.com", text: $value)
+          .autocapitalization(.none)
+          .font(.system(.footnote, design: .monospaced))
+        Picker("出站", selection: $outbound) {
+          ForEach(outbounds, id: \.self) { Text($0).tag($0) }
+        }
+        Picker("有效期", selection: $hours) {
+          Text("10 分钟").tag(1.0 / 6)
+          Text("1 小时").tag(1.0)
+          Text("6 小时").tag(6.0)
+          Text("24 小时").tag(24.0)
+        }
+        Button("添加临时规则") {
+          let v = value.trimmingCharacters(in: .whitespaces)
+          guard !v.isEmpty else { return }
+          var rule = TempRule()
+          rule.kind = kind
+          rule.value = v
+          rule.outbound = outbound
+          rule.expiresAt = ISO8601DateFormatter().string(
+            from: Date().addingTimeInterval(hours * 3600))
+          store.tempRules.append(rule)
+          store.save()
+          store.recordEvent("添加临时规则 \(kind),\(v),\(outbound)")
+          value = ""
+        }
+        .disabled(value.trimmingCharacters(in: .whitespaces).isEmpty)
+      }
+      Section {
+        Text("临时规则在连接时排在全部规则最前面，优先命中；到期自动失效。添加/删除后重连生效。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+    }
+    .navigationTitle("临时规则")
+  }
+}
+
+// MARK: 已保存捕获
+
+struct SavedCapturesView: View {
+  @ObservedObject var store = FeatureStore.shared
+  var body: some View {
+    List {
+      if store.savedCaptures.isEmpty {
+        Section {
+          Text("暂无快照。在「最近请求」页点保存快照，把当前捕获存下来。")
+            .font(.caption).foregroundColor(.secondary)
+        }
+      }
+      ForEach(store.savedCaptures) { capture in
+        NavigationLink(destination: SavedCaptureDetail(capture: capture)) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(capture.name)
+            Text("\(capture.rows.count) 条 · \(capture.createdAt)")
+              .font(.caption).foregroundColor(.secondary)
+          }
+        }
+      }
+      .onDelete { offsets in
+        store.savedCaptures.remove(atOffsets: offsets)
+        store.save()
+      }
+    }
+    .navigationTitle("已保存捕获")
+  }
+}
+
+private struct SavedCaptureDetail: View {
+  let capture: SavedCapture
+  var body: some View {
+    List {
+      ForEach(Array(capture.rows.enumerated()), id: \.offset) { _, row in
+        Text(row).font(.system(.caption, design: .monospaced))
+          .textSelection(.enabled)
+      }
+    }
+    .navigationTitle(capture.name)
+    .toolbar {
+      ShareLink(item: capture.rows.joined(separator: "\n")) {
+        Image(systemName: "square.and.arrow.up")
+      }
+    }
+  }
+}
+
+// MARK: WiFi 时间轴
+
+struct WiFiTimelineView: View {
+  @ObservedObject var store = FeatureStore.shared
+  var body: some View {
+    List {
+      Section {
+        LabeledContent("当前接口", value: store.currentInterface)
+        Text("网络切换时自动记录；Wi-Fi 名称能读到时一并记下（系统不给时只记接口类型）。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      Section("时间轴 (\(store.wifiTimeline.count))") {
+        if store.wifiTimeline.isEmpty {
+          Text("暂无记录，切换 Wi-Fi/蜂窝后回来看看")
+            .font(.caption).foregroundColor(.secondary)
+        }
+        ForEach(Array(store.wifiTimeline.reversed().enumerated()),
+                id: \.offset) { _, row in
+          Text(row).font(.system(.footnote, design: .monospaced))
+        }
+      }
+    }
+    .navigationTitle("WiFi 时间轴")
+    .toolbar {
+      if !store.wifiTimeline.isEmpty {
+        Button("清空", role: .destructive) { store.clearTimeline() }
+      }
+    }
+  }
+}
+
+// MARK: 路由表
+
+struct RouteTableView: View {
+  @ObservedObject var model: TunnelModel
+  @ObservedObject var store = FeatureStore.shared
+  var body: some View {
+    List {
+      Section("隧道") {
+        LabeledContent("状态", value: model.statusText)
+        LabeledContent("出站模式", value: model.mode)
+        LabeledContent("当前节点", value: model.selected?.name ?? "无")
+        LabeledContent("当前接口", value: store.currentInterface)
+        LabeledContent("tun 地址", value: "172.19.0.1/30")
+        LabeledContent("tun 地址 v6", value: "fdfe:dcba:9876::1/126")
+        LabeledContent("兜底 FINAL",
+                       value: model.profile?.final ?? "Proxy")
+      }
+      Section("DNS") {
+        LabeledContent("模式",
+                       value: model.profile?.dns?.enhanced_mode
+                         ?? "fake-ip")
+        ForEach(model.profile?.dns?.nameserver ?? [], id: \.self) {
+          LabeledContent("nameserver", value: $0)
+        }
+        ForEach(model.profile?.dns?.fallback ?? [], id: \.self) {
+          LabeledContent("fallback", value: $0)
+        }
+      }
+      Section("策略组") {
+        ForEach(model.profile?.groups ?? []) { group in
+          HStack {
+            Text(group.tag)
+            Spacer()
+            Text(group.type == "urltest"
+              ? "自动测速"
+              : (group.default ?? group.outbounds.first ?? ""))
+              .foregroundColor(.secondary)
+          }
+        }
+      }
+      Section("规则 (\(model.profile?.rules?.count ?? 0))") {
+        ForEach(Array((model.profile?.rules ?? []).enumerated()),
+                id: \.offset) { _, rule in
+          HStack {
+            Text(rule.summary)
+              .font(.system(.footnote, design: .monospaced))
+              .lineLimit(1)
+            Spacer()
+            Text(rule.outbound).foregroundColor(.secondary)
+          }
+        }
+        Text("CN 域名/IP 另有内置 geosite-cn/geoip-cn 直连规则集。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+    }
+    .navigationTitle("路由表")
+  }
+}
+
+// MARK: 云通知
+// Local notification permission + iCloud key-value relay: sending
+// writes title/body/timestamp to iCloud; another device with the
+// same Apple ID opening this page (or the app) picks it up and
+// posts a local notification. No push server of our own exists,
+// so delivery is on-open, stated in the UI.
+
+struct CloudNotifyView: View {
+  @State private var title = "mao"
+  @State private var bodyText = ""
+  @State private var message = ""
+  @State private var authStatus = "未查询"
+  var body: some View {
+    List {
+      Section("通知权限") {
+        LabeledContent("状态", value: authStatus)
+        Button("请求通知权限") { requestAuth() }
+        Button("发一条本地通知") { postLocal(title: title, body: bodyText) }
+      }
+      Section("云通知（iCloud 同步）") {
+        TextField("标题", text: $title)
+        TextField("内容", text: $bodyText)
+        Button("发送到我的其他设备") { sendCloud() }
+          .disabled(bodyText.isEmpty)
+        Button("检查云端新通知") { checkCloud(manual: true) }
+        Text("走 iCloud 键值同步，同一 Apple ID 的设备打开 mao 时收到并弹出本地通知；没有自建推送服务器，不是即时推送。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      if !message.isEmpty {
+        Section { Text(message).font(.caption) }
+      }
+    }
+    .navigationTitle("云通知")
+    .onAppear {
+      refreshAuth()
+      checkCloud(manual: false)
+    }
+  }
+
+  private func refreshAuth() {
+    UNUserNotificationCenter.current()
+      .getNotificationSettings { settings in
+        DispatchQueue.main.async {
+          switch settings.authorizationStatus {
+          case .authorized, .provisional: authStatus = "已授权"
+          case .denied: authStatus = "已拒绝（系统设置里打开）"
+          default: authStatus = "未请求"
+          }
+        }
+      }
+  }
+
+  private func requestAuth() {
+    UNUserNotificationCenter.current()
+      .requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+        DispatchQueue.main.async { refreshAuth() }
+      }
+  }
+
+  private func postLocal(title: String, body: String) {
+    let content = UNMutableNotificationContent()
+    content.title = title.isEmpty ? "mao" : title
+    content.body = body.isEmpty ? "测试通知" : body
+    content.sound = .default
+    let request = UNNotificationRequest(
+      identifier: UUID().uuidString, content: content,
+      trigger: UNTimeIntervalNotificationTrigger(
+        timeInterval: 1, repeats: false))
+    UNUserNotificationCenter.current().add(request) { error in
+      DispatchQueue.main.async {
+        message = error == nil
+          ? "已排队，1 秒后弹出" : "发送失败: \(error!.localizedDescription)"
+      }
+    }
+  }
+
+  private func sendCloud() {
+    let store = NSUbiquitousKeyValueStore.default
+    store.set(title, forKey: "mao.notify.title")
+    store.set(bodyText, forKey: "mao.notify.body")
+    store.set(Date().timeIntervalSince1970, forKey: "mao.notify.at")
+    store.set(UIDevice.current.name, forKey: "mao.notify.from")
+    let ok = store.synchronize()
+    message = ok ? "已写入 iCloud，其他设备打开 mao 时收到"
+      : "已排队同步（iCloud 未就绪）"
+    FeatureStore.shared.recordEvent("发送云通知: \(bodyText)")
+  }
+
+  private func checkCloud(manual: Bool) {
+    let store = NSUbiquitousKeyValueStore.default
+    store.synchronize()
+    let at = store.double(forKey: "mao.notify.at")
+    let seen = UserDefaults.standard.double(forKey: "notify.seenAt")
+    guard at > 0, at > seen else {
+      if manual { message = "没有新通知" }
+      return
+    }
+    UserDefaults.standard.set(at, forKey: "notify.seenAt")
+    let from = store.string(forKey: "mao.notify.from") ?? ""
+    if from == UIDevice.current.name {
+      if manual { message = "最新一条是本机发的" }
+      return
+    }
+    postLocal(title: store.string(forKey: "mao.notify.title") ?? "mao",
+              body: store.string(forKey: "mao.notify.body") ?? "")
+    message = "收到来自 \(from) 的云通知，已弹出"
+  }
+}
+
+// MARK: iPerf 吞吐测试
+// Raw TCP bulk transfer against a host:port the user controls
+// (e.g. nc -l / iperf3 server in TCP sink mode is NOT protocol
+// compatible; this measures plain TCP throughput, labelled so).
+
+struct IPerfView: View {
+  @State private var host = ""
+  @State private var port = "5201"
+  @State private var seconds = 5.0
+  @State private var direction = "up"
+  @State private var running = false
+  @State private var result = ""
+  var body: some View {
+    List {
+      Section("目标") {
+        TextField("主机 IP 或域名", text: $host)
+          .autocapitalization(.none)
+          .font(.system(.footnote, design: .monospaced))
+        TextField("端口", text: $port).keyboardType(.numberPad)
+        Picker("方向", selection: $direction) {
+          Text("上行（发送）").tag("up")
+          Text("下行（接收）").tag("down")
+        }
+        .pickerStyle(.segmented)
+        Picker("时长", selection: $seconds) {
+          Text("3 秒").tag(3.0)
+          Text("5 秒").tag(5.0)
+          Text("10 秒").tag(10.0)
+        }
+        .pickerStyle(.segmented)
+        Button(running ? "测试中…" : "开始测试") { run() }
+          .disabled(running || host.isEmpty)
+      }
+      if !result.isEmpty {
+        Section("结果") {
+          Text(result).font(.system(.footnote, design: .monospaced))
+            .textSelection(.enabled)
+        }
+      }
+      Section {
+        Text("对目标端口做原始 TCP 批量传输测吞吐，不是 iperf3 协议握手。服务端可用 nc -l 端口（上行）或持续发送数据的服务（下行）。经隧道时测的是节点链路。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+    }
+    .navigationTitle("iPerf 测试")
+  }
+
+  private func run() {
+    guard let portValue = UInt16(port),
+      let nwPort = NWEndpoint.Port(rawValue: portValue)
+    else { result = "端口无效"; return }
+    running = true
+    result = "连接 \(host):\(port)…"
+    let connection = NWConnection(
+      host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+    let started = Date()
+    var bytes: Int64 = 0
+    var finished = false
+    func finish(_ note: String) {
+      if finished { return }
+      finished = true
+      connection.cancel()
+      let elapsed = max(Date().timeIntervalSince(started), 0.1)
+      let mbps = Double(bytes) * 8 / elapsed / 1_000_000
+      DispatchQueue.main.async {
+        running = false
+        result = "\(note)\n传输 \(fmtBytes(bytes))，用时 "
+          + String(format: "%.1f", elapsed) + " 秒\n吞吐 "
+          + String(format: "%.1f", mbps) + " Mbps"
+      }
+    }
+    connection.stateUpdateHandler = { state in
+      switch state {
+      case .ready:
+        if direction == "up" {
+          let chunk = Data(repeating: 0x61, count: 65_536)
+          func sendMore() {
+            if finished { return }
+            if Date().timeIntervalSince(started) >= seconds {
+              finish("上行完成")
+              return
+            }
+            connection.send(content: chunk,
+                            completion: .contentProcessed { error in
+              if error != nil {
+                finish("发送中断")
+                return
+              }
+              bytes += Int64(chunk.count)
+              sendMore()
+            })
+          }
+          sendMore()
+        } else {
+          func recvMore() {
+            if finished { return }
+            if Date().timeIntervalSince(started) >= seconds {
+              finish("下行完成")
+              return
+            }
+            connection.receive(minimumIncompleteLength: 1,
+                               maximumLength: 262_144) {
+              data, _, isComplete, error in
+              if let data { bytes += Int64(data.count) }
+              if isComplete || error != nil {
+                finish("下行结束（对端关闭）")
+                return
+              }
+              recvMore()
+            }
+          }
+          recvMore()
+        }
+      case .failed(let error):
+        finish("连接失败: \(error.localizedDescription)")
+      case .cancelled:
+        break
+      default:
+        break
+      }
+    }
+    connection.start(queue: .global(qos: .userInitiated))
+    DispatchQueue.global().asyncAfter(
+      deadline: .now() + seconds + 8) { finish("超时结束") }
+  }
+}
+
+// MARK: 实时浮窗 (PiP)
+// Sample-buffer PiP rendering speed text at 1 fps, 320x180.
+// Needs the audio background mode (project.yml) to keep running
+// outside the app.
+
+@MainActor
+final class PiPManager: NSObject, ObservableObject,
+  AVPictureInPictureSampleBufferPlaybackDelegate
+{
+  static let shared = PiPManager()
+  let displayLayer = AVSampleBufferDisplayLayer()
+  @Published var isActive = false
+  var statsText: () -> String = { "mao" }
+  var onTick: (() -> Void)?
+  private var controller: AVPictureInPictureController?
+  private var timer: Timer?
+
+  private override init() {
+    super.init()
+    displayLayer.videoGravity = .resizeAspect
+    displayLayer.backgroundColor = UIColor.black.cgColor
+    var timebase: CMTimebase?
+    CMTimebaseCreateWithMasterClock(
+      allocator: kCFAllocatorDefault,
+      masterClock: CMClockGetHostTimeClock(),
+      timebaseOut: &timebase)
+    if let timebase {
+      CMTimebaseSetRate(timebase, rate: 1)
+      displayLayer.controlTimebase = timebase
+    }
+  }
+
+  func start() -> String {
+    guard AVPictureInPictureController.isPictureInPictureSupported()
+    else { return "这台设备不支持画中画" }
+    do {
+      try AVAudioSession.sharedInstance().setCategory(.playback)
+      try AVAudioSession.sharedInstance().setActive(true)
+    } catch {
+      return "音频会话失败: \(error.localizedDescription)"
+    }
+    if controller == nil {
+      let source = AVPictureInPictureController.ContentSource(
+        sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
+      controller = AVPictureInPictureController(contentSource: source)
+    }
+    enqueueFrame()
+    controller?.startPictureInPicture()
+    startTimer()
+    isActive = true
+    return "浮窗已启动，切到桌面或其他 App 查看"
+  }
+
+  func stop() {
+    controller?.stopPictureInPicture()
+    timer?.invalidate()
+    timer = nil
+    isActive = false
+  }
+
+  private func startTimer() {
+    timer?.invalidate()
+    timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) {
+      [weak self] _ in
+      Task { @MainActor in
+        self?.onTick?()
+        self?.enqueueFrame()
+      }
+    }
+  }
+
+  private func enqueueFrame() {
+    let width = 320
+    let height = 180
+    var pixelBuffer: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferCGImageCompatibilityKey as String: true,
+      kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+    ]
+    guard CVPixelBufferCreate(
+      kCFAllocatorDefault, width, height,
+      kCVPixelFormatType_32BGRA, attrs as CFDictionary,
+      &pixelBuffer) == kCVReturnSuccess,
+      let buffer = pixelBuffer
+    else { return }
+    CVPixelBufferLockBaseAddress(buffer, [])
+    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+    guard let context = CGContext(
+      data: CVPixelBufferGetBaseAddress(buffer),
+      width: width, height: height, bitsPerComponent: 8,
+      bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+        | CGBitmapInfo.byteOrder32Little.rawValue)
+    else { return }
+    context.setFillColor(UIColor.black.cgColor)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let text = statsText() as NSString
+    let attrsText: [NSAttributedString.Key: Any] = [
+      .font: UIFont.monospacedSystemFont(ofSize: 22, weight: .semibold),
+      .foregroundColor: UIColor.white,
+    ]
+    UIGraphicsPushContext(context)
+    text.draw(
+      in: CGRect(x: 16, y: 24, width: width - 32, height: height - 48),
+      withAttributes: attrsText)
+    UIGraphicsPopContext()
+    var format: CMVideoFormatDescription?
+    CMVideoFormatDescriptionCreateForImageBuffer(
+      allocator: kCFAllocatorDefault, imageBuffer: buffer,
+      formatDescriptionOut: &format)
+    guard let format else { return }
+    var timing = CMSampleTimingInfo(
+      duration: CMTime(seconds: 1, preferredTimescale: 600),
+      presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+      decodeTimeStamp: .invalid)
+    var sampleBuffer: CMSampleBuffer?
+    CMSampleBufferCreateReadyWithImageBuffer(
+      allocator: kCFAllocatorDefault, imageBuffer: buffer,
+      formatDescription: format, sampleTiming: &timing,
+      sampleBufferOut: &sampleBuffer)
+    if let sampleBuffer {
+      displayLayer.enqueue(sampleBuffer)
+    }
+  }
+
+  // AVPictureInPictureSampleBufferPlaybackDelegate
+  nonisolated func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    setPlaying playing: Bool
+  ) {}
+
+  nonisolated func pictureInPictureControllerTimeRangeForPlayback(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) -> CMTimeRange {
+    CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+  }
+
+  nonisolated func pictureInPictureControllerIsPlaybackPaused(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) -> Bool { false }
+
+  nonisolated func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    didTransitionToRenderSize newRenderSize: CMVideoDimensions
+  ) {}
+
+  nonisolated func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    skipByInterval skipInterval: CMTime,
+    completion completionHandler: @escaping () -> Void
+  ) { completionHandler() }
+}
+
+private struct PiPLayerView: UIViewRepresentable {
+  func makeUIView(context: Context) -> UIView {
+    let view = UIView()
+    view.backgroundColor = .black
+    let layer = PiPManager.shared.displayLayer
+    layer.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
+    view.layer.addSublayer(layer)
+    return view
+  }
+  func updateUIView(_ uiView: UIView, context: Context) {
+    PiPManager.shared.displayLayer.frame = uiView.bounds
+  }
+}
+
+struct PiPView: View {
+  @ObservedObject var model: TunnelModel
+  @ObservedObject var pip = PiPManager.shared
+  @State private var message = ""
+  var body: some View {
+    List {
+      Section {
+        PiPLayerView().frame(height: 180)
+        Text("↓ \(fmtBytes(model.downloadSpeed))/s  ↑ \(fmtBytes(model.uploadSpeed))/s  连接 \(model.connectionCount)")
+          .font(.system(.footnote, design: .monospaced))
+      }
+      Section {
+        if pip.isActive {
+          Button("关闭浮窗", role: .destructive) { pip.stop() }
+        } else {
+          Button("启动实时浮窗") {
+            pip.statsText = { [weak model] in
+              guard let model else { return "mao" }
+              return "mao \(model.statusText)\n"
+                + "↓ \(fmtBytes(model.downloadSpeed))/s\n"
+                + "↑ \(fmtBytes(model.uploadSpeed))/s\n"
+                + "连接 \(model.connectionCount)"
+            }
+            pip.onTick = { [weak model] in
+              Task { await model?.fetchStats() }
+            }
+            message = pip.start()
+          }
+        }
+        if !message.isEmpty {
+          Text(message).font(.caption).foregroundColor(.secondary)
+        }
+        Text("浮窗每秒刷新速度和连接数，切到其他 App 也在。连接 sing-box 节点时数据才有值。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+    }
+    .navigationTitle("实时浮窗")
+  }
+}

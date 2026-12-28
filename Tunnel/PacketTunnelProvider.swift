@@ -139,6 +139,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "engine": completionHandler?(self.engine.data(using: .utf8))
       case "delay": self.delayTest(tag: request.tag ?? "", testURL: request.url, completionHandler: completionHandler)
       case "closeConnections": self.closeConnections(completionHandler: completionHandler)
+      case "connections": self.listConnections(completionHandler: completionHandler)
       case "select": self.selectOutbound(group: request.tag ?? "", member: request.url ?? "", completionHandler: completionHandler)
       case "selfcheck": self.selfCheck(completionHandler: completionHandler)
       default: completionHandler?(nil)
@@ -162,6 +163,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     request.timeoutInterval = 5
     URLSession.shared.dataTask(with: request) { _, _, _ in
       completionHandler?("ok".data(using: .utf8))
+    }.resume()
+  }
+
+  /// Live connection list for 捕获流量 / 连接列表: GET the clash
+  /// API from inside the extension and hand the raw JSON back.
+  /// The app asking 127.0.0.1:9090 itself is unreliable (its
+  /// traffic enters the tunnel), same lesson as delay/select.
+  private func listConnections(completionHandler: ((Data?) -> Void)?) {
+    guard engine == "singbox",
+      let url = URL(string: "http://127.0.0.1:9090/connections")
+    else { completionHandler?(nil); return }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 5
+    URLSession.shared.dataTask(with: request) { data, _, _ in
+      completionHandler?(data)
     }.resume()
   }
 

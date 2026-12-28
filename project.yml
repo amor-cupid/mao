@@ -49,6 +49,8 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSCameraUsageDescription: 扫描节点二维码添加代理
         NSPhotoLibraryUsageDescription: 从相册图片识别节点二维码添加代理
+        UIBackgroundModes:
+          - audio
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         LSRequiresIPhoneOS: true
