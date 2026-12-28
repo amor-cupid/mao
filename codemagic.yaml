@@ -80,6 +80,9 @@ workflows:
           brew install xcodegen ldid
           mkdir -p Frameworks
           cp -R Core.xcframework Frameworks/
+          # App icon PNG is stored base64 (push tool is UTF-8 only)
+          base64 -d -i App/Assets.xcassets/AppIcon.appiconset/icon-1024.png.b64 \
+            -o App/Assets.xcassets/AppIcon.appiconset/icon-1024.png
           xcodegen generate
           xcodebuild -project MaoVPN.xcodeproj -scheme MaoVPN \
             -configuration Release -sdk iphoneos \
