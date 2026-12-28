@@ -260,23 +260,41 @@ func BuildProfile(profileJSON string) (string, error) {
 	if err := json.Unmarshal([]byte(profileJSON), &prof); err != nil {
 		return "", fmt.Errorf("profile is not valid JSON: %w", err)
 	}
-	cfg, err := prof.compile()
+	cfg, manifest, err := prof.compile()
 	if err != nil {
 		return "", err
 	}
-	b, err := json.Marshal(map[string]string{"engine": "singbox", "config": cfg})
+	manifestJSON := "{}"
+	if len(manifest) > 0 {
+		mb, merr := json.Marshal(manifest)
+		if merr != nil {
+			return "", merr
+		}
+		manifestJSON = string(mb)
+	}
+	b, err := json.Marshal(map[string]string{
+		"engine": "singbox", "config": cfg, "rulesets": manifestJSON})
 	return string(b), err
 }
 
-func (prof *Profile) compile() (string, error) {
+// compile returns the sing-box config plus a rule-set download
+// manifest (tag to URL) for every non-bundled set. All sets are
+// compiled as LOCAL files: sing-box remote sets fetch
+// synchronously in Router.Start (concurrency 5, no HTTP timeout,
+// cache_file off so every start refetches) through
+// download_detour, and a slow/dead detour hangs the whole tunnel
+// in "connecting" (真机 2026-12-28: WARN router initialize
+// rule-set take too much time). The extension prefetches the
+// manifest with timeouts before start instead (WriteRuleSets).
+func (prof *Profile) compile() (string, map[string]string, error) {
 	if prof.Mode == "" {
 		prof.Mode = "rule"
 	}
 	if prof.Mode != "rule" && prof.Mode != "global" && prof.Mode != "direct" {
-		return "", fmt.Errorf("mode must be rule, global or direct, got %q", prof.Mode)
+		return "", nil, fmt.Errorf("mode must be rule, global or direct, got %q", prof.Mode)
 	}
 	if len(prof.Nodes) == 0 {
-		return "", fmt.Errorf("profile has no nodes")
+		return "", nil, fmt.Errorf("profile has no nodes")
 	}
 	seen := map[string]bool{"direct": true, "block": true}
 	var outbounds []any
@@ -285,7 +303,7 @@ func (prof *Profile) compile() (string, error) {
 	for _, link := range prof.Nodes {
 		n, err := ParseLink(strings.TrimSpace(link))
 		if err != nil {
-			return "", fmt.Errorf("bad node link: %w", err)
+			return "", nil, fmt.Errorf("bad node link: %w", err)
 		}
 		tag := uniqueTag(n.Name, seen)
 		nodeTags = append(nodeTags, tag)
@@ -299,7 +317,7 @@ func (prof *Profile) compile() (string, error) {
 		}
 		out, err := n.outboundTag(tag)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if meta, ok := prof.NodeMeta[tag]; ok {
 			if meta.DialerProxy != "" && meta.DialerProxy != tag &&
@@ -319,7 +337,7 @@ func (prof *Profile) compile() (string, error) {
 		outbounds = append(outbounds, out)
 	}
 	if len(outbounds) == 0 {
-		return "", fmt.Errorf("profile has only tsubasa nodes; select a tsubasa node to run its engine")
+		return "", nil, fmt.Errorf("profile has only tsubasa nodes; select a tsubasa node to run its engine")
 	}
 	for _, out := range outbounds {
 		if m, ok := out.(map[string]any); ok {
@@ -336,21 +354,21 @@ func (prof *Profile) compile() (string, error) {
 		if g.Tag == "" || known[g.Tag] && g.Tag != "direct" && g.Tag != "block" {
 			// group tag colliding with a node tag is ambiguous
 			if g.Tag == "" {
-				return "", fmt.Errorf("group with empty tag")
+				return "", nil, fmt.Errorf("group with empty tag")
 			}
 		}
 		known[g.Tag] = true
 	}
 	for _, g := range prof.Groups {
 		if g.Type != "selector" && g.Type != "urltest" {
-			return "", fmt.Errorf("group %s: type must be selector or urltest", g.Tag)
+			return "", nil, fmt.Errorf("group %s: type must be selector or urltest", g.Tag)
 		}
 		if len(g.Outbounds) == 0 && len(g.Use) == 0 {
-			return "", fmt.Errorf("group %s has no outbounds", g.Tag)
+			return "", nil, fmt.Errorf("group %s has no outbounds", g.Tag)
 		}
 		for _, ref := range g.Outbounds {
 			if !known[ref] {
-				return "", fmt.Errorf("group %s references unknown outbound %q", g.Tag, ref)
+				return "", nil, fmt.Errorf("group %s references unknown outbound %q", g.Tag, ref)
 			}
 		}
 		var members []string
@@ -394,7 +412,7 @@ func (prof *Profile) compile() (string, error) {
 		}
 	}
 	if !known[final] {
-		return "", fmt.Errorf("final references unknown outbound %q", final)
+		return "", nil, fmt.Errorf("final references unknown outbound %q", final)
 	}
 	if tsubasaTags[final] {
 		final = "direct"
@@ -712,7 +730,7 @@ func (prof *Profile) compile() (string, error) {
 			hasGeoIPCN = true
 		}
 		if r.Outbound == "" || !known[r.Outbound] {
-			return "", fmt.Errorf("rule %d references unknown outbound %q", i+1, r.Outbound)
+			return "", nil, fmt.Errorf("rule %d references unknown outbound %q", i+1, r.Outbound)
 		}
 		outbound := r.Outbound
 		if tsubasaTags[outbound] {
@@ -767,7 +785,7 @@ func (prof *Profile) compile() (string, error) {
 			rule["rule_set"] = sets
 		}
 		if len(rule) == 1 {
-			return "", fmt.Errorf("rule %d has no matcher (domain/domain_suffix/ip_cidr/geoip/...)", i+1)
+			return "", nil, fmt.Errorf("rule %d has no matcher (domain/domain_suffix/ip_cidr/geoip/...)", i+1)
 		}
 		rules = append(rules, rule)
 	}
@@ -797,25 +815,25 @@ func (prof *Profile) compile() (string, error) {
 		}
 		route["default_fallback_delay"] = "300ms"
 	}
+	manifest := map[string]string{}
 	if len(ruleSets) > 0 {
 		var sets []any
 		for tag, url := range ruleSets {
-			if isBundledRuleSet(tag) {
-				// Local file the extension writes from the embedded
-				// copy before start (WriteRuleSets). A remote set
-				// whose first download fails aborts the whole
-				// service start in sing-box, so the CN sets the
-				// default profile always needs must not be remote.
-				sets = append(sets, map[string]any{
-					"type": "local", "tag": tag, "format": "binary",
-					"path": "rulesets/" + tag + ".srs",
-				})
-				continue
-			}
+			// Every set is a local file. Bundled CN sets are
+			// written from the embedded copy; the rest go in
+			// the manifest for WriteRuleSets to prefetch with
+			// timeouts before start. A sing-box remote set
+			// fetches synchronously during Router.Start with
+			// no HTTP timeout through download_detour, so one
+			// slow detour (or 27 sets through a chain node)
+			// hangs the tunnel in connecting indefinitely.
 			sets = append(sets, map[string]any{
-				"type": "remote", "tag": tag, "format": "binary",
-				"url": url, "download_detour": proxyTag, "update_interval": "7d",
+				"type": "local", "tag": tag, "format": "binary",
+				"path": "rulesets/" + tag + ".srs",
 			})
+			if !isBundledRuleSet(tag) && url != "" {
+				manifest[tag] = url
+			}
 		}
 		route["rule_set"] = sets
 	}
@@ -881,7 +899,7 @@ func (prof *Profile) compile() (string, error) {
 		},
 	}
 	b, err := json.Marshal(cfg)
-	return string(b), err
+	return string(b), manifest, err
 }
 
 func controllerAddr(external bool) string {

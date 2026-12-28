@@ -13,6 +13,10 @@ enum Shared {
   static let engineKey = "engine"
   static let configKey = "config"
   static let keysKey = "keys"
+  /// Rule-set download manifest JSON (tag to URL); the
+  /// extension prefetches these local files before start so
+  /// sing-box never blocks startup on remote rule sets.
+  static let ruleSetsKey = "rulesets"
   /// Must be the app bundle id + ".tunnel" (see project.yml).
   static let tunnelBundleID = "com.amorcupid.mao.tunnel"
   /// App group shared by app and extension (both entitlements):

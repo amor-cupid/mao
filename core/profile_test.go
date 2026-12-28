@@ -91,7 +91,7 @@ func TestProfileStartsWithoutNetwork(t *testing.T) {
 		t.Fatal("bundled rule sets empty")
 	}
 	dir := t.TempDir()
-	if err := WriteRuleSets(dir, ""); err != nil {
+	if _, err := WriteRuleSets(dir, "", "{}"); err != nil {
 		t.Fatal(err)
 	}
 }

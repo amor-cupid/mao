@@ -329,6 +329,7 @@ final class TunnelModel: ObservableObject {
   /// the editor; errors block saving and land in `error`.
   @Published var validationWarning: String?
   private var connectCancelled = false
+  private var startInProgress = false
   /// Internal profile JSON (conversion target only). The user-facing
   /// configuration format is Clash YAML: yamlText is what the
   /// editor, config list and import/export speak.
@@ -705,7 +706,11 @@ final class TunnelModel: ObservableObject {
       FeatureStore.shared.recordEvent(
         connected ? "隧道已连接 \(selected?.name ?? "")" : "隧道已断开")
     }
+    // While start() is polling, the system status lags (still
+    // disconnected right after startVPNTunnel); do not let a
+    // refresh flip the button back to 启动 mid-connect.
     connecting = status == .connecting || status == .reasserting
+      || (startInProgress && !connected)
     statusText = connected ? "已连接" : (connecting ? "连接中…" : "未连接")
   }
 
@@ -2132,11 +2137,14 @@ final class TunnelModel: ObservableObject {
 
 
   func start() async {
-    guard let selected else { return }
+    guard let selected, !startInProgress else { return }
+    startInProgress = true
+    defer { startInProgress = false }
     error = nil
     var engine = ""
     var config = ""
     var keys = ""
+    var ruleSetsManifest = "{}"
     if selected.isSingBox {
       // Clash-style profile path: groups + rules + DNS.
       ensureProfile()
@@ -2177,6 +2185,7 @@ final class TunnelModel: ObservableObject {
         let e = made["engine"], let c = made["config"]
       else { error = "配置生成失败"; return }
       engine = e; config = c
+      ruleSetsManifest = made["rulesets"] ?? "{}"
     } else {
       var cfgError: NSError?
       let json = CoreConfigForLink(selected.raw, &cfgError)
@@ -2199,6 +2208,7 @@ final class TunnelModel: ObservableObject {
         Shared.engineKey: engine,
         Shared.configKey: config,
         Shared.keysKey: keys,
+        Shared.ruleSetsKey: ruleSetsManifest,
       ]
       proto.disconnectOnSleep = !keepRunning
       manager.protocolConfiguration = proto

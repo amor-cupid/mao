@@ -137,10 +137,9 @@ private struct HomeView: View {
   }
 
   private var connectCard: some View {
-    Button {
-      Task { if model.connected || model.connecting { model.stop() } else { await model.start() } }
-    } label: {
-      VStack(alignment: .leading, spacing: 6) {
+    // Status card only; the header 启动/停止/取消 button is the
+    // single connect control (轻点连接 duplicated it).
+    VStack(alignment: .leading, spacing: 6) {
         Text(model.statusText)
           .font(.system(.largeTitle, design: .default).weight(.semibold))
           .foregroundColor(model.connected ? .green : .primary)
@@ -151,10 +150,8 @@ private struct HomeView: View {
           Text("先到「策略组」页添加节点")
             .font(.subheadline).foregroundColor(.secondary)
         }
-        Text(model.connected ? "轻点断开" : (model.connecting ? "连接中，轻点取消" : "轻点连接"))
-          .font(.subheadline).foregroundColor(.secondary)
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
       .padding(20)
       .background(
         LinearGradient(
@@ -167,10 +164,7 @@ private struct HomeView: View {
       .overlay(
         RoundedRectangle(cornerRadius: 20)
           .stroke(Color.secondary.opacity(0.18), lineWidth: 1))
-      .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
-    }
-    .buttonStyle(.plain)
-    .disabled(model.selected == nil)
+    .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
   }
 
   // MARK: Surge-style module cards. Every switch and button lands

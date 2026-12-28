@@ -101,7 +101,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       startTsubasa(config: config, keys: conf[Shared.keysKey] as? String,
                    completionHandler: completionHandler)
     case "singbox":
-      startSingBox(config: config, completionHandler: completionHandler)
+      startSingBox(config: config,
+                   manifest: conf[Shared.ruleSetsKey] as? String ?? "{}",
+                   completionHandler: completionHandler)
     default:
       completionHandler(problem("unknown engine \(engine)"))
     }
@@ -415,15 +417,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   // MARK: sing-box engine
 
-  private func startSingBox(config: String, completionHandler: @escaping (Error?) -> Void) {
+  private func startSingBox(config: String, manifest: String,
+                            completionHandler: @escaping (Error?) -> Void) {
     let base = stateDirectory()
     var error: NSError?
     // Bundled CN rule sets the generated config points at (local
     // paths relative to the libbox working directory = base).
-    guard CoreWriteRuleSets(base, config, &error) else {
-      completionHandler(problem("write rule sets: \(error?.localizedDescription ?? "?")"))
+    // Prefetch rule sets direct with timeouts (Go side); a
+    // failed set degrades to cache/empty and never blocks or
+    // aborts start the way sing-box remote sets did.
+    let summary = CoreWriteRuleSets(base, config, manifest, &error)
+    if let error {
+      completionHandler(problem("write rule sets: \(error.localizedDescription)"))
       return
     }
+    appendLog(summary)
     // Stale cache.db from builds with cache_file enabled: its
     // stored selector choice overrides the config default at
     // engine start, so final can dial a node the UI no longer
