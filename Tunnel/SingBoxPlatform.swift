@@ -87,7 +87,14 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     // DNS server libbox wants the system to use (its hijack address);
     // matchDomains [""] makes it the resolver for every domain, which
     // is what keeps DNS inside the tunnel (no leak to the carrier).
-    if let dnsAddress = try? options.getDNSServerAddress(), !dnsAddress.isEmpty {
+    // (string, error) in Go -> _Nonnull NSString* + NSError** in ObjC,
+    // which Swift imports with an explicit error argument, NOT throws
+    // (throws bridging needs a BOOL or _Nullable return to signal the
+    // error). Same shape as packageName(byUid:error:) and the Core*
+    // free functions. Codemagic 2026-12-28: missing argument #1.
+    var dnsError: NSError?
+    let dnsAddress = options.getDNSServerAddress(&dnsError)
+    if dnsError == nil, !dnsAddress.isEmpty {
       let dns = NEDNSSettings(servers: [dnsAddress])
       dns.matchDomains = [""]
       dns.matchDomainsNoSearch = true

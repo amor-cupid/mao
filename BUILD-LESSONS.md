@@ -26,6 +26,7 @@
 ## Swift 侧签名（对照真实实现，不要凭记忆）
 
 - gomobile 的 (value, error) 返回在 Swift 里是 `ret0_` 出参 + throws，不是返回值。openTun、findConnectionOwner、uid 都是这个形状，ret0_ 里写入占位值。
+- (string, error) 返回不是 throws：Go (string, error) 生成 _Nonnull NSString* + NSError**，Swift 导入为带显式 error 参数形式（如 getDNSServerAddress(&error) -> String、packageName(byUid:error:)），写 try? 报 missing argument for parameter #1。throws 桥接只适用于 BOOL 返回（error-only 方法）或 _Nullable 返回。全部 Core* 自由函数同理已写 &error 形式。TunOptions 全部 getter 里只有 GetDNSServerAddress 带 error，其余无 error 直接调用。
 - getInterfaces 可选性：头文件 _Nullable 返回 + NSError**，Swift 导入为 `throws -> 非可选`（nil 即错误），写可选返回报 different optionality。无 error 的 _Nullable 返回（localDNSTransport、readWIFIState、systemCertificates、getSystemProxyStatus）保持可选。
 - Swift 导入自动改名 5 个（方法名含参数类型名词会被删）：sendNotification 改 send(_:)、usePlatformAutoDetectInterfaceControl 改 usePlatformAutoDetectControl()、autoDetectInterfaceControl 改 autoDetectControl(_:)、packageNameByUid 改 packageName(byUid:error:)、uidByPackageName 改 uid(byPackageName:ret0_:)。
 - 其余 17 个原名不变：openTun、writeLog、clearDNSCache、startDefaultInterfaceMonitor、closeDefaultInterfaceMonitor、getInterfaces、localDNSTransport、useProcFS、findConnectionOwner、readWIFIState、systemCertificates、underNetworkExtension、includeAllNetworks、serviceReload、postServiceClose、getSystemProxyStatus、setSystemProxyEnabled。PacketFlow 的 writePacket/changeSettings 原名不变。
