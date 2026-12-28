@@ -224,7 +224,7 @@ func DefaultProfile(linksBlob string) (string, error) {
 		tags = append(tags, tag)
 	}
 	if len(links) == 0 {
-		return "", fmt.Errorf("no supported nodes (hysteria2/anytls/vless/tsubasa) in links")
+		return "", fmt.Errorf("no supported nodes in links")
 	}
 	prof := Profile{
 		Name:  "mao",
@@ -318,6 +318,7 @@ func (prof *Profile) compile() (string, map[string]string, map[string]string, er
 	var nodeTags []string
 	tsubasaTags := map[string]bool{}
 	tsubasaConfigs := map[string]string{}
+	skippedTags := map[string]bool{}
 	for _, link := range prof.Nodes {
 		n, err := ParseLink(strings.TrimSpace(link))
 		if err != nil {
@@ -325,6 +326,13 @@ func (prof *Profile) compile() (string, map[string]string, map[string]string, er
 		}
 		tag := uniqueTag(n.Name, seen)
 		nodeTags = append(nodeTags, tag)
+		if n.Protocol == "snell" {
+			// Mihomo-native only; the sing-box fallback cannot dial
+			// it. Skip the outbound (groups/rules referencing it are
+			// pruned below) instead of failing the whole compile.
+			skippedTags[tag] = true
+			continue
+		}
 		if !n.SupportedBySingBox() {
 			// tsubasa as a sing-box outbound: yamabiko proxy mode
 			// runs inside the extension on a loopback SOCKS5 port
@@ -392,13 +400,22 @@ func (prof *Profile) compile() (string, map[string]string, map[string]string, er
 				return "", nil, nil, fmt.Errorf("group %s references unknown outbound %q", g.Tag, ref)
 			}
 		}
-		members := append([]string{}, g.Outbounds...)
+		var members []string
+		for _, m := range g.Outbounds {
+			if !skippedTags[m] {
+				members = append(members, m)
+			}
+		}
 		if len(members) == 0 {
 			members = []string{"direct"}
 		}
 		grp := map[string]any{"type": g.Type, "tag": g.Tag, "outbounds": members}
 		if g.Type == "selector" && g.DefaultTag != "" {
-			grp["default"] = g.DefaultTag
+			def := g.DefaultTag
+			if skippedTags[def] {
+				def = members[0]
+			}
+			grp["default"] = def
 		}
 		if g.Type == "urltest" {
 			url := g.URL
@@ -430,12 +447,19 @@ func (prof *Profile) compile() (string, map[string]string, map[string]string, er
 	if !known[final] {
 		return "", nil, nil, fmt.Errorf("final references unknown outbound %q", final)
 	}
+	if skippedTags[final] {
+		if len(prof.Groups) > 0 {
+			final = prof.Groups[0].Tag
+		} else {
+			final = "direct"
+		}
+	}
 	proxyTag := final
 	if prof.Mode == "direct" {
 		proxyTag = "direct"
 	}
 	if prof.Mode == "global" && prof.GlobalOutbound != "" &&
-		known[prof.GlobalOutbound] {
+		known[prof.GlobalOutbound] && !skippedTags[prof.GlobalOutbound] {
 		proxyTag = prof.GlobalOutbound
 	}
 
@@ -746,7 +770,7 @@ func (prof *Profile) compile() (string, map[string]string, map[string]string, er
 			return "", nil, nil, fmt.Errorf("rule %d references unknown outbound %q", i+1, r.Outbound)
 		}
 		outbound := r.Outbound
-		if tsubasaTags[outbound] {
+		if tsubasaTags[outbound] || skippedTags[outbound] {
 			outbound = proxyTag
 		}
 		rule := map[string]any{"outbound": outbound}

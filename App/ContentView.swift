@@ -751,7 +751,7 @@ private struct GroupsView: View {
             TextEditor(text: $pasted)
               .font(.system(.footnote, design: .monospaced))
               .border(Color.secondary.opacity(0.3))
-            Text("支持 tsubasa://、hysteria2://、anytls://、vless://（Reality），一行一条；扫码/相册二维码同理")
+            Text("支持 tsubasa://、hysteria2://、anytls://、vless://、vmess://、trojan://、ss://、snell://、tuic:// 等，一行一条；扫码/相册二维码同理")
               .font(.caption).foregroundColor(.secondary)
           }
           .sheet(isPresented: $scanning) {

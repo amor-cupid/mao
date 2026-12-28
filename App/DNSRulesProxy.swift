@@ -759,7 +759,7 @@ struct ProxyListView: View {
         }
       } header: { MaoSectionHeader("机场订阅（proxy-providers）") }
       Section {
-        TextField("hysteria2:// / anytls:// / vless:// / ss:// …", text: $pasteLink)
+        TextField("hysteria2:// / anytls:// / vless:// / ss:// / snell:// …", text: $pasteLink)
           .autocapitalization(.none)
           .font(.system(.footnote, design: .monospaced))
         Button("添加链接节点") {

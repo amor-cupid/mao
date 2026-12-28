@@ -14,8 +14,12 @@ import (
 
 // ConvertClashYAML converts a Clash/mihomo YAML config (the format
 // Stash and Clash-Client import) into a mao profile JSON. Supported
-// proxies: hysteria2, anytls, vless (Reality/TLS, tcp). Other proxy
-// types are listed in the profile's "skipped" field instead of
+// proxies: the full Mihomo set the link form can carry (hy2,
+// anytls, vless, vmess, trojan, ss, snell, tuic, hysteria, http,
+// socks5, direct, reject, tsubasa). Mihomo-only types without a
+// link form (ssr, wireguard, ssh, mieru) stay in the YAML for the
+// native engine and are listed in the profile's "skipped" field
+// instead of
 // silently vanishing. Groups select/url-test/fallback, rules
 // DOMAIN, IP-CIDR, DST-PORT, RULE-SET, GEOSITE, GEOIP, MATCH and
 // rule-providers with http URLs are carried over.
@@ -788,6 +792,9 @@ type clashProxyOut struct {
 	Server            string            `yaml:"server,omitempty"`
 	Port              int               `yaml:"port,omitempty"`
 	Password          string            `yaml:"password,omitempty"`
+	PSK               string            `yaml:"psk,omitempty"`
+	Version           int               `yaml:"version,omitempty"`
+	ObfsOpts          map[string]any    `yaml:"obfs-opts,omitempty"`
 	UUID              string            `yaml:"uuid,omitempty"`
 	Flow              string            `yaml:"flow,omitempty"`
 	TLS               bool              `yaml:"tls,omitempty"`
@@ -939,6 +946,17 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 		case "direct", "reject":
 			px.Server = ""
 			px.Port = 0
+		case "snell":
+			px.PSK = n.Password
+			px.Password = ""
+			px.Version = n.AlterID
+			if n.Obfs != "" {
+				px.ObfsOpts = map[string]any{"mode": n.Obfs}
+				if n.HostHeader != "" {
+					px.ObfsOpts["host"] = n.HostHeader
+				}
+				px.Obfs = ""
+			}
 		}
 		if meta, ok := prof.NodeMeta[name]; ok {
 			px.DialerProxy = meta.DialerProxy

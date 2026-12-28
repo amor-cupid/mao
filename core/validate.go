@@ -26,8 +26,8 @@ type ConfigIssue struct {
 // Checks: parse errors with line numbers, duplicate node/group
 // names and node-vs-group collisions, dangling references from
 // groups/rules/final/use/RULE-SET, invalid ports, bad filter
-// regexes, missing name/type/server. Unsupported proxy types are
-// warnings (converter skips them), not blockers.
+// regexes, missing name/type/server. Proxy types the Mihomo core
+// cannot parse are errors (startup would fail on the whole config).
 func ValidateConfig(text string) (string, error) {
 	trimmed := strings.TrimSpace(text)
 	var issues []ConfigIssue
@@ -185,11 +185,20 @@ var builtinOutbounds = map[string]bool{
 	"direct": true, "block": true,
 }
 
+// supportedProxyTypes mirrors the pinned Mihomo core's outbound
+// parser (adapter/parser.go) plus our tsubasa outbound and the
+// converter aliases. The YAML runs natively in Mihomo, so a type
+// Mihomo can dial must never warn here even when the internal
+// sing-box converter cannot represent it (snell, ssr, wireguard,
+// ssh, mieru). Keep in sync with clashProxyLink and ParseLink.
 var supportedProxyTypes = map[string]bool{
-	"hysteria2": true, "hy2": true, "anytls": true, "vless": true,
-	"vmess": true, "trojan": true, "ss": true, "shadowsocks": true,
-	"tuic": true, "tsubasa": true, "socks5": true, "http": true,
-	"direct": true, "dns": true,
+	"hysteria2": true, "hy2": true, "hysteria": true, "hy1": true,
+	"anytls": true, "vless": true, "vmess": true, "trojan": true,
+	"ss": true, "shadowsocks": true, "ssr": true, "snell": true,
+	"tuic": true, "tsubasa": true, "socks5": true, "socks": true,
+	"http": true, "https": true, "wireguard": true, "ssh": true,
+	"mieru": true, "direct": true, "dns": true, "reject": true,
+	"rematch": true,
 }
 
 func validateClashYAML(text string) []ConfigIssue {
@@ -293,9 +302,12 @@ func validateClashYAML(text string) []ConfigIssue {
 		if typ == "" {
 			errAt(item.Line, "节点 %s 缺 type", name)
 		} else if !supportedProxyTypes[typ] {
-			warnAt(item.Line, "节点 %s 类型 %s 内核不支持，导入时会被跳过", name, typ)
+			// Mihomo rejects the whole config on an unknown proxy
+			// type at startup, so this blocks saving instead of
+			// warning about a skip that never happens.
+			errAt(item.Line, "节点 %s 类型 %s 内核不支持，连接时会启动失败", name, typ)
 		}
-		if typ != "direct" && typ != "dns" {
+		if typ != "direct" && typ != "dns" && typ != "reject" && typ != "rematch" {
 			if scalar(f["server"]) == "" {
 				errAt(item.Line, "节点 %s 缺 server", name)
 			}

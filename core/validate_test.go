@@ -80,3 +80,43 @@ func TestMatchGroupFilterLookahead(t *testing.T) {
 		t.Fatal("lookahead filter mismatch")
 	}
 }
+
+func TestValidateMihomoNativeTypes(t *testing.T) {
+	yamlText := "proxies:\n" +
+		"  - {name: sn-1, type: snell, server: 192.0.2.1, port: 443, psk: fakepw, version: 4}\n" +
+		"  - {name: hy-1, type: hysteria, server: 192.0.2.2, port: 443, auth-str: fakepw}\n" +
+		"  - {name: ssr-1, type: ssr, server: 192.0.2.3, port: 443, cipher: aes-256-cfb, password: fakepw, protocol: origin, obfs: plain}\n" +
+		"  - {name: wg-1, type: wireguard, server: 192.0.2.4, port: 51820, private-key: fakekey, public-key: fakekey, ip: 10.0.0.2/32}\n" +
+		"  - {name: ssh-1, type: ssh, server: 192.0.2.5, port: 22, username: u, password: fakepw}\n" +
+		"  - {name: mi-1, type: mieru, server: 192.0.2.6, port: 443, username: u, password: fakepw}\n" +
+		"proxy-groups:\n  - {name: Proxy, type: select, proxies: [sn-1, hy-1, ssr-1, wg-1, ssh-1, mi-1]}\n" +
+		"rules:\n  - MATCH,Proxy\n"
+	for _, i := range issuesOf(t, yamlText) {
+		t.Fatalf("mihomo-native type flagged: %+v", i)
+	}
+	bad := "proxies:\n  - {name: x, type: nosuchproto, server: 192.0.2.1, port: 443}\n" +
+		"proxy-groups:\n  - {name: Proxy, type: select, proxies: [x]}\nrules:\n  - MATCH,Proxy\n"
+	if !hasError(issuesOf(t, bad), "内核不支持") {
+		t.Fatal("unknown proxy type not an error")
+	}
+}
+
+func TestSnellFallbackCompileAndRegenerate(t *testing.T) {
+	prof := `{"name":"t","mode":"rule","nodes":["snell://fakepw@192.0.2.1:443?version=4&obfs=http&obfs-host=example.com#sn-1","hysteria2://fakepw@192.0.2.2:443?sni=example.com#hy2-a"],"groups":[{"tag":"Proxy","type":"selector","outbounds":["sn-1","hy2-a"],"default":"sn-1"}],"dns":{"fake_ip":true},"final":"Proxy","rules":[{"domain_suffix":["example.com"],"outbound":"sn-1"}]}`
+	out, err := BuildProfile(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "sn-1") {
+		t.Fatalf("snell leaked into sing-box config:\n%s", out)
+	}
+	yamlText, err := ProfileToClashYAML(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"type: snell", "psk: fakepw", "version: 4", "obfs-opts:"} {
+		if !strings.Contains(yamlText, want) {
+			t.Fatalf("regenerated yaml missing %q:\n%s", want, yamlText)
+		}
+	}
+}

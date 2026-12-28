@@ -604,9 +604,10 @@ func (n *Node) transport() map[string]any {
 }
 
 // SupportedBySingBox reports whether compile can emit an outbound.
-// tsubasa runs its own engine instead.
+// tsubasa runs its own engine instead; snell is Mihomo-native only
+// (sing-box has no snell outbound) and compile skips it.
 func (n *Node) SupportedBySingBox() bool {
-	return n.Protocol != "tsubasa"
+	return n.Protocol != "tsubasa" && n.Protocol != "snell"
 }
 
 func decodeBase64Loose(s string) (string, error) {
