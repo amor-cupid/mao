@@ -16,7 +16,7 @@ import (
 // proxies: hysteria2, anytls, vless (Reality/TLS, tcp). Other proxy
 // types are listed in the profile's "skipped" field instead of
 // silently vanishing. Groups select/url-test/fallback, rules
-// DOMAIN*/IP-CIDR/DST-PORT/RULE-SET/GEOSITE/GEOIP/MATCH and
+// DOMAIN, IP-CIDR, DST-PORT, RULE-SET, GEOSITE, GEOIP, MATCH and
 // rule-providers with http URLs are carried over.
 func ConvertClashYAML(text string) (string, error) {
 	var doc map[string]any
