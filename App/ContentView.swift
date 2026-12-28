@@ -444,7 +444,10 @@ private struct GroupsView: View {
   }
 }
 
-/// Latency badge from the clash API delay test.
+/// Latency badge from the clash API delay test. @MainActor because
+/// TunnelModel is main-actor-isolated; a free function is nonisolated
+/// by default and cannot read its @Published properties.
+@MainActor
 private func delayLabel(_ model: TunnelModel, tag: String) -> some View {
   Group {
     if model.testingTags.contains(tag) {
