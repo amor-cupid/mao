@@ -302,6 +302,16 @@ extension ProfileEntry {
 }
 
 @MainActor
+/// What a delay test on a tag actually dials: a node, or a group
+/// resolved recursively to its current/first node.
+private enum DelayTarget {
+  case node(tag: String, node: NodeItem)
+  case direct
+  case block
+  case emptyGroup(String)
+  case unknown
+}
+
 final class TunnelModel: ObservableObject {
   @Published var profiles: [ProfileEntry] = []
   @Published var currentProfileID = ""
@@ -689,6 +699,7 @@ final class TunnelModel: ObservableObject {
     if (profile?.nodes ?? []).isEmpty, nodes.contains(where: \.isSingBox) {
       regenerateProfile()
     }
+    repairOrphanNodes()
     Task { await fetchProviders() }
     startProviderSchedule()
     let all = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
@@ -730,26 +741,26 @@ final class TunnelModel: ObservableObject {
     guard let data = json.data(using: .utf8),
       let parsed = try? JSONDecoder().decode([NodeItem].self, from: data)
     else { error = "链接解析失败"; return }
-    var singBoxChanged = false
+    var added = false
     for node in parsed where !nodes.contains(node) {
       nodes.append(node)
-      if node.isSingBox { singBoxChanged = true }
+      added = true
     }
     if selected == nil { selected = nodes.first }
     persist()
-    // Only rebuild for sing-box changes, so adding a tsubasa node
-    // does not clobber an imported/hand-edited profile.
-    if singBoxChanged { regenerateProfile() }
+    // Merge into the profile (imported groups/rules survive) and
+    // join main groups, tsubasa included: it is a sing-box socks
+    // outbound now, not a separate engine.
+    if added { regenerateProfile() }
     error = nil
   }
 
   func delete(at offsets: IndexSet) {
-    let singBoxChanged = offsets.contains { nodes[$0].isSingBox }
     let removed = Set(offsets.map { nodes[$0].raw })
     nodes.remove(atOffsets: offsets)
     if let selected, !nodes.contains(selected) { self.selected = nodes.first }
     persist(allowEmpty: true)
-    if singBoxChanged { regenerateProfile(excluding: removed) }
+    if !removed.isEmpty { regenerateProfile(excluding: removed) }
   }
 
   func select(_ node: NodeItem) {
@@ -773,6 +784,21 @@ final class TunnelModel: ObservableObject {
       let parsed = try? JSONDecoder().decode([NodeItem].self, from: data)
     else { return [] }
     return parsed
+  }
+
+  /// Parse links one by one so result order always matches the
+  /// link list (a bad link must not shift tag assignment).
+  private func parsedNodes(_ links: [String]) -> [NodeItem] {
+    links.map { link in
+      var parseError: NSError?
+      let json = CoreParseLinks(link, &parseError)
+      if parseError == nil, let data = json.data(using: .utf8),
+        let parsed = try? JSONDecoder().decode([NodeItem].self, from: data),
+        let node = parsed.first
+      { return node }
+      return NodeItem(
+        protocolName: "", name: "", server: "", port: 0, raw: link)
+    }
   }
 
   /// Outbound tag per profile node, same order as profileNodes.
@@ -936,9 +962,134 @@ final class TunnelModel: ObservableObject {
     UserDefaults.standard.set(on, forKey: "net.switch.break")
   }
 
+
+  // MARK: 节点进组 / 测速目标解析
+
+  private func regexMatches(_ pattern: String?, _ text: String) -> Bool {
+    guard let pattern, !pattern.isEmpty,
+      let re = try? NSRegularExpression(pattern: pattern)
+    else { return false }
+    return re.firstMatch(
+      in: text, range: NSRange(text.startIndex..., in: text)) != nil
+  }
+
+  /// Groups a self/manual node must be visible and selectable in:
+  /// the main selector (PROXY/Proxy, any case), Global and other
+  /// include-all groups, and filter groups whose regex matches the
+  /// node name (region/auto groups). Explicit service groups
+  /// (YouTube, Gemini, ...) are left alone; the user picks there.
+  private func isMainGroup(_ group: [String: Any], nodeName: String) -> Bool {
+    let tag = group["tag"] as? String ?? ""
+    if tag.lowercased() == "proxy" || tag == "Global" { return true }
+    if group["include_all"] as? Bool == true {
+      let filter = group["filter"] as? String
+      let exclude = group["exclude_filter"] as? String
+      if regexMatches(exclude, nodeName) { return false }
+      return filter == nil || filter!.isEmpty
+        || regexMatches(filter, nodeName)
+    }
+    return false
+  }
+
+  /// Insert a node tag into every main group in the document
+  /// (before the direct/block tail), creating Proxy if none.
+  /// Returns true when the document changed.
+  @discardableResult
+  private func joinMainGroups(
+    _ doc: inout [String: Any], tag: String, nodeName: String
+  ) -> Bool {
+    var groups = doc["groups"] as? [[String: Any]] ?? []
+    var changed = false
+    var joinedMain = false
+    for i in groups.indices where isMainGroup(groups[i], nodeName: nodeName) {
+      joinedMain = true
+      var members = groups[i]["outbounds"] as? [String] ?? []
+      if !members.contains(tag) {
+        let tail = members.firstIndex { $0 == "direct" || $0 == "block" }
+        members.insert(tag, at: tail ?? members.endIndex)
+        groups[i]["outbounds"] = members
+        changed = true
+      }
+    }
+    if !joinedMain {
+      groups.insert(
+        ["tag": "Proxy", "type": "selector",
+         "outbounds": [tag, "direct"], "default": tag], at: 0)
+      changed = true
+    }
+    if changed { doc["groups"] = groups }
+    return changed
+  }
+
+  /// Self/manual nodes added before this fix (or via paths that
+  /// only merged the node list) can sit in the profile without
+  /// being in any group: invisible and unselectable in PROXY.
+  /// Join every orphan node into the main groups once.
+  func repairOrphanNodes() {
+    let groups = profile?.groups ?? []
+    guard !groups.isEmpty else { return }
+    let memberTags = Set(groups.flatMap(\.outbounds))
+    let tags = profileNodeTags
+    let orphans = zip(tags, profileNodes).filter {
+      !memberTags.contains($0.0)
+    }
+    guard !orphans.isEmpty else { return }
+    mutateProfile { doc in
+      for (tag, node) in orphans {
+        joinMainGroups(&doc, tag: tag, nodeName: node.name)
+      }
+    }
+  }
+
+  /// Resolve a delay-test tag to the node it dials. Group members
+  /// in PROXY are often groups themselves (Global, 德国节点,
+  /// tsubasa, ...); testing the group name as a node failed with
+  /// 找不到节点. Follow default, then members in order, then
+  /// include-all/filter expansion, with a visited set for cycles.
+  private func resolveDelayTarget(
+    tag: String, visited: Set<String> = []
+  ) -> DelayTarget {
+    if tag == "direct" || tag == "DIRECT" { return .direct }
+    if tag == "block" || tag == "REJECT" { return .block }
+    if let idx = profileNodeTags.firstIndex(of: tag) {
+      return .node(tag: tag, node: profileNodes[idx])
+    }
+    if let node = nodes.first(where: { $0.name == tag }) {
+      return .node(tag: tag, node: node)
+    }
+    guard let group = (profile?.groups ?? []).first(where: { $0.tag == tag }),
+      !visited.contains(tag)
+    else { return .unknown }
+    var seen = visited
+    seen.insert(tag)
+    var candidates: [String] = []
+    if let def = group.default { candidates.append(def) }
+    candidates.append(contentsOf: group.outbounds)
+    if group.includeAll == true || candidates.isEmpty {
+      for (nodeTag, node) in zip(profileNodeTags, profileNodes) {
+        if regexMatches(group.excludeFilter, node.name) { continue }
+        if let filter = group.filter, !filter.isEmpty,
+          !regexMatches(filter, node.name) { continue }
+        candidates.append(nodeTag)
+      }
+    }
+    var tried = Set<String>()
+    for candidate in candidates where !tried.contains(candidate) {
+      tried.insert(candidate)
+      let resolved = resolveDelayTarget(tag: candidate, visited: seen)
+      switch resolved {
+      case .node, .direct:
+        return resolved
+      default:
+        continue
+      }
+    }
+    return .emptyGroup(tag)
+  }
+
   /// Test every sing-box node with the configured concurrency.
   func testAllDelays() {
-    let tags = profileNodes.filter { $0.isSingBox }.map(\.name)
+    let tags = profileNodeTags
     let limit = delayConcurrency
     Task {
       var index = 0
@@ -959,10 +1110,37 @@ final class TunnelModel: ObservableObject {
 
   func testDelay(tag: String) {
     guard !testingTags.contains(tag) else { return }
+    // Group members are often groups (Global, region groups,
+    // tsubasa, AnyTLS): resolve to the actual node first, or the
+    // test fails with 找不到节点 <group>.
+    let resolvedTag: String
+    let node: NodeItem?
+    switch resolveDelayTarget(tag: tag) {
+    case .node(let nodeTag, let found):
+      resolvedTag = nodeTag
+      node = found
+    case .direct:
+      resolvedTag = "direct"
+      node = nil
+    case .block:
+      delayStatus = "测速: \(tag) 是拦截，无需测速"
+      return
+    case .emptyGroup(let groupTag):
+      delays[tag] = -1
+      delayStatus = "测速失败: \(groupTag) 组内暂无节点，先拉取机场订阅或检查成员"
+      error = delayStatus
+      return
+    case .unknown:
+      delays[tag] = -1
+      delayStatus = "测速失败: 找不到节点或策略组 \(tag)"
+      error = delayStatus
+      return
+    }
+    let label = resolvedTag == tag ? tag : "\(tag) → \(resolvedTag)"
     // Unconnected (or tsubasa engine): direct TCP handshake to
     // the node itself, so 测速 still answers instead of nothing.
     guard connected, useSingBoxEngine else {
-      directTCPDelay(tag: tag)
+      directTCPDelay(tag: tag, resolvedTag: resolvedTag, node: node, label: label)
       return
     }
     guard let session = manager?.connection as? NETunnelProviderSession
@@ -971,22 +1149,21 @@ final class TunnelModel: ObservableObject {
       error = delayStatus
       return
     }
-    var testURL =
-      profile?.node_meta?[tag]?.delay_test_url ?? "https://www.gstatic.com/generate_204"
-    if delayMethod == "tcp",
-      let node = profileNodes.first(where: { $0.name == tag }),
-      node.port > 0
-    {
+    var testURL = profile?.node_meta?[resolvedTag]?.delay_test_url
+      ?? profile?.node_meta?[tag]?.delay_test_url
+      ?? "https://www.gstatic.com/generate_204"
+    if delayMethod == "tcp", let node, node.port > 0 {
       testURL = "tcp://\(node.server):\(node.port)"
     }
     guard
-      let data = try? JSONEncoder().encode(TunnelRequest(op: "delay", tag: tag, url: testURL))
+      let data = try? JSONEncoder().encode(
+        TunnelRequest(op: "delay", tag: resolvedTag, url: testURL))
     else {
       delayStatus = "测速失败: 请求编码错误"
       return
     }
     testingTags.insert(tag)
-    delayStatus = "测速中: \(tag)…"
+    delayStatus = "测速中: \(label)…"
     // Reply may never come (extension busy/dead): time out
     // visibly instead of spinning forever.
     Task { @MainActor in
@@ -994,7 +1171,7 @@ final class TunnelModel: ObservableObject {
       if testingTags.contains(tag) {
         testingTags.remove(tag)
         delays[tag] = -1
-        delayStatus = "测速超时: \(tag)（8秒无回复）"
+        delayStatus = "测速超时: \(label)（8秒无回复）"
       }
     }
     do {
@@ -1006,7 +1183,8 @@ final class TunnelModel: ObservableObject {
             text.hasPrefix("engine:")
           {
             self.delayStatus = "当前是 tsubasa 模式，改直连测速"
-            self.directTCPDelay(tag: tag)
+            self.directTCPDelay(
+              tag: tag, resolvedTag: resolvedTag, node: node, label: label)
             return
           }
           if let reply,
@@ -1014,11 +1192,12 @@ final class TunnelModel: ObservableObject {
             let delay = (doc["delay"] as? NSNumber)?.intValue
           {
             self.delays[tag] = delay
+            self.delays[resolvedTag] = delay
             self.delayStatus = delay < 0
-              ? "测速超时: \(tag)" : "测速完成: \(tag) \(delay) ms"
+              ? "测速超时: \(label)" : "测速完成: \(label) \(delay) ms"
           } else {
             self.delays[tag] = -1
-            self.delayStatus = "测速失败: \(tag) 无回复"
+            self.delayStatus = "测速失败: \(label) 无回复"
           }
         }
       }
@@ -1032,21 +1211,26 @@ final class TunnelModel: ObservableObject {
 
   /// TCP handshake timing straight from the app; works before
   /// connecting. UDP-only nodes (tsubasa/hy2/tuic) may refuse
-  /// TCP, which is reported as such, not as node-down.
-  private func directTCPDelay(tag: String) {
-    guard let node = profileNodes.first(where: { $0.name == tag })
-      ?? nodes.first(where: { $0.name == tag }), node.port > 0,
-      let port = NWEndpoint.Port(rawValue: UInt16(node.port))
+  /// TCP, which is reported as such, not as node-down. A nil node
+  /// means direct: handshake to the test host itself.
+  private func directTCPDelay(
+    tag: String, resolvedTag: String, node: NodeItem?, label: String
+  ) {
+    let host = node?.server ?? "www.gstatic.com"
+    let portNumber = node?.port ?? 443
+    guard portNumber > 0, portNumber <= 65535,
+      let port = NWEndpoint.Port(rawValue: UInt16(portNumber))
     else {
-      delayStatus = "测速失败: 找不到节点 \(tag)"
+      delays[tag] = -1
+      delayStatus = "测速失败: \(label) 端口无效"
       error = delayStatus
       return
     }
     testingTags.insert(tag)
-    delayStatus = "直连测速中: \(tag)…"
+    delayStatus = "直连测速中: \(label)…"
     let start = Date()
     let conn = NWConnection(
-      host: NWEndpoint.Host(node.server), port: port, using: .tcp)
+      host: NWEndpoint.Host(host), port: port, using: .tcp)
     let done = DoneFlag()
     conn.stateUpdateHandler = { [weak self] state in
       let finish: (Int, String) -> Void = { delay, note in
@@ -1056,15 +1240,16 @@ final class TunnelModel: ObservableObject {
           guard let self else { return }
           self.testingTags.remove(tag)
           self.delays[tag] = delay
+          self.delays[resolvedTag] = delay
           self.delayStatus = note
         }
       }
       switch state {
       case .ready:
         let ms = Int(Date().timeIntervalSince(start) * 1000)
-        finish(ms, "直连测速: \(tag) \(ms) ms（TCP 握手）")
+        finish(ms, "直连测速: \(label) \(ms) ms（TCP 握手）")
       case .failed, .cancelled:
-        finish(-1, "直连测速失败: \(tag)（UDP 节点 TCP 不通属正常，连接后测）")
+        finish(-1, "直连测速失败: \(label)（UDP 节点 TCP 不通属正常，连接后测）")
       default:
         break
       }
@@ -1076,7 +1261,7 @@ final class TunnelModel: ObservableObject {
         conn.cancel()
         testingTags.remove(tag)
         delays[tag] = -1
-        delayStatus = "直连测速超时: \(tag)（5秒）"
+        delayStatus = "直连测速超时: \(label)（5秒）"
       }
     }
   }
@@ -1105,6 +1290,22 @@ final class TunnelModel: ObservableObject {
           merged.append(link)
         }
         doc["nodes"] = merged
+        // Manual/self nodes must be visible and selectable in
+        // PROXY/Global/auto groups, not just present in the node
+        // list (真机: 自选节点没放策略组).
+        let manualSet = Set(manualLinks)
+        var seenTags: Set<String> = ["direct", "block"]
+        for (link, node) in zip(merged, parsedNodes(merged)) {
+          var tag = node.name.trimmingCharacters(in: .whitespaces)
+          if tag.isEmpty { tag = "node" }
+          let baseTag = tag
+          var i = 2
+          while seenTags.contains(tag) { tag = "\(baseTag)-\(i)"; i += 1 }
+          seenTags.insert(tag)
+          if manualSet.contains(link) {
+            joinMainGroups(&doc, tag: tag, nodeName: node.name)
+          }
+        }
         if let out = try? JSONSerialization.data(
           withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]),
           let text = String(data: out, encoding: .utf8)
@@ -1484,24 +1685,25 @@ final class TunnelModel: ObservableObject {
       var links = doc["nodes"] as? [String] ?? []
       if !links.contains(link) { links.append(link) }
       doc["nodes"] = links
-      var groups = doc["groups"] as? [[String: Any]] ?? []
-      if groups.isEmpty {
-        groups = [[
-          "tag": "Proxy", "type": "selector",
-          "outbounds": [node.name, "direct"], "default": node.name,
-        ]]
-      } else {
-        for i in groups.indices where (groups[i]["tag"] as? String) == "Proxy" {
-          var members = groups[i]["outbounds"] as? [String] ?? []
-          if !members.contains(node.name) { members.append(node.name) }
-          groups[i]["outbounds"] = members
+      // Tag follows the core dedupe rule over the final node list.
+      var seenTags: Set<String> = ["direct", "block"]
+      var tag = node.name
+      for (existing, parsed) in zip(links, parsedNodes(links)) {
+        var candidate = parsed.name.trimmingCharacters(in: .whitespaces)
+        if candidate.isEmpty { candidate = "node" }
+        let baseTag = candidate
+        var i = 2
+        while seenTags.contains(candidate) {
+          candidate = "\(baseTag)-\(i)"; i += 1
         }
+        seenTags.insert(candidate)
+        if existing == link { tag = candidate }
       }
-      doc["groups"] = groups
+      joinMainGroups(&doc, tag: tag, nodeName: node.name)
       let cleanMeta = meta.filter { !$0.value.isEmpty }
       if !cleanMeta.isEmpty {
         var allMeta = doc["node_meta"] as? [String: [String: String]] ?? [:]
-        allMeta[node.name] = cleanMeta
+        allMeta[tag] = cleanMeta
         doc["node_meta"] = allMeta
       }
     }

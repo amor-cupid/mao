@@ -203,7 +203,6 @@ private struct HomeView: View {
       }
       ModuleButtons {
         ModuleLink("代理服务器") { ProxyListView(model: model) }
-        ModuleLink("应用分流") { ServiceSplitView(model: model) }
         ModuleLink("代理规则") { RulesListView(model: model) }
       }
     }
