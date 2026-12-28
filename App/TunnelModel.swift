@@ -2224,13 +2224,15 @@ final class TunnelModel: ObservableObject {
         addLinks(body)
         message = error ?? "节点已合并"
       }
-      if let i = FeatureStore.shared.resources.firstIndex(where: { $0.id == item.id }) {
-        FeatureStore.shared.resources[i].updatedAt =
-          ISO8601DateFormatter().string(from: Date())
-        FeatureStore.shared.resources[i].traffic = traffic
-        FeatureStore.shared.resources[i].nodeCount =
-          nodes.count + profileNodes.count
-        FeatureStore.shared.save()
+      let nodeTotal = nodes.count + profileNodes.count
+      await MainActor.run {
+        if let i = FeatureStore.shared.resources.firstIndex(where: { $0.id == item.id }) {
+          FeatureStore.shared.resources[i].updatedAt =
+            ISO8601DateFormatter().string(from: Date())
+          FeatureStore.shared.resources[i].traffic = traffic
+          FeatureStore.shared.resources[i].nodeCount = nodeTotal
+          FeatureStore.shared.save()
+        }
       }
       return message
     } catch {
@@ -2404,7 +2406,7 @@ final class TunnelModel: ObservableObject {
       ensureProfile()
       if (profile?.nodes ?? []).isEmpty { regenerateProfile() }
       var effectiveProfile = profileText
-      let overridesJSON = FeatureStore.shared.enabledOverridesJSON
+      let overridesJSON = await FeatureStore.shared.enabledOverridesJSON
       if overridesJSON != "[]" {
         var oErr: NSError?
         let merged = CoreApplyOverrides(profileText, overridesJSON, &oErr)
@@ -2413,7 +2415,7 @@ final class TunnelModel: ObservableObject {
       // 临时规则: live temp rules go to the very front so they
       // win over profile rules; expired ones are pruned by the
       // store and never reach the config.
-      let tempRules = FeatureStore.shared.activeTempRules
+      let tempRules = await FeatureStore.shared.activeTempRules
       if !tempRules.isEmpty,
         let data = effectiveProfile.data(using: .utf8),
         var doc = (try? JSONSerialization.jsonObject(with: data))
