@@ -4,6 +4,44 @@ import Network
 import NetworkExtension
 import os
 
+// Darwin sys/kern_control.h structs, defined locally: Swift does not
+// import ctl_info/sockaddr_ctl (Codemagic 2026-12-28: cannot find in
+// scope). sing-box-for-apple gets getTunnelFileDescriptor from its
+// Libbox, so it never spells these out. Layouts must match the kernel:
+// ctl_info = u_int32 ctl_id + char ctl_name[96] (100 bytes);
+// sockaddr_ctl = u_char sc_len, u_char sc_family, u_int16_t ss_sysaddr,
+// u_int32_t sc_id, u_int32_t sc_unit, u_int32_t sc_reserved[5] (32).
+private struct CtlInfo {
+  var ctl_id: UInt32 = 0
+  var ctl_name: (CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar) =
+    (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+private struct SockaddrCtl {
+  var sc_len: UInt8 = 0
+  var sc_family: UInt8 = 0
+  var ss_sysaddr: UInt16 = 0
+  var sc_id: UInt32 = 0
+  var sc_unit: UInt32 = 0
+  var sc_reserved: (UInt32, UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0, 0)
+}
+
 /// Minimal libbox PlatformInterface + CommandServerHandler for the
 /// sing-box engine, modelled on sing-box-for-apple's
 /// ExtensionPlatformInterface (837 lines there; most of it is features
@@ -132,7 +170,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
       return num.int32Value
     }
     onLog?("tun fd: KVC empty, scanning fds")
-    var info = ctl_info()
+    var info = CtlInfo()
     "com.apple.net.utun_control".withCString { src in
       withUnsafeMutablePointer(to: &info.ctl_name) { dst in
         dst.withMemoryRebound(to: CChar.self, capacity: 96) {
@@ -141,8 +179,8 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
       }
     }
     for fd in Int32(0)...Int32(1024) {
-      var addr = sockaddr_ctl()
-      var len = socklen_t(MemoryLayout<sockaddr_ctl>.size)
+      var addr = SockaddrCtl()
+      var len = socklen_t(MemoryLayout<SockaddrCtl>.size)
       let rc = withUnsafeMutablePointer(to: &addr) { ptr in
         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
           getpeername(fd, $0, &len)
