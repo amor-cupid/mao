@@ -1,13 +1,13 @@
 package core
 
 import (
-"encoding/json"
-"strings"
-"testing"
+	"encoding/json"
+	"strings"
+	"testing"
 )
 
 func TestPrepareMihomoKeepsTsubasaType(t *testing.T) {
-yamlText := `
+	yamlText := `
 mixed-port: 7890
 secret: hunter2
 proxies:
@@ -19,30 +19,61 @@ proxy-groups:
 rules:
   - MATCH,PROXY
 `
-out, err := PrepareMihomo(yamlText, 42)
-if err != nil {
-t.Fatal(err)
+	out, err := PrepareMihomo(yamlText, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var made map[string]string
+	if err := json.Unmarshal([]byte(out), &made); err != nil {
+		t.Fatal(err)
+	}
+	y := made["yaml"]
+	for _, want := range []string{"type: tsubasa", "file-descriptor: 42",
+		"external-controller: 127.0.0.1:9090", "stack: gvisor",
+		"store-selected: false"} {
+		if !strings.Contains(y, want) {
+			t.Errorf("prepared yaml missing %q\n%s", want, y)
+		}
+	}
+	if strings.Contains(y, "hunter2") {
+		t.Error("secret must be stripped for the local clash API")
+	}
+	var links map[string]string
+	if err := json.Unmarshal([]byte(made["tsubasa"]), &links); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(links["tsu-1"], "socks-listen") {
+		t.Errorf("tsubasa toml not collected: %v", links)
+	}
 }
-var made map[string]string
-if err := json.Unmarshal([]byte(out), &made); err != nil {
-t.Fatal(err)
-}
-y := made["yaml"]
-for _, want := range []string{"type: tsubasa", "file-descriptor: 42",
-"external-controller: 127.0.0.1:9090", "stack: gvisor",
-"store-selected: false"} {
-if !strings.Contains(y, want) {
-t.Errorf("prepared yaml missing %q\n%s", want, y)
-}
-}
-if strings.Contains(y, "hunter2") {
-t.Error("secret must be stripped for the local clash API")
-}
-var links map[string]string
-if err := json.Unmarshal([]byte(made["tsubasa"]), &links); err != nil {
-t.Fatal(err)
-}
-if !strings.Contains(links["tsu-1"], "socks-listen") {
-t.Errorf("tsubasa toml not collected: %v", links)
-}
+
+func TestPrepareMihomoProviderUAAndSnell(t *testing.T) {
+	yamlText := `
+proxies:
+  - {name: sn-1, type: snell, server: 192.0.2.3, port: 443, psk: abc, version: 4, udp: true}
+proxy-providers:
+  Airport1:
+    type: http
+    url: "https://example.com/sub?token=x"
+    path: ./providers/airport1.yaml
+    proxy: DIRECT
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [sn-1], use: [Airport1]}
+rules:
+  - MATCH,PROXY
+`
+	out, err := PrepareMihomo(yamlText, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var made map[string]string
+	if err := json.Unmarshal([]byte(out), &made); err != nil {
+		t.Fatal(err)
+	}
+	y := made["yaml"]
+	for _, want := range []string{"type: snell", "User-Agent", "clash-verge"} {
+		if !strings.Contains(y, want) {
+			t.Errorf("prepared yaml missing %q\n%s", want, y)
+		}
+	}
 }

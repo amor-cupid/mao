@@ -169,6 +169,20 @@ func ParseLink(link string) (*Node, error) {
 		}
 		n.Path = q.Get("path")
 		n.HostHeader = q.Get("host")
+	case "snell":
+		// Mihomo-native (sing-box has no snell outbound); the
+		// link form keeps the node visible/selectable offline,
+		// the kernel dials it from the YAML declaration.
+		n.Protocol = "snell"
+		if u.User != nil {
+			n.Password = u.User.Username()
+		}
+		if n.Port == 0 {
+			n.Port = 443
+		}
+		n.Obfs = q.Get("obfs")
+		n.HostHeader = q.Get("obfs-host")
+		n.AlterID, _ = strconv.Atoi(q.Get("version"))
 	case "direct", "reject":
 		n.Protocol = strings.ToLower(u.Scheme)
 		n.Port = 0

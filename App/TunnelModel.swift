@@ -393,6 +393,16 @@ final class TunnelModel: ObservableObject {
   /// Last delay-test outcome, shown on group/proxy pages so a
   /// tap always has visible feedback.
   @Published var delayStatus = ""
+  /// Live kernel proxies/groups from clash API /proxies, keyed
+  /// by name. Under Mihomo this is the only place airport
+  /// (proxy-provider) members exist: the kernel fetches the
+  /// provider itself, the app profile only has group `use`.
+  struct LiveProxy {
+    var type: String
+    var now: String?
+    var all: [String]
+  }
+  @Published var liveProxies: [String: LiveProxy] = [:]
   private var lastStatsAt: Date?
 
   private var manager: NETunnelProviderManager?
@@ -745,6 +755,34 @@ final class TunnelModel: ObservableObject {
     if connected != wasConnected {
       FeatureStore.shared.recordEvent(
         connected ? "隧道已连接 \(selected?.name ?? "")" : "隧道已断开")
+      if connected {
+        Task { @MainActor in
+          // Providers fetch async in-kernel; poll a few times
+          // so airport members appear without reopening the page.
+          for delay in [1, 4, 10, 25] {
+            try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+            await self.fetchLiveProxies()
+            if delay == 4 {
+              // Apply saved selector defaults: Mihomo select
+              // groups start at their first member, the saved
+              // manual choice must win after reconnect.
+              for group in self.profile?.groups ?? []
+              where group.type == "selector" {
+                if let def = group.default,
+                  self.liveProxies[group.tag]?.now != def,
+                  self.groupMembers(group).contains(def)
+                {
+                  await self.applyLiveSelection(
+                    groupTag: group.tag, member: def)
+                }
+              }
+              await self.fetchLiveProxies()
+            }
+          }
+        }
+      } else {
+        liveProxies = [:]
+      }
     }
     // While start() is polling, the system status lags (still
     // disconnected right after startVPNTunnel); do not let a
@@ -897,6 +935,116 @@ final class TunnelModel: ObservableObject {
     }
   }
 
+  /// Pull /proxies from the extension (app must not call
+  /// 127.0.0.1:9090 itself, its traffic enters the tunnel).
+  func fetchLiveProxies() async {
+    guard connected,
+      let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "proxies"))
+    else { return }
+    let reply: Data? = await withCheckedContinuation { cont in
+      do {
+        try session.sendProviderMessage(data) { cont.resume(returning: $0) }
+      } catch {
+        cont.resume(returning: nil)
+      }
+    }
+    guard let reply,
+      let doc = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
+      let proxies = doc["proxies"] as? [String: Any]
+    else { return }
+    var parsed: [String: LiveProxy] = [:]
+    for (name, value) in proxies {
+      guard let entry = value as? [String: Any] else { continue }
+      parsed[name] = LiveProxy(
+        type: entry["type"] as? String ?? "",
+        now: entry["now"] as? String,
+        all: entry["all"] as? [String] ?? [])
+      if let history = entry["history"] as? [[String: Any]],
+        let delay = (history.last?["delay"] as? NSNumber)?.intValue,
+        delay > 0, delays[name] == nil
+      {
+        delays[name] = delay
+      }
+    }
+    if !parsed.isEmpty { liveProxies = parsed }
+  }
+
+  /// Members to show for a group: live kernel list first
+  /// (includes airport provider nodes, include-all and filter
+  /// expansion), else profile outbounds expanded with profile
+  /// nodes for use/include-all/filter groups.
+  func groupMembers(_ group: ProfileDoc.Group) -> [String] {
+    if let live = liveProxies[group.tag], !live.all.isEmpty {
+      return live.all
+    }
+    var members = group.outbounds
+    let expands = group.includeAll == true || !(group.use ?? []).isEmpty
+      || !(group.filter ?? "").isEmpty
+    if expands {
+      for (tag, node) in zip(profileNodeTags, profileNodes)
+      where !members.contains(tag) {
+        if regexMatches(group.excludeFilter, node.name) { continue }
+        if let filter = group.filter, !filter.isEmpty,
+          !regexMatches(filter, node.name) { continue }
+        members.append(tag)
+      }
+    }
+    return members
+  }
+
+  /// Currently selected member: live `now` wins over the
+  /// saved profile default.
+  func groupCurrent(_ group: ProfileDoc.Group) -> String? {
+    liveProxies[group.tag]?.now ?? group.default
+      ?? groupMembers(group).first
+  }
+
+  /// Protocol label for a member card (TROJAN / VLESS / ...),
+  /// Stash-style small caps under the name.
+  func memberTypeLabel(_ member: String) -> String {
+    if member == "DIRECT" || member == "direct" { return "DIRECT" }
+    if member == "REJECT" || member == "block" { return "REJECT" }
+    if let live = liveProxies[member], !live.type.isEmpty {
+      switch live.type {
+      case "Selector", "URLTest", "Fallback", "LoadBalance", "Relay":
+        return "策略组"
+      default:
+        return live.type.uppercased()
+      }
+    }
+    if let idx = profileNodeTags.firstIndex(of: member) {
+      return profileNodes[idx].protocolName.uppercased()
+    }
+    if (profile?.groups ?? []).contains(where: { $0.tag == member }) {
+      return "策略组"
+    }
+    // Offline (kernel not running): type from the YAML text
+    // itself, so Snell and other Mihomo-only nodes still label
+    // correctly before connecting.
+    if let type = yamlProxyType(member) { return type.uppercased() }
+    return "节点"
+  }
+
+  /// name -> type for proxies declared in the YAML text
+  /// (flow style `- {name: x, type: snell, ...}` and block
+  /// style), for offline member labels.
+  private func yamlProxyType(_ member: String) -> String? {
+    for line in yamlText.split(separator: "\n") {
+      let text = String(line)
+      guard text.contains("name: \(member)") || text.contains("name:\(member)"),
+        text.contains("type:") else { continue }
+      if let range = text.range(of: "type:") {
+        let rest = text[range.upperBound...]
+          .trimmingCharacters(in: .whitespaces)
+        let type = rest.split(whereSeparator: { ",} ".contains($0) })
+          .first.map(String.init) ?? ""
+        if !type.isEmpty { return type }
+      }
+    }
+    return nil
+  }
+
   /// Tap a group member (selector only; urltest picks by itself).
   /// Saves the choice as the group's default in the profile so it
   /// survives reconnect, switches the live selector through the
@@ -923,8 +1071,13 @@ final class TunnelModel: ObservableObject {
     {
       requestTsubasaProxy(tag: nodeTag)
     }
+    if var live = liveProxies[groupTag] {
+      live.now = member
+      liveProxies[groupTag] = live
+    }
     Task {
       await applyLiveSelection(groupTag: groupTag, member: member)
+      await fetchLiveProxies()
       if switchBreaksConnections, connected {
         await closeAllConnections()
       }
@@ -1125,7 +1278,10 @@ final class TunnelModel: ObservableObject {
 
   /// Test every sing-box node with the configured concurrency.
   func testAllDelays() {
-    let tags = profileNodeTags
+    testDelays(tags: profileNodeTags)
+  }
+
+  func testDelays(tags: [String]) {
     let limit = delayConcurrency
     Task {
       var index = 0
@@ -1167,15 +1323,25 @@ final class TunnelModel: ObservableObject {
       error = delayStatus
       return
     case .unknown:
-      delays[tag] = -1
-      delayStatus = "测速失败: 找不到节点或策略组 \(tag)"
-      error = delayStatus
-      return
+      // Airport provider nodes exist only in the kernel; test
+      // them by name through the clash API when connected.
+      if connected, liveProxies[tag] != nil {
+        resolvedTag = tag
+        node = nil
+      } else {
+        delays[tag] = -1
+        delayStatus = "测速失败: 找不到节点或策略组 \(tag)"
+        error = delayStatus
+        return
+      }
     }
     let label = resolvedTag == tag ? tag : "\(tag) → \(resolvedTag)"
     // Unconnected (or tsubasa engine): direct TCP handshake to
     // the node itself, so 测速 still answers instead of nothing.
-    guard connected, useSingBoxEngine else {
+    guard connected,
+      useSingBoxEngine || connectedEngine == "mihomo"
+        || liveProxies[resolvedTag] != nil
+    else {
       directTCPDelay(tag: tag, resolvedTag: resolvedTag, node: node, label: label)
       return
     }
@@ -1435,7 +1601,10 @@ final class TunnelModel: ObservableObject {
     let converted = CoreConvertClashYAML(trimmed, &err)
     if let err { error = "Clash YAML 转换失败: \(err.localizedDescription)"; return false }
     _ = CoreBuildProfile(converted, &err)
-    if let err { error = "配置校验失败: \(err.localizedDescription)"; return false }
+    if let err, !text.contains("proxies:") {
+      error = "配置校验失败: \(err.localizedDescription)"; return false
+    }
+    err = nil
     setProfilePreservingYAML(converted, yaml: text)
     if let i = profiles.firstIndex(where: { $0.id == currentProfileID }) {
       profiles[i].text = yamlText
@@ -1447,6 +1616,7 @@ final class TunnelModel: ObservableObject {
 
   func setMode(_ mode: String) {
     mutateProfile { $0["mode"] = mode }
+    patchYAML(["mode": mode])
     FeatureStore.shared.recordEvent("出站模式切换为 \(mode)")
   }
   /// Node/group global mode sends everything through.
@@ -1461,6 +1631,7 @@ final class TunnelModel: ObservableObject {
       doc["mode"] = "global"
       doc["global_outbound"] = tag
     }
+    patchYAML(["mode": "global"])
     FeatureStore.shared.recordEvent("全局代理节点切换为 \(tag)")
     if connected {
       stop()
@@ -1495,6 +1666,31 @@ final class TunnelModel: ObservableObject {
       change(&dns)
       doc["dns"] = dns
     }
+    // Mirror into the user YAML dns section (clash field names).
+    guard let data = profileText.data(using: .utf8),
+      let doc = (try? JSONSerialization.jsonObject(with: data))
+        as? [String: Any],
+      let dns = doc["dns"] as? [String: Any]
+    else { return }
+    var clashDNS: [String: Any] = ["enable": true]
+    if let v = dns["enhanced_mode"] { clashDNS["enhanced-mode"] = v }
+    if let v = dns["fake_ip_range"] { clashDNS["fake-ip-range"] = v }
+    if let v = dns["fake_ip_filter"] { clashDNS["fake-ip-filter"] = v }
+    if let v = dns["default_nameserver"] {
+      clashDNS["default-nameserver"] = v
+    }
+    if let v = dns["nameserver"] { clashDNS["nameserver"] = v }
+    if let v = dns["fallback"] { clashDNS["fallback"] = v }
+    if let v = dns["proxy_server_nameserver"] {
+      clashDNS["proxy-server-nameserver"] = v
+    }
+    if let v = dns["direct_nameserver"] {
+      clashDNS["direct-nameserver"] = v
+    }
+    if let v = dns["nameserver_policy"] {
+      clashDNS["nameserver-policy"] = v
+    }
+    patchYAML(["dns": clashDNS])
   }
   func setEnhancedMode(_ mode: String) {
     mutateDNS { dns in
@@ -1744,10 +1940,48 @@ final class TunnelModel: ObservableObject {
         doc["node_meta"] = allMeta
       }
     }
+    // Write the node into the user YAML as a real proxy
+    // declaration (type: tsubasa included) and join main
+    // groups there; profile-only nodes vanished from the
+    // Mihomo runtime config.
+    var proxy: [String: Any] = [
+      "name": node.name, "type": node.protocolName,
+      "server": node.server, "port": node.port,
+    ]
+    if let comps = URLComponents(string: link) {
+      let query = Dictionary(
+        uniqueKeysWithValues: (comps.queryItems ?? []).map {
+          ($0.name, $0.value ?? "")
+        })
+      if node.protocolName == "tsubasa" {
+        proxy["password"] = comps.user ?? ""
+        if let obfs = query["obfs"], !obfs.isEmpty {
+          proxy["obfs"] = obfs
+        }
+        if let sni = query["sni"], !sni.isEmpty { proxy["sni"] = sni }
+        if let ip = query["ip"], !ip.isEmpty { proxy["ip"] = ip }
+      }
+    }
+    if node.protocolName != "tsubasa" {
+      // Other protocols: keep the share link as url where the
+      // kernel cannot, so fall back to profile regen only when
+      // there is no user YAML; with user YAML the form fields
+      // are written by AddProxyView via addProxyYAML.
+      proxy["url"] = link
+    }
+    if node.protocolName == "tsubasa" {
+      patchYAML(["addProxy": proxy])
+    }
     selected = profileNodes.first { $0.raw == link } ?? node
     persist()
     error = nil
     return true
+  }
+
+  /// Visual add/edit: write a full proxy mapping into YAML
+  /// (replace same name) and join main groups.
+  func addProxyYAML(_ proxy: [String: Any]) {
+    patchYAML(["addProxy": proxy])
   }
   func deleteProfileNode(tag: String) {
     guard let idx = profileNodeTags.firstIndex(of: tag) else { return }
@@ -1771,8 +2005,54 @@ final class TunnelModel: ObservableObject {
       allMeta.removeValue(forKey: tag)
       doc["node_meta"] = allMeta
     }
+    patchYAML(["removeProxy": tag])
     if selected?.raw == raw { selected = profileNodes.first }
     persist()
+  }
+
+  /// User YAML is authoritative when it declares proxies:
+  /// structured edits patch it in place (anchors, comments,
+  /// snell/encryption/rule-providers survive) instead of
+  /// regenerating YAML from the internal profile, which
+  /// dropped every field mao does not model.
+  var yamlAuthoritative: Bool { yamlText.contains("proxies:") }
+
+  func patchYAML(_ patch: [String: Any]) {
+    guard yamlAuthoritative,
+      let data = try? JSONSerialization.data(withJSONObject: patch),
+      let json = String(data: data, encoding: .utf8)
+    else { return }
+    var err: NSError?
+    let patched = CorePatchClashYAML(yamlText, json, &err)
+    if let err {
+      error = "YAML 写入失败: \(err.localizedDescription)"
+      return
+    }
+    if !patched.isEmpty, patched != yamlText {
+      yamlText = patched
+      UserDefaults.standard.set(patched, forKey: yamlKey)
+      if let i = profiles.firstIndex(where: { $0.id == currentProfileID }) {
+        profiles[i].text = patched
+        persistProfiles()
+      }
+      writeBackup()
+    }
+  }
+
+  /// Switch a group's type: select (manual) / url-test /
+  /// fallback / load-balance / smart (degraded to url-test by
+  /// PrepareMihomo on upstream). Applies on reconnect.
+  func setGroupType(groupTag: String, type: String) {
+    mutateProfile { doc in
+      guard var groups = doc["groups"] as? [[String: Any]] else { return }
+      for i in groups.indices
+      where (groups[i]["tag"] as? String) == groupTag {
+        groups[i]["type"] = type == "select" ? "selector" : "urltest"
+      }
+      doc["groups"] = groups
+    }
+    patchYAML(["groupType": ["group": groupTag, "type": type]])
+    delayStatus = "\(groupTag) 已切换为 \(type)，重连生效"
   }
 
   func mutateProfile(_ change: (inout [String: Any]) -> Void) {
@@ -1789,7 +2069,9 @@ final class TunnelModel: ObservableObject {
     // uses: mode/DNS choices must stick even before any sing-box
     // node exists (the starter profile does not compile yet).
     // Compile validation still runs on config save and on start.
+    if yamlAuthoritative { suppressYAMLRegen = true }
     profileText = text
+    suppressYAMLRegen = false
     UserDefaults.standard.set(text, forKey: profileKey)
     writeBackup()
     error = nil
@@ -2117,7 +2399,9 @@ final class TunnelModel: ObservableObject {
     }
     var err: NSError?
     _ = CoreBuildProfile(profileJSON, &err)
-    if let err { return "配置校验失败: \(err.localizedDescription)" }
+    if let err, !text.contains("proxies:") {
+      return "配置校验失败: \(err.localizedDescription)"
+    }
     if trimmed.hasPrefix("{") {
       profileText = profileJSON
       UserDefaults.standard.set(profileText, forKey: profileKey)
@@ -2347,6 +2631,74 @@ final class TunnelModel: ObservableObject {
         upload: (conn["upload"] as? NSNumber)?.int64Value ?? 0,
         download: (conn["download"] as? NSNumber)?.int64Value ?? 0)
     }
+  }
+
+  /// Per-node traffic/speed for the long-press card preview:
+  /// sum live connections whose chain passes through the node,
+  /// sample twice 1 s apart for current speed, and keep a
+  /// persisted per-node max speed.
+  struct NodeStats {
+    var upload: Int64 = 0
+    var download: Int64 = 0
+    var connections: Int = 0
+    var speed: Int64 = 0
+    var maxSpeed: Int64 = 0
+  }
+
+  func nodeStats(member: String) async -> NodeStats {
+    func totals(_ items: [ConnItem]) -> (Int64, Int64, Int) {
+      var up: Int64 = 0
+      var down: Int64 = 0
+      var count = 0
+      for item in items where item.chains.contains(member) {
+        up += item.upload
+        down += item.download
+        count += 1
+      }
+      return (up, down, count)
+    }
+    let first = totals(await fetchConnectionItems())
+    var stats = NodeStats(
+      upload: first.0, download: first.1, connections: first.2)
+    if connected {
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      let second = totals(await fetchConnectionItems())
+      stats.upload = second.0
+      stats.download = second.1
+      stats.connections = second.2
+      stats.speed = max(
+        0, (second.0 - first.0) + (second.1 - first.1))
+    }
+    var maxMap = UserDefaults.standard.dictionary(
+      forKey: "node.maxSpeed") as? [String: Int] ?? [:]
+    if stats.speed > Int64(maxMap[member] ?? 0) {
+      maxMap[member] = Int(stats.speed)
+      UserDefaults.standard.set(maxMap, forKey: "node.maxSpeed")
+    }
+    stats.maxSpeed = Int64(maxMap[member] ?? 0)
+    return stats
+  }
+
+  /// 编辑策略: set exactly which selector groups contain this
+  /// member (profile groups; live kernel follows on reconnect,
+  /// selector default saved separately).
+  func setMemberGroups(member: String, groupTags: Set<String>) {
+    mutateProfile { doc in
+      guard var groups = doc["groups"] as? [[String: Any]] else { return }
+      for i in groups.indices {
+        let tag = groups[i]["tag"] as? String ?? ""
+        var members = groups[i]["outbounds"] as? [String] ?? []
+        if groupTags.contains(tag) {
+          if !members.contains(member) { members.append(member) }
+        } else {
+          members.removeAll { $0 == member }
+        }
+        groups[i]["outbounds"] = members
+      }
+      doc["groups"] = groups
+    }
+    patchYAML(["groupMembers": [
+      "member": member, "groups": Array(groupTags)]])
   }
 
   func fetchConnections() async -> (rows: [String], message: String) {

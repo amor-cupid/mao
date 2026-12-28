@@ -254,6 +254,134 @@ struct DNSSettingsView: View {
     ffDomain = dns?.fallback_filter?.domain ?? []
   }
 
+  /// Full Clash proxy mapping written into the user YAML, so
+  /// Mihomo dials exactly what the form shows (tsubasa and
+  /// Snell included), joining main groups via PatchClashYAML.
+  private func proxyMapping() -> [String: Any] {
+    var proxy: [String: Any] = ["name": name]
+    let portValue = Int(port) ?? 443
+    switch type {
+    case "DIRECT":
+      proxy["type"] = "direct"
+    case "tsubasa":
+      proxy["type"] = "tsubasa"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["password"] = password
+      if !obfs.isEmpty { proxy["obfs"] = obfs }
+      if !sni.isEmpty { proxy["sni"] = sni }
+    case "Snell":
+      proxy["type"] = "snell"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["psk"] = password
+      proxy["version"] = Int(alterID) ?? 4
+      proxy["udp"] = true
+      if !obfs.isEmpty {
+        proxy["obfs-opts"] = ["mode": obfs, "host": hostHeader]
+      }
+    case "VLESS":
+      proxy["type"] = "vless"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["uuid"] = uuid
+      proxy["tls"] = true
+      if !sni.isEmpty { proxy["servername"] = sni }
+      if !flow.isEmpty { proxy["flow"] = flow }
+      if !fingerprint.isEmpty {
+        proxy["client-fingerprint"] = fingerprint
+      }
+      if !realityKey.isEmpty {
+        proxy["reality-opts"] = [
+          "public-key": realityKey, "short-id": realitySID]
+      }
+    case "VMess":
+      proxy["type"] = "vmess"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["uuid"] = uuid
+      proxy["alterId"] = Int(alterID) ?? 0
+      proxy["cipher"] = cipher
+      proxy["tls"] = tlsOn
+      if !sni.isEmpty { proxy["servername"] = sni }
+      if network != "tcp" {
+        proxy["network"] = network
+        if network == "ws" {
+          proxy["ws-opts"] = ["path": path,
+                              "headers": ["Host": hostHeader]]
+        }
+        if network == "grpc" {
+          proxy["grpc-opts"] = ["grpc-service-name": path]
+        }
+      }
+    case "Shadowsocks":
+      proxy["type"] = "ss"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["cipher"] = cipher
+      proxy["password"] = password
+    case "TUIC":
+      proxy["type"] = "tuic"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["uuid"] = uuid
+      proxy["password"] = password
+      if !sni.isEmpty { proxy["sni"] = sni }
+      proxy["congestion-controller"] = congestion
+      proxy["udp-relay-mode"] = udpMode
+      proxy["skip-cert-verify"] = skipCert
+    case "Hysteria":
+      proxy["type"] = "hysteria"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["auth-str"] = password
+      proxy["up"] = Int(upMbps) ?? 50
+      proxy["down"] = Int(downMbps) ?? 100
+      if !sni.isEmpty { proxy["sni"] = sni }
+      if !obfs.isEmpty { proxy["obfs"] = obfs }
+      proxy["skip-cert-verify"] = skipCert
+    case "HTTP":
+      proxy["type"] = "http"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      if !username.isEmpty { proxy["username"] = username }
+      if !password.isEmpty { proxy["password"] = password }
+      proxy["tls"] = tlsOn
+      if !sni.isEmpty { proxy["sni"] = sni }
+      proxy["skip-cert-verify"] = skipCert
+    case "SOCKS5":
+      proxy["type"] = "socks5"
+      proxy["server"] = server
+      proxy["port"] = portValue
+      if !username.isEmpty { proxy["username"] = username }
+      if !password.isEmpty { proxy["password"] = password }
+    default: // Trojan / AnyTLS / Hysteria2
+      proxy["type"] = type.lowercased()
+      proxy["server"] = server
+      proxy["port"] = portValue
+      proxy["password"] = password
+      if !sni.isEmpty { proxy["sni"] = sni }
+      proxy["skip-cert-verify"] = skipCert
+      if type == "Hysteria2", !obfs.isEmpty {
+        proxy["obfs"] = obfs
+        proxy["obfs-password"] = obfsPassword
+      }
+      if type == "Trojan", network != "tcp" {
+        proxy["network"] = network
+        if network == "ws" {
+          proxy["ws-opts"] = ["path": path,
+                              "headers": ["Host": hostHeader]]
+        }
+        if network == "grpc" {
+          proxy["grpc-opts"] = ["grpc-service-name": path]
+        }
+      }
+    }
+    if !dialerProxy.isEmpty { proxy["dialer-proxy"] = dialerProxy }
+    if !interfaceName.isEmpty { proxy["interface-name"] = interfaceName }
+    return proxy
+  }
+
   private func save() {
     model.mutateDNS { dns in
       dns["enable"] = enable
@@ -297,6 +425,7 @@ struct RulesListView: View {
   @State private var search = ""
   @State private var editing: RuleEditTarget?
   @State private var adding = false
+  @State private var editingNode: NodeItem?
 
   struct RuleEditTarget: Identifiable {
     let index: Int
@@ -870,6 +999,9 @@ struct ProxyListView: View {
     .sheet(isPresented: $adding) {
       NavigationView { AddProxyView(model: model) }
     }
+    .sheet(item: $editingNode) { node in
+      NavigationView { AddProxyView(model: model, editing: node) }
+    }
     .sheet(isPresented: $scanning) {
       NavigationView {
         QRScannerView { code in
@@ -927,6 +1059,22 @@ struct ProxyListView: View {
         Button("删除", role: .destructive) {
           model.deleteProfileNode(tag: tag)
         }
+        Button("编辑") { editingNode = node }
+          .tint(.blue)
+      }
+    }
+    .contextMenu {
+      if inProfile {
+        Button {
+          editingNode = node
+        } label: {
+          Label("编辑节点", systemImage: "pencil")
+        }
+      }
+      Button {
+        model.testDelay(tag: tag)
+      } label: {
+        Label("延迟测试", systemImage: "gauge")
       }
     }
   }
@@ -949,6 +1097,8 @@ private func delayLabel(model: TunnelModel, tag: String) -> some View {
 
 struct AddProxyView: View {
   @ObservedObject var model: TunnelModel
+  var editing: NodeItem? = nil
+  @State private var loaded = false
   @Environment(\.dismiss) private var dismiss
   @State private var type = "Hysteria2"
   @State private var name = ""
@@ -984,7 +1134,7 @@ struct AddProxyView: View {
   static let types = [
     "DIRECT", "HTTP", "SOCKS5", "Shadowsocks", "Trojan",
     "AnyTLS", "Hysteria", "Hysteria2", "VLESS",
-    "VMess", "TUIC", "tsubasa",
+    "VMess", "TUIC", "Snell", "tsubasa",
   ]
 
   var body: some View {
@@ -1024,10 +1174,31 @@ struct AddProxyView: View {
         }
       }
     }
-    .navigationTitle("添加代理")
+    .navigationTitle(editing == nil ? "添加代理" : "编辑代理")
     .toolbar {
       ToolbarItem(placement: .cancellationAction) {
         Button("取消") { dismiss() }
+      }
+    }
+    .onAppear {
+      guard !loaded, let editing else { return }
+      loaded = true
+      name = editing.name
+      server = editing.server
+      port = String(editing.port)
+      type = Self.types.first {
+        $0.lowercased() == editing.protocolName.lowercased()
+      } ?? "Hysteria2"
+      if let comps = URLComponents(string: editing.raw) {
+        password = comps.user ?? ""
+        let query = Dictionary(
+          uniqueKeysWithValues: (comps.queryItems ?? []).map {
+            ($0.name, $0.value ?? "")
+          })
+        obfs = query["obfs"] ?? ""
+        sni = query["sni"] ?? ""
+        if let v = query["version"] { alterID = v }
+        hostHeader = query["obfs-host"] ?? query["host"] ?? ""
       }
     }
   }
@@ -1103,6 +1274,14 @@ struct AddProxyView: View {
           ForEach(["native", "quic"], id: \.self) { Text($0).tag($0) }
         }
         Toggle("跳过证书验证", isOn: $skipCert)
+      case "Snell":
+        SecureField("psk", text: $password)
+        Picker("version", selection: $alterID) {
+          ForEach(["3", "4", "5"], id: \.self) { Text($0).tag($0) }
+        }
+        TextField("obfs mode（http/tls，可空）", text: $obfs)
+          .autocapitalization(.none)
+        TextField("obfs host", text: $hostHeader).autocapitalization(.none)
       case "tsubasa":
         SecureField("密码", text: $password)
         TextField("obfs（tls，可空）", text: $obfs).autocapitalization(.none)
@@ -1211,6 +1390,11 @@ struct AddProxyView: View {
       add("udp_relay_mode", udpMode)
       if skipCert { add("allow_insecure", "1") }
       return "tuic://\(esc(uuid)):\(esc(password))@\(host):\(port)\(qs())\(frag)"
+    case "Snell":
+      add("version", alterID)
+      add("obfs", obfs)
+      add("obfs-host", hostHeader)
+      return "snell://\(esc(password))@\(host):\(port)\(qs())\(frag)"
     case "tsubasa":
       add("obfs", obfs)
       add("sni", sni)
@@ -1228,6 +1412,7 @@ struct AddProxyView: View {
     if !interfaceName.isEmpty { meta["interface_name"] = interfaceName }
     if !remark.isEmpty { meta["remark"] = remark }
     if model.addProfileNode(link: link, meta: meta) {
+      model.addProxyYAML(proxyMapping())
       dismiss()
     } else {
       message = model.error ?? "添加失败"

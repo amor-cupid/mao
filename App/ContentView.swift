@@ -662,9 +662,7 @@ private struct GroupsView: View {
                     .frame(width: 32)
                   VStack(alignment: .leading, spacing: 2) {
                     Text(group.tag).font(.headline)
-                    Text(group.type == "urltest"
-                      ? "自动测速 · \(group.outbounds.count) 个成员"
-                      : "\(group.default ?? group.outbounds.first ?? "") · \(group.outbounds.count) 个成员")
+                    Text("\(model.groupCurrent(group) ?? "") · \(model.groupMembers(group).count) 个成员")
                       .font(.caption).foregroundColor(.secondary)
                   }
                 }
@@ -695,6 +693,7 @@ private struct GroupsView: View {
         } header: { MaoSectionHeader("手动节点") }
       }
       .navigationTitle("策略组")
+      .onAppear { Task { await model.fetchLiveProxies() } }
       .toolbar {
         Button { showingPaste = true } label: {
           Image(systemName: "plus.circle")
@@ -825,76 +824,321 @@ private func delayLabel(_ model: TunnelModel, tag: String) -> some View {
   }
 }
 
-/// One policy group: selector members are tappable (saved as the
-/// group default, live-switched when connected); urltest members
-/// are display-only because the engine picks the fastest itself.
+/// One policy group, Stash-style: two-column node cards,
+/// selected card highlighted, protocol small caps, delay badge.
+/// Members come from the live kernel (airport provider nodes
+/// included) when connected, else the profile expansion.
+/// Long-press a card: traffic/speed preview + 详细信息 /
+/// 延迟测试 / 编辑策略 menu.
 private struct GroupDetailView: View {
   @ObservedObject var model: TunnelModel
   let groupTag: String
+  @State private var detailMember: String?
+  @State private var editMember: String?
   var group: ProfileDoc.Group? {
     model.profile?.groups?.first { $0.tag == groupTag }
   }
   var body: some View {
-    List {
+    ScrollView {
       if let group {
-        Section {
-          ForEach(group.outbounds, id: \.self) { member in
-            memberRow(group: group, member: member)
+        let members = model.groupMembers(group)
+        let current = model.groupCurrent(group)
+        VStack(alignment: .leading, spacing: 12) {
+          HStack(spacing: 10) {
+            let (icon, color) = groupIcon(group.tag)
+            Image(systemName: icon)
+              .foregroundColor(.white)
+              .frame(width: 36, height: 36)
+              .background(color)
+              .cornerRadius(9)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(group.tag).font(.headline)
+              Text(current ?? "")
+                .font(.caption).foregroundColor(.secondary)
+                .lineLimit(1)
+            }
+            Spacer()
+            Menu {
+              ForEach(
+                [("select", "手动选择"), ("url-test", "自动测速"),
+                 ("fallback", "故障转移"), ("load-balance", "负载均衡"),
+                 ("smart", "Smart（降级自动）")],
+                id: \.0
+              ) { option in
+                Button {
+                  model.setGroupType(
+                    groupTag: group.tag, type: option.0)
+                } label: {
+                  Label(option.1, systemImage: "checkmark")
+                }
+              }
+            } label: {
+              Text(group.type == "urltest" ? "自动" : "手动")
+                .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            Button {
+              model.testDelays(tags: members)
+            } label: {
+              Image(systemName: "gauge.with.dots.needle.50percent")
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("全部测速")
           }
-        } header: {
-          MaoSectionHeader(group.type == "urltest" ? "自动测速，引擎选最快" : "点选成员，重连生效")
-        } footer: {
-          Text(model.delayStatus.isEmpty
-            ? "未连接时直连测 TCP 握手；连接 Mihomo 后测真实延迟。"
-            : model.delayStatus)
+          Text(group.type == "urltest"
+            ? "自动测速选最快 · \(members.count) 个成员 · 点卡片测速，长按更多 · 右上可切手动"
+            : "点卡片切换 · \(members.count) 个成员 · 长按更多")
+            .font(.caption).foregroundColor(.secondary)
+          if members.isEmpty {
+            Text(model.connected
+              ? "组内暂无节点，机场订阅可能还没拉到，看工具页日志 provider 行"
+              : "组内暂无节点，先拉取机场订阅或连接后查看")
+              .font(.caption).foregroundColor(.secondary)
+          }
+          LazyVGrid(
+            columns: [GridItem(.flexible(), spacing: 12),
+                      GridItem(.flexible(), spacing: 12)],
+            spacing: 12
+          ) {
+            ForEach(members, id: \.self) { member in
+              memberCard(group: group, member: member,
+                         isCurrent: current == member)
+            }
+          }
+          if !model.delayStatus.isEmpty {
+            Text(model.delayStatus)
+              .font(.caption).foregroundColor(.secondary)
+          }
         }
+        .padding()
       } else {
-        Text("策略组不存在").foregroundColor(.secondary)
+        Text("策略组不存在").foregroundColor(.secondary).padding()
       }
     }
     .navigationTitle(groupTag)
+    .onAppear { Task { await model.fetchLiveProxies() } }
+    .sheet(item: $detailMember) { member in
+      NodeDetailSheet(model: model, member: member)
+    }
+    .sheet(item: $editMember) { member in
+      EditStrategySheet(model: model, member: member)
+    }
   }
 
   @ViewBuilder
-  private func memberRow(group: ProfileDoc.Group, member: String) -> some View {
-    let isCurrent = group.type == "selector"
-      && (group.default ?? group.outbounds.first) == member
-    HStack {
-      VStack(alignment: .leading, spacing: 2) {
-        Text(member)
-        Text(memberKind(member)).font(.caption).foregroundColor(.secondary)
-      }
-      Spacer()
-      delayLabel(model, tag: member)
-      Button(model.testingTags.contains(member) ? "测速中…" : "测速") {
-          model.testDelay(tag: member)
-        }
-        .disabled(model.testingTags.contains(member))
-        .font(.caption)
-        .buttonStyle(.bordered)
-      if isCurrent {
-        Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-      }
-    }
-    .contentShape(Rectangle())
-    .onTapGesture {
+  private func memberCard(
+    group: ProfileDoc.Group, member: String, isCurrent: Bool
+  ) -> some View {
+    Button {
       if group.type == "selector" {
         model.selectGroupMember(groupTag: group.tag, member: member)
+      } else {
+        model.testDelay(tag: member)
       }
+    } label: {
+      VStack(alignment: .leading, spacing: 8) {
+        Text(member)
+          .font(.subheadline.weight(.semibold))
+          .foregroundColor(.primary)
+          .lineLimit(2)
+          .multilineTextAlignment(.leading)
+        Spacer(minLength: 0)
+        HStack(spacing: 6) {
+          Text(model.memberTypeLabel(member))
+            .font(.caption2)
+            .foregroundColor(.secondary)
+          Spacer()
+          delayLabel(model, tag: member)
+        }
+      }
+      .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+      .padding(12)
+      .background(
+        isCurrent
+          ? Color(red: 0.02, green: 0.18, blue: 0.30)
+          : Color.secondary.opacity(0.12))
+      .cornerRadius(14)
+    }
+    .buttonStyle(.plain)
+    .contextMenu {
+      Button {
+        detailMember = member
+      } label: {
+        Label("详细信息", systemImage: "info.circle")
+      }
+      Button {
+        model.testDelay(tag: member)
+      } label: {
+        Label("延迟测试", systemImage: "gauge")
+      }
+      Button {
+        editMember = member
+      } label: {
+        Label("编辑策略", systemImage: "slider.horizontal.3")
+      }
+    } preview: {
+      NodeStatsPreview(model: model, member: member)
     }
   }
+}
 
-  private func memberKind(_ member: String) -> String {
-    if member == "direct" { return "直连" }
-    if member == "block" { return "拦截" }
-    if let idx = model.profileNodeTags.firstIndex(of: member) {
-      let node = model.profileNodes[idx]
-      return "\(node.protocolName) · \(node.server):\(String(node.port))"
+extension String: Identifiable {
+  public var id: String { self }
+}
+
+/// Long-press preview: live traffic through this node, current
+/// speed (1 s sample), persisted max speed.
+private struct NodeStatsPreview: View {
+  @ObservedObject var model: TunnelModel
+  let member: String
+  @State private var stats: TunnelModel.NodeStats?
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(member).font(.headline).lineLimit(2)
+      Text(model.memberTypeLabel(member))
+        .font(.caption).foregroundColor(.secondary)
+      if let stats {
+        row("流量", "↑\(formatBytes(stats.upload)) ↓\(formatBytes(stats.download))")
+        row("当前速度", "\(formatBytes(stats.speed))/s")
+        row("最高速度", "\(formatBytes(stats.maxSpeed))/s")
+        row("活动连接", "\(stats.connections)")
+      } else {
+        HStack(spacing: 8) {
+          ProgressView()
+          Text(model.connected ? "采样中…" : "未连接，无实时流量")
+            .font(.caption).foregroundColor(.secondary)
+        }
+      }
+      if let delay = model.delays[member] {
+        row("延迟", delay < 0 ? "超时" : "\(delay) ms")
+      }
     }
-    if (model.profile?.groups ?? []).contains(where: { $0.tag == member }) {
-      return "策略组"
+    .padding()
+    .frame(width: 280, alignment: .leading)
+    .task { stats = await model.nodeStats(member: member) }
+  }
+
+  private func row(_ title: String, _ value: String) -> some View {
+    HStack {
+      Text(title).font(.caption).foregroundColor(.secondary)
+      Spacer()
+      Text(value).font(.caption.weight(.semibold))
     }
-    return "出站"
+  }
+}
+
+/// 详细信息: type, server, delay, traffic/speed, groups.
+private struct NodeDetailSheet: View {
+  @ObservedObject var model: TunnelModel
+  let member: String
+  @Environment(\.dismiss) private var dismiss
+  @State private var stats: TunnelModel.NodeStats?
+  var body: some View {
+    NavigationView {
+      List {
+        Section {
+          LabeledContent("名称", value: member)
+          LabeledContent("协议", value: model.memberTypeLabel(member))
+          if let idx = model.profileNodeTags.firstIndex(of: member) {
+            let node = model.profileNodes[idx]
+            LabeledContent(
+              "服务器", value: "\(node.server):\(String(node.port))")
+          }
+          if let delay = model.delays[member] {
+            LabeledContent("延迟", value: delay < 0 ? "超时" : "\(delay) ms")
+          }
+        } header: { MaoSectionHeader("节点") }
+        Section {
+          if let stats {
+            LabeledContent(
+              "流量",
+              value: "↑\(formatBytes(stats.upload)) ↓\(formatBytes(stats.download))")
+            LabeledContent("当前速度", value: "\(formatBytes(stats.speed))/s")
+            LabeledContent("最高速度", value: "\(formatBytes(stats.maxSpeed))/s")
+            LabeledContent("活动连接", value: "\(stats.connections)")
+          } else {
+            Text(model.connected ? "采样中…" : "未连接")
+              .foregroundColor(.secondary)
+          }
+        } header: { MaoSectionHeader("流量") }
+        Section {
+          ForEach(
+            (model.profile?.groups ?? []).filter {
+              model.groupMembers($0).contains(member)
+            }
+          ) { group in
+            HStack {
+              Text(group.tag)
+              Spacer()
+              if model.groupCurrent(group) == member {
+                Image(systemName: "checkmark.circle.fill")
+                  .foregroundColor(.green)
+              }
+            }
+          }
+        } header: { MaoSectionHeader("所在策略组") }
+        Section {
+          Button("延迟测试") { model.testDelay(tag: member) }
+          if !model.delayStatus.isEmpty {
+            Text(model.delayStatus)
+              .font(.caption).foregroundColor(.secondary)
+          }
+        }
+      }
+      .navigationTitle("详细信息")
+      .toolbar {
+        Button("完成") { dismiss() }
+      }
+      .task { stats = await model.nodeStats(member: member) }
+    }
+  }
+}
+
+/// 编辑策略: which selector groups contain this member.
+private struct EditStrategySheet: View {
+  @ObservedObject var model: TunnelModel
+  let member: String
+  @Environment(\.dismiss) private var dismiss
+  @State private var selected: Set<String> = []
+  var body: some View {
+    NavigationView {
+      List {
+        Section {
+          ForEach(
+            (model.profile?.groups ?? []).filter { $0.type == "selector" }
+          ) { group in
+            Toggle(group.tag, isOn: Binding(
+              get: { selected.contains(group.tag) },
+              set: { on in
+                if on { selected.insert(group.tag) }
+                else { selected.remove(group.tag) }
+              }))
+          }
+        } header: {
+          MaoSectionHeader("加入的策略组")
+        } footer: {
+          Text("保存后重连生效；机场节点由订阅决定成员时以内核为准。")
+        }
+      }
+      .navigationTitle("编辑策略")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("取消") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("保存") {
+            model.setMemberGroups(member: member, groupTags: selected)
+            dismiss()
+          }
+        }
+      }
+      .onAppear {
+        selected = Set(
+          (model.profile?.groups ?? [])
+            .filter { $0.outbounds.contains(member) }
+            .map(\.tag))
+      }
+    }
   }
 }
 

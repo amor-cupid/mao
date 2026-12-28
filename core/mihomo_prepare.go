@@ -72,7 +72,22 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 	if groups, ok := doc["proxy-groups"].([]any); ok {
 		for _, raw := range groups {
 			g, ok := raw.(map[string]any)
-			if !ok || !strings.EqualFold(scalarString(g["type"]), "smart") {
+			if !ok {
+				continue
+			}
+			// OpenClash url-test/fallback groups may omit
+			// url/interval (router defaults); mihomo needs
+			// them or health checks never run.
+			gt := strings.ToLower(scalarString(g["type"]))
+			if gt == "url-test" || gt == "fallback" || gt == "load-balance" {
+				if _, ok := g["url"]; !ok {
+					g["url"] = "https://www.gstatic.com/generate_204"
+				}
+				if _, ok := g["interval"]; !ok {
+					g["interval"] = 300
+				}
+			}
+			if !strings.EqualFold(scalarString(g["type"]), "smart") {
 				continue
 			}
 			g["type"] = "url-test"
@@ -86,6 +101,33 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 			}
 			if _, ok := g["interval"]; !ok {
 				g["interval"] = 300
+			}
+		}
+	}
+	// Airports branch on User-Agent: mihomo's default UA can
+	// get a base64 blob or HTML instead of Clash YAML, leaving
+	// the provider with zero nodes (真机 2026-12-28/29). Give
+	// every http proxy-provider a Clash UA unless the user set
+	// their own header.
+	if pp, ok := doc["proxy-providers"].(map[string]any); ok {
+		for _, raw := range pp {
+			prov, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			header, _ := prov["header"].(map[string]any)
+			if header == nil {
+				header = map[string]any{}
+			}
+			hasUA := false
+			for key := range header {
+				if strings.EqualFold(key, "User-Agent") {
+					hasUA = true
+				}
+			}
+			if !hasUA {
+				header["User-Agent"] = []any{"clash-verge/v2.0.0"}
+				prov["header"] = header
 			}
 		}
 	}

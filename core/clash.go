@@ -213,12 +213,19 @@ func ConvertClashYAML(text string) (string, error) {
 		}
 	}
 	_, hasProviders := doc["proxy-providers"].(map[string]any)
-	if len(prof.Nodes) == 0 && !hasProviders {
+	if len(prof.Nodes) == 0 && !hasProviders && len(listOf(doc["proxies"])) == 0 {
 		return "", fmt.Errorf("clash yaml: no supported proxies; skipped: %s", strings.Join(prof.Skipped, ", "))
 	}
 	known := map[string]bool{"direct": true, "block": true}
 	for _, t := range nodeTags {
 		known[t] = true
+	}
+	// Mihomo-only nodes (snell/encryption/unknown types) stay
+	// group members offline; the kernel dials them from YAML.
+	for _, skipped := range prof.Skipped {
+		if name, _, ok := strings.Cut(skipped, " ("); ok && name != "" {
+			known[name] = true
+		}
 	}
 	// First pass: group names so members can reference later groups.
 	groupNames := map[string]bool{}
@@ -592,7 +599,10 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 			q.Set("security", "tls")
 		}
 		if enc, _ := p["encryption"].(string); enc != "" && enc != "none" {
-			return "", name, fmt.Errorf("vless encryption unsupported")
+			// Mihomo dials vless encryption (mlkem) natively
+			// from YAML; keep the node visible offline via
+			// the link, sing-box fallback cannot dial it.
+			q.Set("encryption", enc)
 		}
 		if netw, _ := p["network"].(string); netw != "" && netw != "tcp" {
 			switch strings.ToLower(netw) {
@@ -630,6 +640,20 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 			}
 		}
 		return fmt.Sprintf("vless://%s@%s:%d?%s%s", uuid, host, port, q.Encode(), frag), name, nil
+	case "snell":
+		psk, _ := p["psk"].(string)
+		if v, _ := strconv.Atoi(scalarString(p["version"])); v > 0 {
+			q.Set("version", strconv.Itoa(v))
+		}
+		if oo, ok := p["obfs-opts"].(map[string]any); ok {
+			if mode, _ := oo["mode"].(string); mode != "" {
+				q.Set("obfs", mode)
+			}
+			if host, _ := oo["host"].(string); host != "" {
+				q.Set("obfs-host", host)
+			}
+		}
+		return fmt.Sprintf("snell://%s@%s:%d?%s%s", url.PathEscape(psk), host, port, q.Encode(), frag), name, nil
 	case "direct":
 		return "direct://direct" + frag, name, nil
 	case "reject":

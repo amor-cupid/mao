@@ -155,6 +155,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "delay": self.delayTest(tag: request.tag ?? "", testURL: request.url, completionHandler: completionHandler)
       case "closeConnections": self.closeConnections(completionHandler: completionHandler)
       case "connections": self.listConnections(completionHandler: completionHandler)
+      case "proxies": self.listProxies(completionHandler: completionHandler)
       case "select": self.selectOutbound(group: request.tag ?? "", member: request.url ?? "", completionHandler: completionHandler)
       case "selfcheck": self.selfCheck(completionHandler: completionHandler)
       case "mitmStats": completionHandler?(CoreMitMStats().data(using: .utf8))
@@ -200,6 +201,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }.resume()
   }
 
+  /// Live proxy/group list for the strategy-group grid: GET
+  /// /proxies inside the extension. This is the only place
+  /// airport (proxy-provider) members exist under Mihomo, since
+  /// the kernel fetches providers itself and the app profile
+  /// only knows the group `use` list.
+  private func listProxies(completionHandler: ((Data?) -> Void)?) {
+    guard engine == "singbox" || engine == "mihomo",
+      let url = URL(string: "http://127.0.0.1:9090/proxies")
+    else { completionHandler?(nil); return }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 5
+    URLSession.shared.dataTask(with: request) { data, _, _ in
+      completionHandler?(data)
+    }.resume()
+  }
+
   /// Live-switch a selector from inside the extension. The app
   /// PUTting 127.0.0.1:9090 directly is unreliable (its traffic
   /// enters the tunnel), so the switch silently never landed and
@@ -223,6 +240,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       let code = (response as? HTTPURLResponse)?.statusCode ?? -1
       self?.appendLog("select \(group) -> \(member) clash=\(code)")
       completionHandler?("ok".data(using: .utf8))
+    }.resume()
+  }
+
+  /// Airport/provider member counts from the clash API,
+  /// logged for diagnosis: provider name -> node count, plus
+  /// each selector/url-test group member count.
+  private func providerCheck() {
+    guard engine == "mihomo" || engine == "singbox",
+      let url = URL(string: "http://127.0.0.1:9090/providers/proxies")
+    else { return }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 5
+    URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+      guard let self else { return }
+      var lines: [String] = []
+      if let data,
+        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let providers = doc["providers"] as? [String: Any]
+      {
+        for (name, value) in providers.sorted(by: { $0.key < $1.key }) {
+          let entry = value as? [String: Any]
+          let count = (entry?["proxies"] as? [Any])?.count ?? 0
+          let updated = entry?["updatedAt"] as? String ?? ""
+          lines.append("provider \(name): \(count) nodes updatedAt=\(updated)")
+        }
+      }
+      if lines.isEmpty { lines.append("provider check: no providers in clash API") }
+      for line in lines { self.appendLog(line) }
+      self.flushLog()
     }.resume()
   }
 
@@ -503,6 +549,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           self.startMemoryWatch()
           DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
             self.selfCheck()
+          }
+          // Airport providers fetch asynchronously inside the
+          // kernel; log member counts so "机场没节点" shows
+          // whether the fetch landed (count>0) or not.
+          DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6) {
+            self.providerCheck()
+          }
+          DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 25) {
+            self.providerCheck()
           }
           if let file = Shared.lastErrorFile {
             try? FileManager.default.removeItem(at: file)
