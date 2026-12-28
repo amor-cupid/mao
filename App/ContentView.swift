@@ -111,9 +111,15 @@ private struct HomeView: View {
 
   private var header: some View {
     HStack {
-      Image(systemName: "doc.on.doc")
-      Text(model.profile?.name ?? "mao")
-        .font(.headline).lineLimit(1)
+      NavigationLink(destination: ProfilesView(model: model)) {
+        HStack(spacing: 6) {
+          Image(systemName: "doc.on.doc")
+          Text(model.profile?.name ?? "mao")
+            .font(.headline).lineLimit(1)
+          Image(systemName: "chevron.down").font(.caption)
+        }
+        .foregroundColor(.primary)
+      }
       Spacer()
       Button {
         Task { if model.connected { model.stop() } else { await model.start() } }

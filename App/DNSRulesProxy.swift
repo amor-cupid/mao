@@ -577,13 +577,23 @@ struct ProxyListView: View {
           model.addAirportProvider(
             name: airportName.trimmingCharacters(in: .whitespaces),
             url: airportURL.trimmingCharacters(in: .whitespaces))
-          message = "已写入配置 proxy-providers，正在拉取节点进地区组"
+          message = "已写入配置，正在拉取节点…"
+          Task { message = await model.fetchProviders() }
           airportURL = ""
         }
         .disabled(airportURL.isEmpty)
         ForEach(model.profile?.subscriptions ?? [], id: \.self) { sub in
           Text(sub.split(separator: "=").first.map(String.init) ?? sub)
             .font(.caption)
+        }
+        if !(model.profile?.subscriptions ?? []).isEmpty {
+          Button("重新拉取机场节点") {
+            Task { message = await model.fetchProviders() }
+          }
+        }
+        if !model.providerStatus.isEmpty {
+          Text(model.providerStatus).font(.caption)
+            .foregroundColor(.secondary)
         }
         if !message.isEmpty {
           Text(message).font(.caption).foregroundColor(.secondary)

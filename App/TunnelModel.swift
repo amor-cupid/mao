@@ -339,6 +339,9 @@ final class TunnelModel: ObservableObject {
   @Published var downloadSpeed: Int64 = 0
   @Published var connectionCount = 0
   @Published var subscriptionURL = ""
+  /// Last airport/provider fetch result, shown in the proxy page
+  /// so a failed import is visible instead of silent 0 members.
+  @Published var providerStatus = ""
   /// Latency from the clash API delay test, keyed by outbound tag.
   @Published var delays: [String: Int] = [:]
   @Published var testingTags: Set<String> = []
@@ -1326,6 +1329,46 @@ final class TunnelModel: ObservableObject {
     connectionCount = (doc["connections"] as? [Any])?.count ?? 0
   }
 
+  /// Airports branch on User-Agent: Clash-like UA gets Clash
+  /// YAML, a generic CFNetwork UA often gets base64 links, an
+  /// HTML notice or 403. Always ask as Clash, check the HTTP
+  /// status, and surface failures instead of swallowing them.
+  func fetchSubscriptionBody(_ url: URL) async throws -> (body: String, traffic: String) {
+    var req = URLRequest(url: url)
+    req.setValue("clash-verge-rev/2.4.0", forHTTPHeaderField: "User-Agent")
+    req.setValue("text/yaml, text/plain, */*", forHTTPHeaderField: "Accept")
+    req.timeoutInterval = 30
+    let (data, response) = try await URLSession.shared.data(for: req)
+    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+      throw NSError(domain: "mao.subscription", code: http.statusCode,
+        userInfo: [NSLocalizedDescriptionKey:
+          "服务器返回 HTTP \(http.statusCode)，链接可能过期或被机场拦截"])
+    }
+    var body = String(data: data, encoding: .utf8) ?? ""
+    if body.isEmpty, !data.isEmpty {
+      body = String(data: data, encoding: .isoLatin1) ?? ""
+    }
+    let traffic = (response as? HTTPURLResponse)?
+      .value(forHTTPHeaderField: "subscription-userinfo") ?? ""
+    return (Self.decodeSubscriptionBase64(body), traffic)
+  }
+
+  /// Wrapped lines / url-safe alphabet / missing padding all
+  /// break Data(base64Encoded:) strict mode; normalise first.
+  static func decodeSubscriptionBase64(_ body: String) -> String {
+    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.contains("://") || trimmed.contains("proxies:") { return body }
+    var compact = trimmed.filter { !$0.isWhitespace }
+      .replacingOccurrences(of: "-", with: "+")
+      .replacingOccurrences(of: "_", with: "/")
+    while compact.count % 4 != 0 { compact += "=" }
+    if let decoded = Data(base64Encoded: compact),
+      let plain = String(data: decoded, encoding: .utf8), !plain.isEmpty {
+      return plain
+    }
+    return body
+  }
+
   /// Remote subscription: fetch, base64-decode if needed, merge nodes.
   func updateSubscription() async {
     let text = subscriptionURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1335,15 +1378,15 @@ final class TunnelModel: ObservableObject {
     }
     UserDefaults.standard.set(text, forKey: subscriptionKey)
     do {
-      let (data, _) = try await URLSession.shared.data(from: url)
-      var body = String(data: data, encoding: .utf8) ?? ""
-      if !body.contains("://"),
-        let decoded = Data(base64Encoded: body.trimmingCharacters(in: .whitespacesAndNewlines)),
-        let plain = String(data: decoded, encoding: .utf8)
-      { body = plain }
+      let before = nodes.count
+      let (body, _) = try await fetchSubscriptionBody(url)
       addLinks(body)
+      if error == nil {
+        providerStatus = "订阅更新完成：新增 \(max(nodes.count - before, 0)) 个节点，共 \(nodes.count) 个"
+      }
     } catch {
       self.error = "订阅更新失败: \(error.localizedDescription)"
+      providerStatus = self.error ?? ""
     }
   }
 
@@ -1468,12 +1511,7 @@ final class TunnelModel: ObservableObject {
     guard let url = URL(string: trimmed), url.scheme?.hasPrefix("http") == true
     else { return "URL 无效" }
     do {
-      let (data, _) = try await URLSession.shared.data(from: url)
-      var body = String(data: data, encoding: .utf8) ?? ""
-      if !body.contains("proxies:") && !body.contains("://"),
-        let decoded = Data(base64Encoded: body.trimmingCharacters(in: .whitespacesAndNewlines)),
-        let plain = String(data: decoded, encoding: .utf8)
-      { body = plain }
+      let (body, _) = try await fetchSubscriptionBody(url)
       if body.contains("proxies:") || body.trimmingCharacters(in: .whitespaces).hasPrefix("{") {
         return importAny(body, name: name.isEmpty ? (url.host ?? "订阅配置") : name,
                          sourceURL: trimmed)
@@ -1486,7 +1524,7 @@ final class TunnelModel: ObservableObject {
           added += 1
         }
       }
-      return added > 0 ? "订阅节点已合并 \(added) 个" : "订阅里没有支持的节点"
+      return added > 0 ? "订阅节点已合并 \(added) 个，配置节点共 \(profileNodes.count) 个" : "订阅里没有支持的节点（响应 \(body.count) 字符）"
     } catch {
       return "下载失败: \(error.localizedDescription)"
     }
@@ -1497,9 +1535,10 @@ final class TunnelModel: ObservableObject {
     guard let source = entry.sourceURL, let url = URL(string: source)
     else { return "这个配置没有订阅链接" }
     do {
-      let (data, _) = try await URLSession.shared.data(from: url)
-      let body = String(data: data, encoding: .utf8) ?? ""
-      guard body.contains("proxies:") else { return "订阅内容不是 Clash YAML" }
+      let (body, _) = try await fetchSubscriptionBody(url)
+      guard body.contains("proxies:") else {
+        return "订阅内容不是 Clash YAML（响应 \(body.count) 字符）"
+      }
       if let i = profiles.firstIndex(where: { $0.id == entry.id }) {
         profiles[i].text = body
         profiles[i].updatedAt = ISO8601DateFormatter().string(from: Date())
@@ -1618,32 +1657,57 @@ final class TunnelModel: ObservableObject {
       doc["groups"] = groups
     }
     startProviderSchedule()
-    Task { await fetchProviders() }
+    // Caller fetches and shows the result count/status.
   }
 
-  func fetchProviders() async {
-    guard let subs = profile?.subscriptions, !subs.isEmpty else { return }
+  @discardableResult
+  func fetchProviders() async -> String {
+    guard let subs = profile?.subscriptions, !subs.isEmpty else {
+      providerStatus = "还没有机场订阅"
+      return providerStatus
+    }
+    var notes: [String] = []
     for sub in subs {
       let parts = sub.split(separator: "=", maxSplits: 1).map(String.init)
       guard parts.count == 2 else { continue }
+      let name = parts[0]
       let urlText = String(parts[1].split(separator: "|").first ?? "")
-      guard let url = URL(string: urlText),
-        let (data, _) = try? await URLSession.shared.data(from: url)
-      else { continue }
-      var body = String(data: data, encoding: .utf8) ?? ""
-      if !body.contains("://") && !body.contains("proxies:"),
-        let decoded = Data(base64Encoded: body.trimmingCharacters(in: .whitespacesAndNewlines)),
-        let plain = String(data: decoded, encoding: .utf8)
-      { body = plain }
-      var err: NSError?
-      let merged = CoreMergeProviderNodes(profileText, parts[0], body, &err)
-      if err == nil, !merged.isEmpty, merged != profileText {
-        suppressYAMLRegen = true
-        profileText = merged
-        suppressYAMLRegen = false
-        UserDefaults.standard.set(merged, forKey: profileKey)
+      guard let url = URL(string: urlText), url.scheme?.hasPrefix("http") == true else {
+        notes.append("\(name)：链接无效")
+        continue
+      }
+      do {
+        let before = profileNodes.count
+        let (body, _) = try await fetchSubscriptionBody(url)
+        var err: NSError?
+        let merged = CoreMergeProviderNodes(profileText, name, body, &err)
+        if let err {
+          notes.append("\(name)：拉取成功（\(body.count) 字符）但解析失败 \(err.localizedDescription)")
+          continue
+        }
+        if !merged.isEmpty, merged != profileText {
+          suppressYAMLRegen = true
+          profileText = merged
+          suppressYAMLRegen = false
+          UserDefaults.standard.set(merged, forKey: profileKey)
+          writeBackup()
+        }
+        let regions = (profile?.groups ?? [])
+          .filter { $0.type == "urltest" }
+          .map { "\($0.tag) \($0.outbounds.count)" }
+          .joined(separator: "、")
+        notes.append(
+          "\(name)：新增 \(max(profileNodes.count - before, 0)) 个，配置节点共 \(profileNodes.count) 个"
+            + (regions.isEmpty ? "" : "；地区组 \(regions)"))
+      } catch {
+        notes.append("\(name)：拉取失败 \(error.localizedDescription)")
       }
     }
+    providerStatus = notes.joined(separator: "\n")
+    if notes.contains(where: { $0.contains("失败") || $0.contains("无效") }) {
+      error = providerStatus
+    }
+    return providerStatus
   }
   private func startProviderSchedule() {
     providerTimer?.invalidate()
@@ -1663,18 +1727,7 @@ final class TunnelModel: ObservableObject {
   func updateResource(_ item: ResourceItem) async -> String {
     guard let url = URL(string: item.url) else { return "地址无效" }
     do {
-      let (data, response) = try await URLSession.shared.data(from: url)
-      var body = String(data: data, encoding: .utf8) ?? ""
-      var traffic = ""
-      if let http = response as? HTTPURLResponse,
-        let info = http.value(forHTTPHeaderField: "subscription-userinfo")
-      {
-        traffic = info
-      }
-      if !body.contains("://") && !body.contains("proxies:"),
-        let decoded = Data(base64Encoded: body.trimmingCharacters(in: .whitespacesAndNewlines)),
-        let plain = String(data: decoded, encoding: .utf8)
-      { body = plain }
+      let (body, traffic) = try await fetchSubscriptionBody(url)
       var message = ""
       if body.contains("proxies:") {
         message = importAny(body, name: item.name)

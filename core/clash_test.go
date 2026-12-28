@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -439,5 +440,44 @@ rules:
 		if !strings.Contains(yamlOut, want) {
 			t.Fatalf("yaml missing %s\n%s", want, yamlOut)
 		}
+	}
+}
+
+func TestMergeProviderBase64AndRefetch(t *testing.T) {
+	yamlText := "proxy-providers:\n  Airport1: {type: http, url: \"https://example.com/sub\", interval: 3600}\nproxy-groups:\n  - {name: Proxy, type: select, use: [Airport1]}\n  - {name: HK, type: url-test, use: [Airport1], filter: \"(?i)香港|HK\", url: \"https://www.gstatic.com/generate_204\", interval: 300}\nrules:\n  - MATCH,Proxy\n"
+	profJSON, err := ConvertClashYAML(yamlText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wrapped, url-safe, unpadded base64 of share links.
+	plain := "anytls://fakepw@192.0.2.5:8443?sni=example.com#香港01\n"
+	enc := base64.URLEncoding.WithPadding(base64.NoPadding).EncodeToString([]byte(plain))
+	wrapped := enc[:10] + "\n" + enc[10:] + "\n"
+	merged, err := MergeProviderNodes(profJSON, "Airport1", wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prof Profile
+	if err := json.Unmarshal([]byte(merged), &prof); err != nil {
+		t.Fatal(err)
+	}
+	if len(prof.Nodes) != 1 {
+		t.Fatalf("nodes=%v", prof.Nodes)
+	}
+	// Re-fetch same body: node already known, groups must keep it.
+	merged2, err := MergeProviderNodes(merged, "Airport1", wrapped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(merged2), &prof); err != nil {
+		t.Fatal(err)
+	}
+	byTag := map[string]ProfileGroup{}
+	for _, g := range prof.Groups {
+		byTag[g.Tag] = g
+	}
+	if len(prof.Nodes) != 1 || len(byTag["Proxy"].Outbounds) != 1 ||
+		len(byTag["HK"].Outbounds) != 1 {
+		t.Fatalf("nodes=%d groups=%+v", len(prof.Nodes), prof.Groups)
 	}
 }

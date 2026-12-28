@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -1078,6 +1079,31 @@ func matchGroupFilter(filter, excludeFilter, name string) bool {
 	return true
 }
 
+// decodeSubscriptionBase64 tolerates wrapped lines, url-safe
+// alphabet and missing padding, as airports emit all three.
+func decodeSubscriptionBase64(s string) (string, bool) {
+	compact := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
+			return -1
+		}
+		return r
+	}, s)
+	if compact == "" {
+		return "", false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(compact); err == nil {
+			if text := strings.TrimSpace(string(b)); text != "" {
+				return text, true
+			}
+		}
+	}
+	return "", false
+}
+
 // MergeProviderNodes merges one fetched proxy-provider body into
 // the profile: body may be a Clash YAML with proxies, a base64
 // link subscription, or plain share links. Fetched nodes join
@@ -1090,6 +1116,14 @@ func MergeProviderNodes(profileJSON, providerName, body string) (string, error) 
 	}
 	var links []string
 	trimmed := strings.TrimSpace(body)
+	// Airport bodies are often base64 (wrapped lines, url-safe,
+	// missing padding) when the client UA is not Clash-like.
+	// Decode here so every caller gets it, not just Swift.
+	if !strings.Contains(trimmed, "://") && !strings.Contains(trimmed, "proxies:") {
+		if decoded, ok := decodeSubscriptionBase64(trimmed); ok {
+			trimmed = decoded
+		}
+	}
 	if strings.Contains(trimmed, "proxies:") {
 		converted, err := ConvertClashYAML(trimmed)
 		if err != nil {
@@ -1111,27 +1145,32 @@ func MergeProviderNodes(profileJSON, providerName, body string) (string, error) 
 	if len(links) == 0 {
 		return "", fmt.Errorf("provider %s: no supported nodes in response", providerName)
 	}
-	existing := map[string]bool{}
+	existing := map[string]string{} // link -> its tag
 	seenTags := map[string]bool{"direct": true, "block": true}
 	for _, link := range prof.Nodes {
-		existing[link] = true
 		if n, err := ParseLink(link); err == nil {
-			uniqueTag(n.Name, seenTags)
+			existing[link] = uniqueTag(n.Name, seenTags)
 		}
 	}
 	var newTags []string
+	queued := map[string]bool{}
 	for _, link := range links {
 		n, err := ParseLink(link)
 		if err != nil {
 			continue
 		}
-		tag := uniqueTag(n.Name, seenTags)
-		if existing[link] {
-			continue
+		tag, dup := existing[link]
+		if !dup {
+			tag = uniqueTag(n.Name, seenTags)
+			existing[link] = tag
+			prof.Nodes = append(prof.Nodes, link)
 		}
-		existing[link] = true
-		prof.Nodes = append(prof.Nodes, link)
-		newTags = append(newTags, tag)
+		// Already-known nodes still join the groups: a re-fetch
+		// after groups were rebuilt must not leave them at 0.
+		if !queued[tag] {
+			queued[tag] = true
+			newTags = append(newTags, tag)
+		}
 	}
 	joined := false
 	for i, g := range prof.Groups {
