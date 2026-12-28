@@ -337,93 +337,73 @@ private struct HomeView: View {
   }
 
   private var subscriptionCard: some View {
-    Card {
-      VStack(alignment: .leading, spacing: 8) {
+    ModuleCard(icon: "bell.badge.fill", title: "订阅", color: .red,
+               desc: model.subscriptionURL.isEmpty
+                 ? "未配置，到「设置」页填订阅链接远程更新节点"
+                 : "已配置 · \(URL(string: model.subscriptionURL)?.host ?? "订阅")",
+               toggle: nil) {
+      if !model.subscriptionURL.isEmpty {
         HStack {
-          Image(systemName: "bell.badge.fill").foregroundColor(.red)
-          Text("订阅").font(.headline)
+          Text("本次流量 \(formatBytes(model.uploadTotal + model.downloadTotal))")
           Spacer()
-          Text(model.subscriptionURL.isEmpty ? "未配置" : "已配置")
-            .font(.caption).foregroundColor(.secondary)
+          Text("节点 \(model.nodes.count + model.profileNodes.count)")
         }
-        if model.subscriptionURL.isEmpty {
-          Text("到「设置」页填订阅链接远程更新节点")
-            .font(.caption).foregroundColor(.secondary)
-        } else {
-          Text(URL(string: model.subscriptionURL)?.host ?? "订阅")
-            .font(.subheadline)
-          HStack {
-            Text("本次流量 \(formatBytes(model.uploadTotal + model.downloadTotal))")
-            Spacer()
-            Text("节点 \(model.nodes.count + model.profileNodes.count)")
-          }
-          .font(.caption).foregroundColor(.secondary)
-          ProgressView(value: min(Double(model.uploadTotal + model.downloadTotal), 1),
-                       total: 1)
-            .tint(.red)
-        }
+        .font(.subheadline).foregroundColor(.secondary)
+        ProgressView(value: min(Double(model.uploadTotal + model.downloadTotal), 1),
+                     total: 1)
+          .tint(.red)
       }
     }
   }
 
   private var exitCard: some View {
-    Card {
-      VStack(alignment: .leading, spacing: 8) {
+    ModuleCard(icon: "globe.asia.australia.fill", title: "代理",
+               color: .pink,
+               desc: model.connected
+                 ? "当前出口（经隧道查询）"
+                 : "未连接，查到的是本地出口",
+               toggle: nil) {
+      NavigationLink(destination: ProxyListView(model: model)) {
         HStack {
-          Image(systemName: "globe.asia.australia.fill").foregroundColor(.pink)
-          Text("代理").font(.headline)
+          Text("全部节点").font(.title3)
           Spacer()
-          Button(fetchingIP ? "查询中…" : "查出口 IP") { fetchExitIP() }
-            .font(.caption)
-            .disabled(fetchingIP)
+          Text("\(model.profileNodes.count + model.nodes.count) 个")
+            .font(.subheadline).foregroundColor(.secondary)
+          Image(systemName: "chevron.right").font(.subheadline)
+            .foregroundColor(.secondary)
         }
-        NavigationLink(destination: ProxyListView(model: model)) {
-          HStack {
-            Text("全部节点").font(.subheadline)
-            Spacer()
-            Text("\(model.profileNodes.count + model.nodes.count) 个")
-              .font(.caption).foregroundColor(.secondary)
-            Image(systemName: "chevron.right").font(.caption)
-              .foregroundColor(.secondary)
-          }
-        }
-        .foregroundColor(.primary)
+      }
+      .foregroundColor(.primary)
+      HStack {
         Text(exitIP.isEmpty ? "未查询" : exitIP)
           .font(.title3).fontWeight(.semibold)
-        Text(model.connected
-          ? "当前出口（经隧道查询）"
-          : "未连接，查到的是本地出口")
-          .font(.caption).foregroundColor(.secondary)
+        Spacer()
+        Button(fetchingIP ? "查询中…" : "查出口 IP") { fetchExitIP() }
+          .font(.subheadline)
+          .disabled(fetchingIP)
       }
     }
   }
 
   private var networkCard: some View {
-    Card {
-      VStack(alignment: .leading, spacing: 8) {
-        HStack {
-          Image(systemName: "arrow.up.arrow.down.square.fill")
-            .foregroundColor(.orange)
-          Text("网络").font(.headline)
-          Spacer()
-          Text("连接数 \(model.connectionCount)")
-            .font(.caption).foregroundColor(.secondary)
+    ModuleCard(icon: "arrow.up.arrow.down.square.fill", title: "网络",
+               color: .orange,
+               desc: "Mihomo 引擎连接后每 5 秒刷新 · 连接数 \(model.connectionCount)",
+               toggle: nil) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("↓ \(formatBytes(model.downloadSpeed))/s")
+            .font(.title3).fontWeight(.semibold)
+          Text("下载 \(formatBytes(model.downloadTotal))")
+            .font(.subheadline).foregroundColor(.secondary)
         }
-        HStack {
-          VStack(alignment: .leading, spacing: 2) {
-            Text("↓ \(formatBytes(model.downloadSpeed))/s").font(.headline)
-            Text("下载 \(formatBytes(model.downloadTotal))")
-              .font(.caption).foregroundColor(.secondary)
-          }
-          Spacer()
-          VStack(alignment: .leading, spacing: 2) {
-            Text("↑ \(formatBytes(model.uploadSpeed))/s").font(.headline)
-            Text("上传 \(formatBytes(model.uploadTotal))")
-              .font(.caption).foregroundColor(.secondary)
-          }
+        Spacer()
+        VStack(alignment: .leading, spacing: 2) {
+          Text("↑ \(formatBytes(model.uploadSpeed))/s")
+            .font(.title3).fontWeight(.semibold)
+          Text("上传 \(formatBytes(model.uploadTotal))")
+            .font(.subheadline).foregroundColor(.secondary)
         }
-        Text("Mihomo 引擎连接后每 2 秒刷新。")
-          .font(.caption).foregroundColor(.secondary)
       }
     }
   }
