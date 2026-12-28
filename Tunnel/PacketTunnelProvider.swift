@@ -365,17 +365,40 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     if tsubasaConfigs[tag] != nil {
       switchTsubasaProxy(tag: tag)
     }
+    // tsubasa cold handshake can take ~20 s; the old fixed
+    // 5 s clash timeout made all four tsubasa nodes report
+    // timeout even when the tunnel itself worked. Mihomo
+    // knows the node by name in tsubasaKeys; sing-box by
+    // tsubasaConfigs.
+    let isTsubasa = tsubasaConfigs[tag] != nil || tsubasaKeys[tag] != nil
+    let timeoutMs = isTsubasa ? 20000 : 8000
     let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
     let encoded = tag.addingPercentEncoding(withAllowedCharacters: allowed) ?? tag
     var components = URLComponents(string: "http://127.0.0.1:9090/proxies/\(encoded)/delay")
     components?.queryItems = [
       URLQueryItem(name: "url", value: testURL ?? "https://www.gstatic.com/generate_204"),
-      URLQueryItem(name: "timeout", value: "5000"),
+      URLQueryItem(name: "timeout", value: String(timeoutMs)),
     ]
     guard let url = components?.url else { completionHandler?(nil); return }
     var request = URLRequest(url: url)
-    request.timeoutInterval = 8
-    URLSession.shared.dataTask(with: request) { data, _, _ in
+    request.timeoutInterval = Double(timeoutMs) / 1000 + 5
+    URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+      let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+      if code != 200 {
+        // Mihomo answers 503 {"message": "..."} on dial
+        // failure; pass it through so the app shows the
+        // reason instead of a bare timeout, and log it.
+        let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        self?.appendLog("delay \(tag) clash=\(code) \(text.prefix(160)) \(error?.localizedDescription ?? "")")
+        if let data, !text.isEmpty {
+          completionHandler?(data)
+        } else {
+          completionHandler?(
+            "{\"delay\":-1,\"message\":\"clash API \(code)\"}"
+              .data(using: .utf8))
+        }
+        return
+      }
       completionHandler?(data)
     }.resume()
   }
@@ -735,6 +758,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   func problem(_ text: String) -> NSError {
     log.error("\(text, privacy: .public)")
     appendLog("ERROR: \(text)")
+    flushLog()
     if let file = Shared.lastErrorFile {
       try? text.write(to: file, atomically: true, encoding: .utf8)
     }

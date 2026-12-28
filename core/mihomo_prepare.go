@@ -78,6 +78,13 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 			// OpenClash url-test/fallback groups may omit
 			// url/interval (router defaults); mihomo needs
 			// them or health checks never run.
+			// vernesong-only fields on any group type: upstream
+			// mihomo does not know them, and collectdata would
+			// write a huge CSV in the extension if it did.
+			for _, k := range []string{"uselightgbm", "collectdata",
+				"sample-rate", "prefer-asn", "policy-priority"} {
+				delete(g, k)
+			}
 			gt := strings.ToLower(scalarString(g["type"]))
 			if gt == "url-test" || gt == "fallback" || gt == "load-balance" {
 				if _, ok := g["url"]; !ok {
@@ -86,6 +93,13 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 				if _, ok := g["interval"]; !ok {
 					g["interval"] = 300
 				}
+				// Lazy health checks: a dozen url-test groups
+				// over ~200 provider nodes otherwise all dial
+				// at parse time inside the ~50 MB extension,
+				// which can jetsam before the tunnel connects
+				// (真机 2026-12-29 连不上). Lazy groups check
+				// when first used / delay-tested.
+				g["lazy"] = true
 			}
 			if !strings.EqualFold(scalarString(g["type"]), "smart") {
 				continue
@@ -222,6 +236,14 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 		delete(tun, "file-descriptor")
 	}
 	doc["tun"] = tun
+	// Inbound listeners the extension does not own: a stale
+	// mixed-port/dns listen bind failure must not kill start,
+	// and allow-lan is off anyway. TUN + clash API only.
+	for _, k := range []string{"mixed-port", "port", "socks-port",
+		"redir-port", "tproxy-port", "bind-address"} {
+		delete(doc, k)
+	}
+	delete(tun, "device")
 	doc["external-controller"] = "127.0.0.1:9090"
 	delete(doc, "secret")
 	doc["allow-lan"] = false
@@ -245,6 +267,15 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 		}
 	} else {
 		dns["enable"] = true
+		delete(dns, "listen")
+		// NE settings put the tunnel at 198.18.0.1/30 with DNS
+		// 198.18.0.2 hijacked by mihomo; a user fake-ip range
+		// elsewhere (e.g. 198.20.0.1/16) still routes via the
+		// default route, but aligning avoids fake IPs that
+		// look like real LAN hosts to the system.
+		if strings.EqualFold(scalarString(dns["enhanced-mode"]), "fake-ip") {
+			dns["fake-ip-range"] = "198.18.0.1/16"
+		}
 	}
 	// fallback-filter geoip loads the full MMDB at parse time;
 	// off in the extension (memory), domain/ipcidr filters stay.

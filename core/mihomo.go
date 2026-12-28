@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"sync"
@@ -283,7 +284,33 @@ func StartMihomo(yamlText, homeDir string) error {
 			}
 		}()
 	})
-	return hub.Parse([]byte(yamlText))
+	if err := hub.Parse([]byte(yamlText)); err != nil {
+		return err
+	}
+	// hub.Parse does not fail when the TUN listener cannot
+	// start (it only logs), so a "started" kernel can still
+	// black-hole everything. Verify the clash API answers;
+	// if not, fail the tunnel start with the kernel log tail
+	// instead of reporting connected with no traffic.
+	client := &http.Client{Timeout: time.Second}
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		resp, err := client.Get("http://127.0.0.1:9090/version")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			tail := MihomoLogs()
+			if len(tail) > 600 {
+				tail = tail[len(tail)-600:]
+			}
+			return fmt.Errorf("mihomo clash API not answering after start; kernel log tail: %s", tail)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // StopMihomo stops listeners and the tsubasa instance.

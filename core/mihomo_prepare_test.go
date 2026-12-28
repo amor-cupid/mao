@@ -93,3 +93,46 @@ func TestPrepareMihomoGlobalGoesProxy(t *testing.T) {
 		t.Errorf("global must rewrite to MATCH,PROXY only\n%s", y)
 	}
 }
+
+func TestPrepareMihomoExtensionStartLoad(t *testing.T) {
+	yamlText := `
+mixed-port: 7890
+bind-address: "*"
+dns:
+  enable: true
+  listen: 0.0.0.0:7874
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.20.0.1/16
+  nameserver: [223.5.5.5]
+tun:
+  enable: true
+  device: utun
+proxies:
+  - {name: vl-1, type: vless, server: 192.0.2.2, port: 443, uuid: 00000000-0000-0000-0000-000000000001}
+proxy-groups:
+  - {name: Auto, type: url-test, collectdata: true, include-all: true}
+  - {name: PROXY, type: select, proxies: [Auto, vl-1]}
+rules:
+  - MATCH,PROXY
+`
+	out, err := PrepareMihomo(yamlText, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var made map[string]string
+	if err := json.Unmarshal([]byte(out), &made); err != nil {
+		t.Fatal(err)
+	}
+	y := made["yaml"]
+	for _, want := range []string{"lazy: true", "fake-ip-range: 198.18.0.1/16"} {
+		if !strings.Contains(y, want) {
+			t.Errorf("prepared yaml missing %q\n%s", want, y)
+		}
+	}
+	for _, bad := range []string{"collectdata", "mixed-port", "bind-address",
+		"listen: 0.0.0.0:7874", "device: utun", "198.20.0.1"} {
+		if strings.Contains(y, bad) {
+			t.Errorf("prepared yaml still has %q\n%s", bad, y)
+		}
+	}
+}

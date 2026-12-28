@@ -802,6 +802,7 @@ final class TunnelModel: ObservableObject {
         connected ? "隧道已连接 \(selected?.name ?? "")" : "隧道已断开")
       if connected {
         Task { @MainActor in
+          await self.fetchEngine()
           // Providers fetch async in-kernel; poll a few times
           // so airport members appear without reopening the page.
           for delay in [1, 4, 10, 25] {
@@ -1329,8 +1330,10 @@ final class TunnelModel: ObservableObject {
     var seen = visited
     seen.insert(tag)
     var candidates: [String] = []
+    if let now = liveProxies[tag]?.now { candidates.append(now) }
     if let def = group.default { candidates.append(def) }
     candidates.append(contentsOf: group.outbounds)
+    candidates.append(contentsOf: liveProxies[tag]?.all ?? [])
     if group.includeAll == true || candidates.isEmpty {
       for (nodeTag, node) in zip(profileNodeTags, profileNodes) {
         if regexMatches(group.excludeFilter, node.name) { continue }
@@ -1359,29 +1362,93 @@ final class TunnelModel: ObservableObject {
   }
 
   func testDelays(tags: [String]) {
-    let limit = delayConcurrency
+    // Real bounded concurrency: the old version launched a
+    // batch of fire-and-forget tests, slept 600 ms, then
+    // launched the next, so testing PROXY (~60 members) dialed
+    // almost everything at once inside the extension and most
+    // timed out (真机 2026-12-29). Await each test; cap at 5.
+    let limit = max(1, min(delayConcurrency, 5))
     Task {
+      if connected, liveProxies.isEmpty {
+        await fetchLiveProxies()
+      }
       var index = 0
       while index < tags.count {
         let batch = Array(tags[index..<min(index + limit, tags.count)])
         await withTaskGroup(of: Void.self) { group in
           for tag in batch {
-            group.addTask { @MainActor in self.testDelay(tag: tag) }
+            group.addTask { @MainActor in
+              await self.testDelayAsync(tag: tag)
+            }
           }
         }
-        // testDelay is fire-and-forget through the tunnel; give
-        // the batch a moment before launching the next one.
-        try? await Task.sleep(nanoseconds: 600_000_000)
         index += limit
       }
     }
   }
 
   func testDelay(tag: String) {
+    Task { await testDelayAsync(tag: tag) }
+  }
+
+  /// Ask the extension which engine is live. connectedEngine
+  /// is only set by start() in this app session; after an app
+  /// restart with the tunnel still up it is empty, and delay
+  /// tests fell back to direct TCP (tsubasa/airport all
+  /// "超时") even though the kernel was running.
+  func fetchEngine() async {
+    guard connected,
+      let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "engine"))
+    else { return }
+    let reply: Data? = await withCheckedContinuation { cont in
+      do {
+        try session.sendProviderMessage(data) { cont.resume(returning: $0) }
+      } catch {
+        cont.resume(returning: nil)
+      }
+    }
+    if let reply, let text = String(data: reply, encoding: .utf8),
+      !text.isEmpty, connectedEngine != text
+    {
+      connectedEngine = text
+    }
+  }
+
+  private func testDelayAsync(tag: String) async {
     guard !testingTags.contains(tag) else { return }
-    // Group members are often groups (Global, region groups,
-    // tsubasa, AnyTLS): resolve to the actual node first, or the
-    // test fails with 找不到节点 <group>.
+    if connected, connectedEngine.isEmpty {
+      await fetchEngine()
+    }
+    if connected, liveProxies.isEmpty {
+      await fetchLiveProxies()
+    }
+    // Connected with a kernel engine: test the tag as-is
+    // through the clash API. Groups (region/url-test),
+    // airport provider nodes and type: tsubasa nodes all
+    // exist only in the kernel; resolving to a local profile
+    // node first made region groups test a wrong/empty node
+    // and tsubasa nodes test by direct TCP.
+    if connected, connectedEngine != "tsubasa",
+      delayMethod != "tcp"
+    {
+      if tag == "block" || tag == "REJECT" {
+        delayStatus = "测速: \(tag) 是拦截，无需测速"
+        return
+      }
+      let now = liveProxies[tag]?.now
+      let label = (now != nil && now != tag) ? "\(tag) → \(now!)" : tag
+      let isTsubasa = liveProxies[tag]?.type.lowercased() == "tsubasa"
+        || profileNodes.contains {
+          $0.name == tag && $0.protocolName == "tsubasa"
+        }
+      await kernelDelay(
+        tag: tag, label: label, isTsubasa: isTsubasa)
+      return
+    }
+    // Offline (or tsubasa engine / TCP method): resolve to a
+    // local node and TCP-handshake it. UDP-only protocols
+    // cannot answer TCP; say 连接后测 instead of fake 超时.
     let resolvedTag: String
     let node: NodeItem?
     switch resolveDelayTarget(tag: tag) {
@@ -1395,107 +1462,108 @@ final class TunnelModel: ObservableObject {
       delayStatus = "测速: \(tag) 是拦截，无需测速"
       return
     case .emptyGroup(let groupTag):
-      delays[tag] = -1
-      delayStatus = "测速失败: \(groupTag) 组内暂无节点，先拉取机场订阅或检查成员"
-      error = delayStatus
+      delays.removeValue(forKey: tag)
+      delayStatus = connected
+        ? "测速失败: \(groupTag) 组内暂无节点，机场订阅可能还没拉到，看工具页日志 provider 行"
+        : "测速: \(groupTag) 是机场/地区组，连接后测（节点在内核里）"
       return
     case .unknown:
-      // Airport provider nodes exist only in the kernel; test
-      // them by name through the clash API when connected.
-      if connected, liveProxies[tag] != nil {
-        resolvedTag = tag
-        node = nil
-      } else {
-        delays[tag] = -1
-        delayStatus = "测速失败: 找不到节点或策略组 \(tag)"
-        error = delayStatus
-        return
-      }
-    }
-    let label = resolvedTag == tag ? tag : "\(tag) → \(resolvedTag)"
-    // Unconnected (or tsubasa engine): direct TCP handshake to
-    // the node itself, so 测速 still answers instead of nothing.
-    guard connected,
-      useSingBoxEngine || connectedEngine == "mihomo"
-        || liveProxies[resolvedTag] != nil
-    else {
-      directTCPDelay(tag: tag, resolvedTag: resolvedTag, node: node, label: label)
+      delays.removeValue(forKey: tag)
+      delayStatus = connected
+        ? "测速失败: 找不到节点或策略组 \(tag)"
+        : "测速: \(tag) 连接后测（机场节点在内核里）"
       return
     }
+    let label = resolvedTag == tag ? tag : "\(tag) → \(resolvedTag)"
+    if let node,
+      ["tsubasa", "hysteria2", "hysteria", "tuic", "wireguard"]
+        .contains(node.protocolName.lowercased())
+    {
+      delays.removeValue(forKey: tag)
+      delayStatus = "测速: \(label) 是 UDP 协议，连接后走内核测速"
+      return
+    }
+    await directTCPDelay(
+      tag: tag, resolvedTag: resolvedTag, node: node, label: label)
+  }
+
+  /// One clash-API delay test via the extension (127.0.0.1:9090
+  /// only listens there). Awaits the reply or the timeout so
+  /// batch tests stay bounded.
+  private func kernelDelay(tag: String, label: String, isTsubasa: Bool) async {
     guard let session = manager?.connection as? NETunnelProviderSession
     else {
       delayStatus = "测速失败: 隧道会话不存在，先重连"
       error = delayStatus
       return
     }
-    var testURL = profile?.node_meta?[resolvedTag]?.delay_test_url
-      ?? profile?.node_meta?[tag]?.delay_test_url
+    let testURL = profile?.node_meta?[tag]?.delay_test_url
       ?? "https://www.gstatic.com/generate_204"
-    if delayMethod == "tcp", let node, node.port > 0 {
-      testURL = "tcp://\(node.server):\(node.port)"
-    }
     guard
       let data = try? JSONEncoder().encode(
-        TunnelRequest(op: "delay", tag: resolvedTag, url: testURL))
+        TunnelRequest(op: "delay", tag: tag, url: testURL))
     else {
       delayStatus = "测速失败: 请求编码错误"
       return
     }
     testingTags.insert(tag)
     delayStatus = "测速中: \(label)…"
-    // Reply may never come (extension busy/dead): time out
-    // visibly instead of spinning forever.
-    let timeoutSeconds: UInt64 = (node?.isSingBox == false) ? 25 : 8
-    Task { @MainActor in
-      try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
-      if testingTags.contains(tag) {
-        testingTags.remove(tag)
-        delays[tag] = -1
-        delayStatus = "测速超时: \(label)（\(timeoutSeconds)秒无回复）"
-      }
-    }
-    do {
-      try session.sendProviderMessage(data) { [weak self] reply in
-        Task { @MainActor in
-          guard let self, self.testingTags.contains(tag) else { return }
-          self.testingTags.remove(tag)
-          if let reply, let text = String(data: reply, encoding: .utf8),
-            text.hasPrefix("engine:")
-          {
-            self.delayStatus = "当前是 tsubasa 模式，改直连测速"
-            self.directTCPDelay(
-              tag: tag, resolvedTag: resolvedTag, node: node, label: label)
-            return
-          }
-          if let reply,
-            let doc = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
-            let delay = (doc["delay"] as? NSNumber)?.intValue
-          {
-            self.delays[tag] = delay
-            self.delays[resolvedTag] = delay
-            self.delayStatus = delay < 0
-              ? "测速超时: \(label)" : "测速完成: \(label) \(delay) ms"
-          } else {
-            self.delays[tag] = -1
-            self.delayStatus = "测速失败: \(label) 无回复"
+    defer { testingTags.remove(tag) }
+    // tsubasa handshake can take up to ~20 s on a cold start.
+    let timeoutSeconds: UInt64 = isTsubasa ? 25 : 12
+    let reply: Data? = await withTaskGroup(of: Data?.self) { group in
+      group.addTask {
+        await withCheckedContinuation { cont in
+          do {
+            try session.sendProviderMessage(data) {
+              cont.resume(returning: $0)
+            }
+          } catch {
+            cont.resume(returning: nil)
           }
         }
       }
-    } catch {
-      testingTags.remove(tag)
-      delays[tag] = -1
-      delayStatus = "测速失败: \(error.localizedDescription)"
-      self.error = delayStatus
+      group.addTask {
+        try? await Task.sleep(
+          nanoseconds: timeoutSeconds * 1_000_000_000)
+        return nil
+      }
+      let first = await group.next() ?? nil
+      group.cancelAll()
+      return first
     }
+    if let reply, let text = String(data: reply, encoding: .utf8),
+      text.hasPrefix("engine:")
+    {
+      delays.removeValue(forKey: tag)
+      delayStatus = "测速: 当前是 tsubasa 引擎，\(label) 连接 Mihomo 后测"
+      return
+    }
+    if let reply,
+      let doc = (try? JSONSerialization.jsonObject(with: reply))
+        as? [String: Any]
+    {
+      if let delay = (doc["delay"] as? NSNumber)?.intValue, delay >= 0 {
+        delays[tag] = delay
+        delayStatus = "测速完成: \(label) \(delay) ms"
+        return
+      }
+      if let message = doc["message"] as? String, !message.isEmpty {
+        delays[tag] = -1
+        delayStatus = "测速失败: \(label) \(message)"
+        return
+      }
+    }
+    delays[tag] = -1
+    delayStatus = "测速超时: \(label)（\(timeoutSeconds)秒）"
   }
 
   /// TCP handshake timing straight from the app; works before
-  /// connecting. UDP-only nodes (tsubasa/hy2/tuic) may refuse
-  /// TCP, which is reported as such, not as node-down. A nil node
-  /// means direct: handshake to the test host itself.
+  /// connecting for TCP protocols. A nil node means direct:
+  /// handshake to the test host itself.
   private func directTCPDelay(
     tag: String, resolvedTag: String, node: NodeItem?, label: String
-  ) {
+  ) async {
     let host = node?.server ?? "www.gstatic.com"
     let portNumber = node?.port ?? 443
     guard portNumber > 0, portNumber <= 65535,
@@ -1508,42 +1576,39 @@ final class TunnelModel: ObservableObject {
     }
     testingTags.insert(tag)
     delayStatus = "直连测速中: \(label)…"
+    defer { testingTags.remove(tag) }
     let start = Date()
     let conn = NWConnection(
       host: NWEndpoint.Host(host), port: port, using: .tcp)
-    let done = DoneFlag()
-    conn.stateUpdateHandler = { [weak self] state in
-      let finish: (Int, String) -> Void = { delay, note in
+    let delay: Int = await withCheckedContinuation { cont in
+      let done = DoneFlag()
+      let finish: (Int) -> Void = { value in
         guard done.claim() else { return }
         conn.cancel()
-        Task { @MainActor in
-          guard let self else { return }
-          self.testingTags.remove(tag)
-          self.delays[tag] = delay
-          self.delays[resolvedTag] = delay
-          self.delayStatus = note
+        cont.resume(returning: value)
+      }
+      conn.stateUpdateHandler = { state in
+        switch state {
+        case .ready:
+          finish(Int(Date().timeIntervalSince(start) * 1000))
+        case .failed, .cancelled:
+          finish(-1)
+        default:
+          break
         }
       }
-      switch state {
-      case .ready:
-        let ms = Int(Date().timeIntervalSince(start) * 1000)
-        finish(ms, "直连测速: \(label) \(ms) ms（TCP 握手）")
-      case .failed, .cancelled:
-        finish(-1, "直连测速失败: \(label)（UDP 节点 TCP 不通属正常，连接后测）")
-      default:
-        break
+      conn.start(queue: .global(qos: .utility))
+      DispatchQueue.global(qos: .utility).asyncAfter(
+        deadline: .now() + 5
+      ) {
+        finish(-1)
       }
     }
-    conn.start(queue: .global(qos: .utility))
-    Task { @MainActor in
-      try? await Task.sleep(nanoseconds: 5_000_000_000)
-      if testingTags.contains(tag) {
-        conn.cancel()
-        testingTags.remove(tag)
-        delays[tag] = -1
-        delayStatus = "直连测速超时: \(label)（5秒）"
-      }
-    }
+    delays[tag] = delay
+    delays[resolvedTag] = delay
+    delayStatus = delay >= 0
+      ? "直连测速: \(label) \(delay) ms（TCP 握手）"
+      : "直连测速失败: \(label)（未连接时仅 TCP 握手，连接后走内核测）"
   }
 
   /// Rebuild the default profile from current sing-box nodes. Only
@@ -2868,7 +2933,11 @@ final class TunnelModel: ObservableObject {
 
 
   func start() async {
-    guard !startInProgress, displayNode != nil else { return }
+    guard !startInProgress else { return }
+    guard displayNode != nil else {
+      error = "连接失败: 没有可用节点，先导入配置文件"
+      return
+    }
     let selected = displayNode!
     startInProgress = true
     defer { startInProgress = false }
