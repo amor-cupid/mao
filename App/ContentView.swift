@@ -114,14 +114,19 @@ private struct HomeView: View {
               VStack(alignment: .leading, spacing: 8) {
                 Text("策略组").font(.headline)
                 ForEach(groups) { group in
-                  HStack {
-                    Text(group.tag)
-                    Spacer()
-                    Text(group.type == "urltest" ? "自动测速" : "手动选择")
-                      .font(.caption).foregroundColor(.secondary)
-                    Text(group.default ?? group.outbounds.first ?? "")
-                      .font(.caption).foregroundColor(.accentColor)
+                  NavigationLink(destination: GroupDetailView(model: model, groupTag: group.tag)) {
+                    HStack {
+                      Text(group.tag)
+                      Spacer()
+                      Text(group.type == "urltest" ? "自动测速" : "手动选择")
+                        .font(.caption).foregroundColor(.secondary)
+                      Text(group.default ?? group.outbounds.first ?? "")
+                        .font(.caption).foregroundColor(.accentColor)
+                      Image(systemName: "chevron.right")
+                        .font(.caption).foregroundColor(.secondary)
+                    }
                   }
+                  .foregroundColor(.primary)
                 }
               }
             }
@@ -179,17 +184,45 @@ private struct NodesView: View {
           }
           .onDelete { model.delete(at: $0) }
         }
+        if !model.profileNodes.isEmpty {
+          Section("配置节点") {
+            ForEach(Array(model.profileNodes.enumerated()), id: \.element.id) { idx, node in
+              Button { model.selectProfileNode(node) } label: {
+                HStack {
+                  Image(systemName: "bolt.horizontal.circle")
+                    .foregroundColor(.accentColor)
+                  VStack(alignment: .leading) {
+                    Text(node.name).foregroundColor(.primary)
+                    Text("\(node.protocolName) · \(node.server):\(node.port)")
+                      .font(.caption).foregroundColor(.secondary)
+                  }
+                  Spacer()
+                  delayLabel(model, tag: model.profileNodeTags[idx])
+                  if model.selected?.id == node.id {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                  }
+                }
+              }
+            }
+          }
+        }
         if let groups = model.profile?.groups, !groups.isEmpty {
           Section("策略组") {
             ForEach(groups) { group in
-              VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                  Text(group.tag).font(.headline)
-                  Spacer()
-                  Text(group.type).font(.caption).foregroundColor(.secondary)
+              NavigationLink(destination: GroupDetailView(model: model, groupTag: group.tag)) {
+                VStack(alignment: .leading, spacing: 4) {
+                  HStack {
+                    Text(group.tag).font(.headline)
+                    Spacer()
+                    Text(group.type == "urltest" ? "自动测速" : "手动选择")
+                      .font(.caption).foregroundColor(.secondary)
+                    Text(group.default ?? group.outbounds.first ?? "")
+                      .font(.caption).foregroundColor(.accentColor)
+                  }
+                  Text(group.outbounds.joined(separator: " · "))
+                    .font(.caption).foregroundColor(.secondary)
+                    .lineLimit(2)
                 }
-                Text(group.outbounds.joined(separator: " · "))
-                  .font(.caption).foregroundColor(.secondary)
               }
             }
           }
@@ -223,6 +256,87 @@ private struct NodesView: View {
         }
       }
     }
+  }
+}
+
+/// Latency badge from the clash API delay test.
+private func delayLabel(_ model: TunnelModel, tag: String) -> some View {
+  Group {
+    if model.testingTags.contains(tag) {
+      ProgressView()
+    } else if let delay = model.delays[tag] {
+      Text(delay < 0 ? "超时" : "\(delay) ms")
+        .font(.caption)
+        .foregroundColor(delay < 0 ? .red : (delay < 300 ? .green : .orange))
+    }
+  }
+}
+
+/// One policy group: selector members are tappable (saved as the
+/// group default, live-switched when connected); urltest members
+/// are display-only because the engine picks the fastest itself.
+private struct GroupDetailView: View {
+  @ObservedObject var model: TunnelModel
+  let groupTag: String
+  var group: ProfileDoc.Group? {
+    model.profile?.groups?.first { $0.tag == groupTag }
+  }
+  var body: some View {
+    List {
+      if let group {
+        Section {
+          ForEach(group.outbounds, id: \.self) { member in
+            memberRow(group: group, member: member)
+          }
+        } header: {
+          Text(group.type == "urltest" ? "自动测速，引擎选最快" : "点选成员，重连生效")
+        } footer: {
+          Text("测速需要先连接 sing-box 节点。")
+        }
+      } else {
+        Text("策略组不存在").foregroundColor(.secondary)
+      }
+    }
+    .navigationTitle(groupTag)
+  }
+
+  @ViewBuilder
+  private func memberRow(group: ProfileDoc.Group, member: String) -> some View {
+    let isCurrent = group.type == "selector"
+      && (group.default ?? group.outbounds.first) == member
+    HStack {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(member)
+        Text(memberKind(member)).font(.caption).foregroundColor(.secondary)
+      }
+      Spacer()
+      delayLabel(model, tag: member)
+      Button("测速") { model.testDelay(tag: member) }
+        .font(.caption)
+        .buttonStyle(.bordered)
+      if isCurrent {
+        Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+      }
+    }
+    .contentShape(Rectangle())
+    .onTapGesture {
+      if group.type == "selector" {
+        model.selectGroupMember(groupTag: group.tag, member: member)
+      }
+    }
+  }
+
+  private func memberKind(_ member: String) -> String {
+    if member == "direct" { return "直连" }
+    if member == "block" { return "拦截" }
+    if let idx = model.profileNodeTags.firstIndex(of: member) {
+      let node = model.profileNodes[idx]
+      return "\(node.protocolName) · \(node.server):\(node.port)"
+    }
+    if (model.profile?.groups ?? []).contains(where: { $0.tag == member }) {
+      return "策略组"
+    }
+    return "出站"
   }
 }
 

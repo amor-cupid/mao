@@ -41,3 +41,4 @@
 - 配置生成与密钥派生在 App 进程；sing-box 配置用真 sing-box 二进制 check 验证后再交付。
 - 编译能过不等于真机能用：三协议连通、分流效果、扩展内存都要用户真机测，不要提前声称可用。
 - UI 开关点了没反应（2026-12-28 真机）：只有 tsubasa 节点时 profileText 为空（regenerateProfile 无 sing-box 节点直接 return），模式 Picker 和 Fake-IP/CN 直连 Toggle 的 mutateProfile 解析空串失败静默 no-op，控件弹回；配置页也一片空白。修法：profile 永远有 starter 底稿（ensureProfile），mutate 直接持久化不走 BuildProfile 编译校验（底稿无节点编译不过，校验留给保存/启动），regenerate 保留 mode/DNS 且只在 sing-box 节点变化时重建。教训：控件绑定的状态文档不能是空的，写入失败不能静默。
+- 策略组选不了（2026-12-28 真机）：导入配置后节点页策略组只是纯文本成员列表，无点选入口；profile 里的节点也不进节点列表，用户只看到 tsubasa 节点。修法：策略组点开详情页，selector 成员可点选并保存为 profile 的 default（重连生效，已连接时经 clash API PUT /proxies/<组> 实时切换），urltest 只展示自动测速；配置节点单独成段显示（tag 按 Go uniqueTag 规则去重），点选同步 Proxy 组 default 且把 selected 切到 sing-box 节点，否则 start() 仍走 tsubasa 隧道、profile 不生效。测速走 clash API GET /proxies/<tag>/delay，需 sing-box 已连接。

@@ -76,6 +76,9 @@ final class TunnelModel: ObservableObject {
   @Published var downloadSpeed: Int64 = 0
   @Published var connectionCount = 0
   @Published var subscriptionURL = ""
+  /// Latency from the clash API delay test, keyed by outbound tag.
+  @Published var delays: [String: Int] = [:]
+  @Published var testingTags: Set<String> = []
   private var lastStatsAt: Date?
 
   private var manager: NETunnelProviderManager?
@@ -138,6 +141,11 @@ final class TunnelModel: ObservableObject {
     profileText = UserDefaults.standard.string(forKey: profileKey) ?? ""
     subscriptionURL = UserDefaults.standard.string(forKey: subscriptionKey) ?? ""
     ensureProfile()
+    // Selected may be a profile node (imported config), which is not
+    // in the manually-added nodes list.
+    if selected == nil, let raw = UserDefaults.standard.string(forKey: selectedKey) {
+      selected = profileNodes.first { $0.raw == raw }
+    }
     // Upgrade path: sing-box nodes saved but profile never built.
     if (profile?.nodes ?? []).isEmpty, nodes.contains(where: \.isSingBox) {
       regenerateProfile()
@@ -191,6 +199,132 @@ final class TunnelModel: ObservableObject {
   func select(_ node: NodeItem) {
     selected = node
     persist()
+  }
+
+  /// Nodes that live in the imported profile (config file), parsed
+  /// for display. Their outbound tags follow the Go core's rule
+  /// (link name, deduplicated with -2/-3 suffixes, direct/block
+  /// pre-seeded), so group membership matches what BuildProfile
+  /// compiles. Without this the imported nodes were invisible and
+  /// only the tsubasa node showed in the list (真机反馈 2026-12-28).
+  var profileNodes: [NodeItem] {
+    let links = (profile?.nodes ?? []).joined(separator: "\n")
+    guard !links.isEmpty else { return [] }
+    var parseError: NSError?
+    let json = CoreParseLinks(links, &parseError)
+    guard parseError == nil, let data = json.data(using: .utf8),
+      let parsed = try? JSONDecoder().decode([NodeItem].self, from: data)
+    else { return [] }
+    return parsed
+  }
+
+  /// Outbound tag per profile node, same order as profileNodes.
+  var profileNodeTags: [String] {
+    var seen: Set<String> = ["direct", "block"]
+    return profileNodes.map { node in
+      var tag = node.name.trimmingCharacters(in: .whitespaces)
+      if tag.isEmpty { tag = "node" }
+      let base = tag
+      var i = 2
+      while seen.contains(tag) { tag = "\(base)-\(i)"; i += 1 }
+      seen.insert(tag)
+      return tag
+    }
+  }
+
+  func tag(forProfileNode node: NodeItem) -> String? {
+    let nodes = profileNodes
+    guard let idx = nodes.firstIndex(where: { $0.raw == node.raw }) else { return nil }
+    return profileNodeTags[idx]
+  }
+
+  /// Tap a profile node: select it for the next start and point the
+  /// Proxy selector (if present) at it, so rules/final follow.
+  func selectProfileNode(_ node: NodeItem) {
+    selected = node
+    persist()
+    if let tag = tag(forProfileNode: node),
+      (profile?.groups ?? []).contains(where: { $0.tag == "Proxy" && $0.type == "selector" })
+    {
+      setGroupDefault("Proxy", member: tag)
+    }
+  }
+
+  /// Tap a group member (selector only; urltest picks by itself).
+  /// Saves the choice as the group's default in the profile so it
+  /// survives reconnect, switches the live selector through the
+  /// clash API when already connected, and makes sure the selected
+  /// node is a sing-box one so start() actually runs the profile
+  /// instead of the tsubasa tunnel.
+  func selectGroupMember(groupTag: String, member: String) {
+    setGroupDefault(groupTag, member: member)
+    if let idx = profileNodeTags.firstIndex(of: member) {
+      selected = profileNodes[idx]
+      persist()
+    } else if selected?.isSingBox != true, let first = profileNodes.first {
+      selected = first
+      persist()
+    }
+    Task { await applyLiveSelection(groupTag: groupTag, member: member) }
+  }
+
+  private func setGroupDefault(_ groupTag: String, member: String) {
+    mutateProfile { doc in
+      guard var groups = doc["groups"] as? [[String: Any]] else { return }
+      for i in groups.indices where (groups[i]["tag"] as? String) == groupTag {
+        groups[i]["default"] = member
+      }
+      doc["groups"] = groups
+    }
+  }
+
+  /// Live-switch a selector via the local clash API; harmless
+  /// no-op when the sing-box engine is not running (the saved
+  /// default applies on the next reconnect either way).
+  private func applyLiveSelection(groupTag: String, member: String) async {
+    guard connected, let url = clashURL("/proxies/\(groupTag)") else { return }
+    var request = URLRequest(url: url)
+    request.httpMethod = "PUT"
+    request.httpBody = try? JSONSerialization.data(withJSONObject: ["name": member])
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    _ = try? await URLSession.shared.data(for: request)
+  }
+
+  private func clashURL(_ path: String) -> URL? {
+    let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+    let encoded = path.split(separator: "/").map {
+      String($0).addingPercentEncoding(withAllowedCharacters: allowed) ?? String($0)
+    }.joined(separator: "/")
+    return URL(string: "http://127.0.0.1:9090/\(encoded)")
+  }
+
+  /// Latency test one outbound through the clash API (needs the
+  /// sing-box engine connected; tsubasa mode has no such API).
+  func testDelay(tag: String) {
+    guard connected else {
+      error = "先连接 sing-box 节点再测速"
+      return
+    }
+    guard !testingTags.contains(tag),
+      var components = clashURL("/proxies/\(tag)/delay").flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) })
+    else { return }
+    components.queryItems = [
+      URLQueryItem(name: "url", value: "https://www.gstatic.com/generate_204"),
+      URLQueryItem(name: "timeout", value: "5000"),
+    ]
+    guard let url = components.url else { return }
+    testingTags.insert(tag)
+    Task {
+      defer { testingTags.remove(tag) }
+      if let (data, _) = try? await URLSession.shared.data(from: url),
+        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let delay = (doc["delay"] as? NSNumber)?.intValue
+      {
+        delays[tag] = delay
+      } else {
+        delays[tag] = -1
+      }
+    }
   }
 
   /// Rebuild the default profile from current sing-box nodes. Only
