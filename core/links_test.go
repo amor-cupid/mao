@@ -86,7 +86,7 @@ func TestParseVLESSReality(t *testing.T) {
 func TestParseLinksBlob(t *testing.T) {
 	blob := "\nnot a link\n" +
 		"hy2://fakepass@192.0.2.2:443#hy2\n" +
-		"ss://whatever@192.0.2.9:8388#unsupported\n" +
+		"ss://YWVzLTI1Ni1nY206ZmFrZXB3@192.0.2.9:8388#ss-a\n" +
 		"tsubasa://fakepass@192.0.2.1:15300?obfs=tls#tsu\n"
 	out, err := ParseLinks(blob)
 	if err != nil {
@@ -96,7 +96,7 @@ func TestParseLinksBlob(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &nodes); err != nil {
 		t.Fatal(err)
 	}
-	if len(nodes) != 2 || nodes[0].Protocol != "hysteria2" || nodes[1].Protocol != "tsubasa" {
+	if len(nodes) != 3 || nodes[0].Protocol != "hysteria2" || nodes[1].Protocol != "shadowsocks" || nodes[1].Method != "aes-256-gcm" || nodes[2].Protocol != "tsubasa" {
 		t.Fatalf("bad nodes: %+v", nodes)
 	}
 }
@@ -106,7 +106,7 @@ func TestParseLinkErrors(t *testing.T) {
 		"",
 		"vless://@192.0.2.4:443#no-uuid",
 		"vless://00000000-0000-4000-8000-000000000000@192.0.2.4:443?type=ws#ws",
-		"trojan://fakepass@192.0.2.5:443#trojan",
+		"unknownproto://fakepass@192.0.2.5:443#x",
 		"hysteria2://fakepass@192.0.2.2:99999#badport",
 	} {
 		if _, err := ParseLink(link); err == nil {

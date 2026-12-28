@@ -65,10 +65,12 @@ func TestConvertClashYAML(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &prof); err != nil {
 		t.Fatal(err)
 	}
-	if len(prof.Nodes) != 3 || len(prof.Groups) != 3 {
+	// Snell is kept as a node (YAML round-trip) even though
+	// sing-box has no Snell outbound; compile excludes it.
+	if len(prof.Nodes) != 4 || len(prof.Groups) != 3 {
 		t.Fatalf("nodes=%d groups=%d", len(prof.Nodes), len(prof.Groups))
 	}
-	if len(prof.Skipped) != 1 || !strings.Contains(prof.Skipped[0], "snell") {
+	if len(prof.Skipped) != 0 {
 		t.Fatalf("skipped=%v", prof.Skipped)
 	}
 	if prof.Final != "Proxy" || prof.RuleSetURLs["youtube"] == "" {
@@ -131,7 +133,6 @@ func TestGenerateCA(t *testing.T) {
 	}
 }
 
-
 func TestProfileToClashYAMLRoundTrip(t *testing.T) {
 	profJSON, err := ConvertClashYAML(clashSample)
 	if err != nil {
@@ -157,7 +158,7 @@ func TestProfileToClashYAMLRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(again), &prof); err != nil {
 		t.Fatal(err)
 	}
-	if len(prof.Nodes) != 3 || prof.MixedPort != 7890 || prof.Sniffer == nil || !*prof.Sniffer {
+	if len(prof.Nodes) != 4 || prof.MixedPort != 7890 || prof.Sniffer == nil || !*prof.Sniffer {
 		t.Fatalf("roundtrip nodes=%d mixed=%d sniffer=%v", len(prof.Nodes), prof.MixedPort, prof.Sniffer)
 	}
 	built, err := BuildProfile(again)
@@ -262,5 +263,152 @@ func TestProcessRulesKeptWithIOSNote(t *testing.T) {
 	yamlOut, err := ProfileToClashYAML(profJSON)
 	if err != nil || !strings.Contains(yamlOut, "PROCESS-NAME,WeChat,DIRECT") {
 		t.Fatalf("yaml roundtrip lost process rule: %v", err)
+	}
+}
+
+func TestDNSFullFieldsAndRuleDedupe(t *testing.T) {
+	yamlText := `
+mode: rule
+hosts:
+  router.lan: 192.168.1.1
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.0/15
+  fake-ip-range6: fc00::/18
+  fake-ip-filter-mode: blacklist
+  fake-ip-filter: ["+.lan"]
+  default-nameserver: [223.5.5.5, 119.29.29.29]
+  nameserver: ["https://223.5.5.5/dns-query", 119.29.29.29]
+  fallback: ["https://1.1.1.1/dns-query", "tls://8.8.8.8"]
+  fallback-filter: {geoip: true, geoip-code: CN, ipcidr: ["240.0.0.0/4"], domain: ["+.google.com"]}
+  proxy-server-nameserver: [223.5.5.5]
+  direct-nameserver: ["https://223.6.6.6/dns-query"]
+  nameserver-policy:
+    "geosite:cn": [223.5.5.5]
+    "+.apple.com": "https://223.5.5.5/dns-query"
+  respect-rules: false
+  use-hosts: true
+proxies:
+  - {name: hy2-a, type: hysteria2, server: 192.0.2.1, port: 443, password: fakepw, dialer-proxy: DIRECT, interface-name: en0, remark: test-node, delay-test-url: "https://example.com/generate_204"}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [hy2-a, DIRECT]}
+rules:
+  - GEOSITE,CN,DIRECT
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - DOMAIN-SUFFIX,example.com,DIRECT
+  - MATCH,Proxy
+`
+	profJSON, err := ConvertClashYAML(yamlText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prof Profile
+	if err := json.Unmarshal([]byte(profJSON), &prof); err != nil {
+		t.Fatal(err)
+	}
+	if prof.Hosts["router.lan"][0] != "192.168.1.1" ||
+		prof.DNS.Listen != "0.0.0.0:1053" ||
+		len(prof.DNS.NameserverPolicy["geosite:cn"]) != 1 ||
+		prof.NodeMeta["hy2-a"].InterfaceName != "en0" {
+		t.Fatalf("dns/hosts/meta lost: %+v", prof.DNS)
+	}
+	built, err := BuildProfile(profJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"dns-hosts", "router.lan", "dns-default-0", "dns-proxy-0",
+		"dns-policy-", "dns-direct-0", "dns-fb-1", "ipv4_only",
+		"bind_interface", "en0", "default_domain_resolver",
+	} {
+		if !strings.Contains(built, want) {
+			t.Fatalf("built missing %s\n%s", want, built)
+		}
+	}
+	if strings.Count(built, `"rule_set": "geosite-cn"`) > 2 {
+		t.Fatalf("geosite-cn duplicated in built config\n%s", built)
+	}
+	yamlOut, err := ProfileToClashYAML(profJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"proxy-server-nameserver:", "direct-nameserver:",
+		"fallback-filter:", "fake-ip-filter-mode:", "hosts:",
+		"dialer-proxy:", "interface-name: en0", "remark: test-node",
+	} {
+		if !strings.Contains(yamlOut, want) {
+			t.Fatalf("yaml missing %s\n%s", want, yamlOut)
+		}
+	}
+	if strings.Count(strings.ToLower(yamlOut), "geosite,cn,direct") != 1 {
+		t.Fatalf("yaml GEOSITE CN duplicated\n%s", yamlOut)
+	}
+}
+
+func TestAllProxyTypes(t *testing.T) {
+	yamlText := `
+proxies:
+  - {name: direct-a, type: direct}
+  - {name: http-a, type: http, server: 192.0.2.1, port: 8080, username: u, password: fakepw}
+  - {name: socks-a, type: socks5, server: 192.0.2.2, port: 1080}
+  - {name: ss-a, type: ss, server: 192.0.2.3, port: 8388, cipher: aes-256-gcm, password: fakepw}
+  - {name: trojan-a, type: trojan, server: 192.0.2.4, port: 443, password: fakepw, sni: www.microsoft.com}
+  - {name: anytls-a, type: anytls, server: 192.0.2.5, port: 8443, password: fakepw}
+  - {name: hy1-a, type: hysteria, server: 192.0.2.6, port: 443, auth-str: fakepw, up: 50, down: 100}
+  - {name: hy2-a, type: hysteria2, server: 192.0.2.7, port: 443, password: fakepw}
+  - {name: vless-a, type: vless, server: 192.0.2.8, port: 443, uuid: 00000000-0000-4000-8000-000000000001}
+  - {name: vmess-a, type: vmess, server: 192.0.2.9, port: 443, uuid: 00000000-0000-4000-8000-000000000002, cipher: auto, network: ws, ws-opts: {path: /ws, headers: {Host: example.com}}, tls: true}
+  - {name: tuic-a, type: tuic, server: 192.0.2.10, port: 443, uuid: 00000000-0000-4000-8000-000000000003, password: fakepw, congestion-controller: bbr}
+  - {name: snell-a, type: snell, server: 192.0.2.11, port: 10086, psk: fakepw, version: 4}
+  - {name: tt-a, type: trusttunnel, server: 192.0.2.12, port: 443, username: u, password: fakepw}
+  - {name: tsu-a, type: tsubasa, server: 192.0.2.13, port: 15300, password: fakepw}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [hy2-a, ss-a, trojan-a, vmess-a, tuic-a, DIRECT]}
+rules:
+  - MATCH,Proxy
+`
+	profJSON, err := ConvertClashYAML(yamlText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prof Profile
+	if err := json.Unmarshal([]byte(profJSON), &prof); err != nil {
+		t.Fatal(err)
+	}
+	if len(prof.Nodes) != 14 {
+		t.Fatalf("nodes=%d %v", len(prof.Nodes), prof.Skipped)
+	}
+	built, err := BuildProfile(profJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`\"type\": \"http\"`, `\"type\": \"socks\"`, `\"type\": \"shadowsocks\"`,
+		`\"type\": \"trojan\"`, `\"type\": \"hysteria\"`, `\"type\": \"vmess\"`,
+		`\"type\": \"tuic\"`, `\"type\": \"direct\"`, "congestion_control",
+	} {
+		if !strings.Contains(built, want) {
+			t.Fatalf("built missing %s", want)
+		}
+	}
+	if strings.Contains(built, "snell-a") || strings.Contains(built, "tt-a") {
+		t.Fatal("unsupported protocols must be excluded from sing-box config")
+	}
+	yamlOut, err := ProfileToClashYAML(profJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"type: direct", "type: ss", "type: socks5",
+		"type: trojan", "type: vmess", "type: tuic", "type: snell",
+		"type: trusttunnel", "type: tsubasa"} {
+		if !strings.Contains(yamlOut, want) {
+			t.Fatalf("yaml missing %s\n%s", want, yamlOut)
+		}
 	}
 }

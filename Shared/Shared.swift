@@ -34,4 +34,6 @@ enum Shared {
 struct TunnelRequest: Codable {
   var op: String
   var tag: String?
+  /// Delay-test URL from the node's form field, when set.
+  var url: String?
 }

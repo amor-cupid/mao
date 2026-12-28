@@ -13,7 +13,17 @@ struct NodeItem: Identifiable, Codable, Equatable {
     case protocolName = "protocol"
     case name, server, port, raw
   }
-  var isSingBox: Bool { protocolName != "tsubasa" }
+  var isSingBox: Bool {
+    protocolName != "tsubasa" && protocolName != "snell"
+      && protocolName != "trusttunnel"
+  }
+  var unsupportedNote: String? {
+    switch protocolName {
+    case "snell": return "sing-box 内核不支持 Snell，节点保留在配置里但不参与连接"
+    case "trusttunnel": return "sing-box 内核不支持 TrustTunnel，节点保留在配置里但不参与连接"
+    default: return nil
+    }
+  }
 }
 
 /// Mirror of core.Profile for display/editing; the Go core remains the
@@ -27,6 +37,13 @@ struct ProfileDoc: Codable {
   var rules: [Rule]?
   var final: String?
   var subscriptions: [String]?
+  var hosts: [String: [String]]?
+  var node_meta: [String: NodeMeta]?
+  var mixed_port: Int?
+  var sniffer: Bool?
+  var ipv6: Bool?
+  var reject_aaaa: Bool?
+  var happy_eyeballs: Bool?
   struct Group: Codable, Identifiable {
     var id: String { tag }
     var tag: String
@@ -34,30 +51,110 @@ struct ProfileDoc: Codable {
     var outbounds: [String]
     var `default`: String?
   }
+  struct NodeMeta: Codable {
+    var dialer_proxy: String?
+    var interface_name: String?
+    var remark: String?
+    var delay_test_url: String?
+  }
+  struct FallbackFilter: Codable {
+    var geoip: Bool?
+    var geoip_code: String?
+    var ipcidr: [String]?
+    var domain: [String]?
+  }
+  /// nameserver-policy values: list in new profiles, plain string
+  /// in profiles saved before the DNS page existed. Accept both or
+  /// the whole profile fails to decode and gets reset.
+  struct PolicyServers: Codable {
+    var values: [String]
+    init(from decoder: Decoder) throws {
+      let box = try decoder.singleValueContainer()
+      if let list = try? box.decode([String].self) {
+        values = list
+      } else {
+        values = [try box.decode(String.self)]
+      }
+    }
+    func encode(to encoder: Encoder) throws {
+      var box = encoder.singleValueContainer()
+      try box.encode(values)
+    }
+  }
   struct DNS: Codable {
     var fake_ip: Bool?
     var remote: String?
     var local: String?
     var cn_direct: Bool?
+    var enable: Bool?
+    var enhanced_mode: String?
+    var listen: String?
+    var ipv6: Bool?
+    var use_hosts: Bool?
+    var use_system_hosts: Bool?
+    var respect_rules: Bool?
+    var fake_ip_range: String?
+    var fake_ip_range6: String?
+    var fake_ip_filter: [String]?
+    var fake_ip_filter_mode: String?
+    var default_nameserver: [String]?
+    var nameserver: [String]?
+    var fallback: [String]?
+    var fallback_filter: FallbackFilter?
+    var proxy_server_nameserver: [String]?
+    var direct_nameserver: [String]?
+    var direct_nameserver_follow_policy: Bool?
+    var nameserver_policy: [String: PolicyServers]?
+    var skip_cert_verify: Bool?
+    var user_agent: String?
   }
   struct Rule: Codable, Identifiable {
-    var id: String { (domain_suffix ?? domain ?? ip_cidr ?? [outbound]).joined() + outbound }
+    var id: String { summary + "|" + outbound }
     var domain: [String]?
     var domain_suffix: [String]?
     var domain_keyword: [String]?
+    var domain_regex: [String]?
+    var network: String?
+    var process_name: [String]?
+    var process_path: [String]?
+    var uid: [Int]?
     var ip_cidr: [String]?
+    var port: [Int]?
+    var `protocol`: String?
+    var rule_set: [String]?
     var geoip: String?
     var geosite: String?
     var outbound: String
-    var summary: String {
-      if let v = domain_suffix { return "DOMAIN-SUFFIX " + v.joined(separator: ",") }
-      if let v = domain { return "DOMAIN " + v.joined(separator: ",") }
-      if let v = domain_keyword { return "DOMAIN-KEYWORD " + v.joined(separator: ",") }
-      if let v = ip_cidr { return "IP-CIDR " + v.joined(separator: ",") }
-      if let v = geoip { return "GEOIP " + v.uppercased() }
-      if let v = geosite { return "GEOSITE " + v }
-      return "RULE"
+    /// Clash rule type for the editor picker.
+    var kind: String {
+      if domain != nil { return "DOMAIN" }
+      if domain_suffix != nil { return "DOMAIN-SUFFIX" }
+      if domain_keyword != nil { return "DOMAIN-KEYWORD" }
+      if domain_regex != nil { return "DOMAIN-REGEX" }
+      if ip_cidr != nil { return "IP-CIDR" }
+      if port != nil { return "DST-PORT" }
+      if geoip != nil { return "GEOIP" }
+      if geosite != nil { return "GEOSITE" }
+      if rule_set != nil { return "RULE-SET" }
+      if process_name != nil { return "PROCESS-NAME" }
+      if network != nil { return "NETWORK" }
+      return "DOMAIN-SUFFIX"
     }
+    var value: String {
+      domain?.joined(separator: ",")
+        ?? domain_suffix?.joined(separator: ",")
+        ?? domain_keyword?.joined(separator: ",")
+        ?? domain_regex?.joined(separator: ",")
+        ?? ip_cidr?.joined(separator: ",")
+        ?? port?.map(String.init).joined(separator: ",")
+        ?? geoip?.uppercased()
+        ?? geosite?.uppercased()
+        ?? rule_set?.joined(separator: ",")
+        ?? process_name?.joined(separator: ",")
+        ?? network?.uppercased()
+        ?? ""
+    }
+    var summary: String { kind + " " + value }
   }
 }
 
@@ -66,6 +163,8 @@ struct ProfileEntry: Identifiable, Codable {
   var name: String
   var text: String
   var updatedAt: String = ""
+  /// Subscription URL this config came from, for one-tap update.
+  var sourceURL: String?
 }
 
 @MainActor
@@ -75,6 +174,11 @@ final class TunnelModel: ObservableObject {
   @Published var onDemandEnabled = false
   @Published var onDemandSSIDs = ""
   @Published var externalAccess = false
+  /// 网络设置 (Stash): delay method get/tcp, test concurrency,
+  /// break existing connections when switching nodes.
+  @Published var delayMethod = "get"
+  @Published var delayConcurrency = 5
+  @Published var switchBreaksConnections = false
   @Published var nodes: [NodeItem] = []
   @Published var selected: NodeItem?
   @Published var connected = false
@@ -143,8 +247,15 @@ final class TunnelModel: ObservableObject {
     {
       "dns" : {
         "cn_direct" : true,
+        "default_nameserver" : ["223.5.5.5", "119.29.29.29"],
+        "enhanced_mode" : "fake-ip",
         "fake_ip" : true,
+        "fake_ip_filter" : ["+.lan", "geosite:private"],
+        "fake_ip_range" : "198.18.0.0/15",
+        "fallback" : ["https://1.1.1.1/dns-query"],
         "local" : "223.5.5.5",
+        "nameserver" : ["https://223.5.5.5/dns-query"],
+        "proxy_server_nameserver" : ["223.5.5.5"],
         "remote" : "1.1.1.1"
       },
       "final" : "direct",
@@ -189,6 +300,10 @@ final class TunnelModel: ObservableObject {
     onDemandEnabled = UserDefaults.standard.bool(forKey: "ondemand.enabled")
     onDemandSSIDs = UserDefaults.standard.string(forKey: "ondemand.ssids") ?? ""
     externalAccess = UserDefaults.standard.bool(forKey: "external.access")
+    delayMethod = UserDefaults.standard.string(forKey: "net.delay.method") ?? "get"
+    let savedConcurrency = UserDefaults.standard.integer(forKey: "net.delay.concurrency")
+    delayConcurrency = savedConcurrency > 0 ? savedConcurrency : 5
+    switchBreaksConnections = UserDefaults.standard.bool(forKey: "net.switch.break")
     subscriptionURL = UserDefaults.standard.string(forKey: subscriptionKey) ?? ""
     ensureProfile()
     if yamlText.isEmpty { refreshYAMLFromProfile() }
@@ -321,7 +436,22 @@ final class TunnelModel: ObservableObject {
     if connected, selected?.isSingBox == false {
       error = "已选 tsubasa 节点，断开重连后切换到 tsubasa 内核"
     }
-    Task { await applyLiveSelection(groupTag: groupTag, member: member) }
+    Task {
+      await applyLiveSelection(groupTag: groupTag, member: member)
+      if switchBreaksConnections, connected {
+        await closeAllConnections()
+      }
+    }
+  }
+
+  /// 切换打断: drop every live connection via the clash API so
+  /// traffic re-dials through the newly selected node.
+  func closeAllConnections() async {
+    guard connected else { return }
+    guard let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "closeConnections"))
+    else { return }
+    _ = try? await session.sendProviderMessage(data)
   }
 
   private func setGroupDefault(_ groupTag: String, member: String) {
@@ -359,6 +489,42 @@ final class TunnelModel: ObservableObject {
   /// 127.0.0.1:9090, and asking it from the app while the tsubasa
   /// engine was running marked every node timeout. When sing-box
   /// is not the connected engine, say so instead of faking timeouts.
+  func setDelayMethod(_ method: String) {
+    delayMethod = method
+    UserDefaults.standard.set(method, forKey: "net.delay.method")
+  }
+
+  func setDelayConcurrency(_ value: Int) {
+    delayConcurrency = max(1, min(20, value))
+    UserDefaults.standard.set(delayConcurrency, forKey: "net.delay.concurrency")
+  }
+
+  func setSwitchBreaksConnections(_ on: Bool) {
+    switchBreaksConnections = on
+    UserDefaults.standard.set(on, forKey: "net.switch.break")
+  }
+
+  /// Test every sing-box node with the configured concurrency.
+  func testAllDelays() {
+    let tags = profileNodes.filter { $0.isSingBox }.map(\.name)
+    let limit = delayConcurrency
+    Task {
+      var index = 0
+      while index < tags.count {
+        let batch = Array(tags[index..<min(index + limit, tags.count)])
+        await withTaskGroup(of: Void.self) { group in
+          for tag in batch {
+            group.addTask { @MainActor in self.testDelay(tag: tag) }
+          }
+        }
+        // testDelay is fire-and-forget through the tunnel; give
+        // the batch a moment before launching the next one.
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        index += limit
+      }
+    }
+  }
+
   func testDelay(tag: String) {
     guard connected, selected?.isSingBox == true else {
       error = "先选 Hy2/AnyTLS/Reality 节点并连接，再测速（tsubasa 模式没有测速）"
@@ -366,7 +532,14 @@ final class TunnelModel: ObservableObject {
     }
     guard !testingTags.contains(tag),
       let session = manager?.connection as? NETunnelProviderSession,
-      let data = try? JSONEncoder().encode(TunnelRequest(op: "delay", tag: tag))
+      var testURL = profile?.node_meta?[tag]?.delay_test_url
+      if delayMethod == "tcp",
+        let node = profileNodes.first(where: { $0.name == tag }),
+        node.port > 0
+      {
+        testURL = "tcp://\(node.server):\(node.port)"
+      }
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "delay", tag: tag, url: testURL))
     else { return }
     testingTags.insert(tag)
     try? session.sendProviderMessage(data) { [weak self] reply in
@@ -410,13 +583,14 @@ final class TunnelModel: ObservableObject {
       var doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     {
       if let mode = old.mode { doc["mode"] = mode }
-      if let dns = old.dns {
-        var dnsDoc = doc["dns"] as? [String: Any] ?? [:]
-        if let v = dns.fake_ip { dnsDoc["fake_ip"] = v }
-        if let v = dns.cn_direct { dnsDoc["cn_direct"] = v }
-        if let v = dns.remote { dnsDoc["remote"] = v }
-        if let v = dns.local { dnsDoc["local"] = v }
-        doc["dns"] = dnsDoc
+      // Preserve the whole DNS section + hosts + node meta across
+      // rebuilds; resetting them looks like controls don't stick.
+      if let raw = profileText.data(using: .utf8),
+        let oldDoc = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any]
+      {
+        for key in ["dns", "hosts", "node_meta"] {
+          if let v = oldDoc[key] { doc[key] = v }
+        }
       }
       if let out = try? JSONSerialization.data(
         withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]),
@@ -470,7 +644,204 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  private func mutateProfile(_ change: (inout [String: Any]) -> Void) {
+  /// Generic DNS field edit from the DNS settings page. Every edit
+  /// rewrites the internal profile, which regenerates the YAML the
+  /// editor/export show (anchors/comments drop at that point, the
+  /// known limitation noted in BUILD-LESSONS).
+  func mutateDNS(_ change: (inout [String: Any]) -> Void) {
+    mutateProfile { doc in
+      var dns = doc["dns"] as? [String: Any] ?? [:]
+      change(&dns)
+      doc["dns"] = dns
+    }
+  }
+  func setEnhancedMode(_ mode: String) {
+    mutateDNS { dns in
+      dns["enhanced_mode"] = mode
+      dns["fake_ip"] = mode == "fake-ip"
+    }
+  }
+  func setDNSBool(_ key: String, _ on: Bool) {
+    mutateDNS { $0[key] = on }
+  }
+  func setDNSString(_ key: String, _ value: String) {
+    mutateDNS { dns in
+      if value.isEmpty { dns.removeValue(forKey: key) } else { dns[key] = value }
+    }
+  }
+  func setDNSList(_ key: String, _ values: [String]) {
+    mutateDNS { dns in
+      let clean = values.map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+      if clean.isEmpty { dns.removeValue(forKey: key) } else { dns[key] = clean }
+    }
+  }
+  func setNameserverPolicy(_ policy: [String: [String]]) {
+    mutateDNS { dns in
+      if policy.isEmpty {
+        dns.removeValue(forKey: "nameserver_policy")
+      } else {
+        dns["nameserver_policy"] = policy
+      }
+    }
+  }
+  func setFallbackFilter(geoip: Bool, code: String, ipcidr: [String], domain: [String]) {
+    mutateDNS { dns in
+      var ff: [String: Any] = ["geoip": geoip]
+      if !code.isEmpty { ff["geoip_code"] = code }
+      if !ipcidr.isEmpty { ff["ipcidr"] = ipcidr }
+      if !domain.isEmpty { ff["domain"] = domain }
+      dns["fallback_filter"] = ff
+    }
+  }
+  func setHosts(_ hosts: [String: [String]]) {
+    mutateProfile { doc in
+      if hosts.isEmpty {
+        doc.removeValue(forKey: "hosts")
+      } else {
+        doc["hosts"] = hosts
+      }
+    }
+  }
+
+  // MARK: 规则增删改 (write back to YAML via profile regen)
+
+  /// Build one profile rule dict from editor kind/value/outbound.
+  static func ruleDict(kind: String, value: String, outbound: String) -> [String: Any]? {
+    let values = value.split(separator: ",")
+      .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    guard let first = values.first else { return nil }
+    var rule: [String: Any] = ["outbound": outbound]
+    switch kind {
+    case "DOMAIN": rule["domain"] = values
+    case "DOMAIN-SUFFIX":
+      rule["domain_suffix"] = values.map {
+        $0.hasPrefix("+.") ? String($0.dropFirst(2)) : $0
+      }
+    case "DOMAIN-KEYWORD": rule["domain_keyword"] = values
+    case "DOMAIN-REGEX": rule["domain_regex"] = values
+    case "IP-CIDR", "IP-CIDR6": rule["ip_cidr"] = values
+    case "DST-PORT": rule["port"] = values.compactMap { Int($0) }
+    case "GEOIP": rule["geoip"] = first.lowercased()
+    case "GEOSITE": rule["geosite"] = first.lowercased()
+    case "RULE-SET": rule["rule_set"] = values
+    case "PROCESS-NAME": rule["process_name"] = values
+    case "NETWORK": rule["network"] = first.lowercased()
+    default: return nil
+    }
+    return rule
+  }
+  func addRule(kind: String, value: String, outbound: String, atTop: Bool = false) {
+    guard let rule = Self.ruleDict(kind: kind, value: value, outbound: outbound)
+    else { error = "规则内容为空"; return }
+    mutateProfile { doc in
+      var rules = doc["rules"] as? [[String: Any]] ?? []
+      if atTop { rules.insert(rule, at: 0) } else { rules.append(rule) }
+      doc["rules"] = rules
+    }
+  }
+  func updateRule(at index: Int, kind: String, value: String, outbound: String) {
+    guard let rule = Self.ruleDict(kind: kind, value: value, outbound: outbound)
+    else { error = "规则内容为空"; return }
+    mutateProfile { doc in
+      var rules = doc["rules"] as? [[String: Any]] ?? []
+      guard rules.indices.contains(index) else { return }
+      rules[index] = rule
+      doc["rules"] = rules
+    }
+  }
+  func deleteRules(at offsets: IndexSet) {
+    mutateProfile { doc in
+      var rules = doc["rules"] as? [[String: Any]] ?? []
+      rules.remove(atOffsets: offsets)
+      doc["rules"] = rules
+    }
+  }
+  func moveRules(from source: IndexSet, to destination: Int) {
+    mutateProfile { doc in
+      var rules = doc["rules"] as? [[String: Any]] ?? []
+      rules.move(fromOffsets: source, toOffset: destination)
+      doc["rules"] = rules
+    }
+  }
+  /// Outbound choices for rule/group editors.
+  var outboundChoices: [String] {
+    var out = ["direct", "block"]
+    out += (profile?.groups ?? []).map(\.tag)
+    out += profileNodeTags
+    var seen = Set<String>()
+    return out.filter { seen.insert($0).inserted }
+  }
+
+  // MARK: 节点增删改 (manual form / QR scan, write back to YAML)
+
+  /// Add one node link (form-built or scanned) into the profile,
+  /// join it to the Proxy selector, store its meta fields.
+  func addProfileNode(link: String, meta: [String: String]) -> Bool {
+    var parseError: NSError?
+    let json = CoreParseLinks(link, &parseError)
+    if let parseError { error = parseError.localizedDescription; return false }
+    guard let data = json.data(using: .utf8),
+      let parsed = try? JSONDecoder().decode([NodeItem].self, from: data),
+      let node = parsed.first
+    else { error = "节点链接解析失败"; return false }
+    mutateProfile { doc in
+      var links = doc["nodes"] as? [String] ?? []
+      if !links.contains(link) { links.append(link) }
+      doc["nodes"] = links
+      var groups = doc["groups"] as? [[String: Any]] ?? []
+      if groups.isEmpty {
+        groups = [[
+          "tag": "Proxy", "type": "selector",
+          "outbounds": [node.name, "direct"], "default": node.name,
+        ]]
+      } else {
+        for i in groups.indices where (groups[i]["tag"] as? String) == "Proxy" {
+          var members = groups[i]["outbounds"] as? [String] ?? []
+          if !members.contains(node.name) { members.append(node.name) }
+          groups[i]["outbounds"] = members
+        }
+      }
+      doc["groups"] = groups
+      let cleanMeta = meta.filter { !$0.value.isEmpty }
+      if !cleanMeta.isEmpty {
+        var allMeta = doc["node_meta"] as? [String: [String: String]] ?? [:]
+        allMeta[node.name] = cleanMeta
+        doc["node_meta"] = allMeta
+      }
+    }
+    selected = profileNodes.first { $0.raw == link } ?? node
+    persist()
+    error = nil
+    return true
+  }
+  func deleteProfileNode(tag: String) {
+    guard let idx = profileNodeTags.firstIndex(of: tag) else { return }
+    let raw = profileNodes[idx].raw
+    mutateProfile { doc in
+      var links = doc["nodes"] as? [String] ?? []
+      links.removeAll { $0 == raw }
+      doc["nodes"] = links
+      var groups = doc["groups"] as? [[String: Any]] ?? []
+      for i in groups.indices {
+        var members = groups[i]["outbounds"] as? [String] ?? []
+        members.removeAll { $0 == tag }
+        if members.isEmpty { members = ["direct"] }
+        groups[i]["outbounds"] = members
+        if (groups[i]["default"] as? String) == tag {
+          groups[i]["default"] = members[0]
+        }
+      }
+      doc["groups"] = groups
+      var allMeta = doc["node_meta"] as? [String: [String: String]] ?? [:]
+      allMeta.removeValue(forKey: tag)
+      doc["node_meta"] = allMeta
+    }
+    if selected?.raw == raw { selected = profileNodes.first }
+    persist()
+  }
+
+  func mutateProfile(_ change: (inout [String: Any]) -> Void) {
     ensureProfile()
     guard let data = profileText.data(using: .utf8),
       var doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -617,10 +988,106 @@ final class TunnelModel: ObservableObject {
     persistProfiles()
   }
 
+  /// Empty starter config (one direct node so it compiles) the
+  /// user then fills via visual editor / add-proxy form.
+  func createEmptyProfile(name: String) {
+    let yaml = """
+      mode: rule
+      dns:
+        enable: true
+        enhanced-mode: fake-ip
+        fake-ip-range: 198.18.0.0/15
+        fake-ip-filter: ["+.lan", "geosite:private"]
+        default-nameserver: [223.5.5.5, 119.29.29.29]
+        nameserver: ["https://223.5.5.5/dns-query"]
+        fallback: ["https://1.1.1.1/dns-query"]
+        proxy-server-nameserver: [223.5.5.5]
+      proxies:
+        - {name: DIRECT-A, type: direct}
+      proxy-groups:
+        - {name: Proxy, type: select, proxies: [DIRECT-A, DIRECT]}
+      rules:
+        - GEOSITE,CN,DIRECT
+        - GEOIP,CN,DIRECT
+        - MATCH,Proxy
+      """
+    _ = importAny(yaml, name: name.isEmpty ? "空配置" : name)
+  }
+
+  func duplicateProfile(_ entry: ProfileEntry) {
+    var copy = entry
+    copy.id = UUID().uuidString
+    copy.name = entry.name + " 副本"
+    copy.updatedAt = ISO8601DateFormatter().string(from: Date())
+    profiles.append(copy)
+    persistProfiles()
+  }
+
+  func renameProfile(_ entry: ProfileEntry, name: String) {
+    guard let i = profiles.firstIndex(where: { $0.id == entry.id }),
+      !name.isEmpty
+    else { return }
+    profiles[i].name = name
+    profiles[i].updatedAt = ISO8601DateFormatter().string(from: Date())
+    persistProfiles()
+  }
+
+  /// Import a config from a subscription/config URL.
+  func importFromURL(_ urlText: String, name: String) async -> String {
+    let trimmed = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmed), url.scheme?.hasPrefix("http") == true
+    else { return "URL 无效" }
+    do {
+      let (data, _) = try await URLSession.shared.data(from: url)
+      var body = String(data: data, encoding: .utf8) ?? ""
+      if !body.contains("proxies:") && !body.contains("://"),
+        let decoded = Data(base64Encoded: body.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let plain = String(data: decoded, encoding: .utf8)
+      { body = plain }
+      if body.contains("proxies:") || body.trimmingCharacters(in: .whitespaces).hasPrefix("{") {
+        return importAny(body, name: name.isEmpty ? (url.host ?? "订阅配置") : name,
+                         sourceURL: trimmed)
+      }
+      // Plain link subscription: merge nodes into current config.
+      var added = 0
+      for line in body.split(separator: "\n") {
+        let link = line.trimmingCharacters(in: .whitespaces)
+        if link.contains("://"), addProfileNode(link: link, meta: [:]) {
+          added += 1
+        }
+      }
+      return added > 0 ? "订阅节点已合并 \(added) 个" : "订阅里没有支持的节点"
+    } catch {
+      return "下载失败: \(error.localizedDescription)"
+    }
+  }
+
+  /// Re-download a subscription config in place, keeping its slot.
+  func updateProfile(_ entry: ProfileEntry) async -> String {
+    guard let source = entry.sourceURL, let url = URL(string: source)
+    else { return "这个配置没有订阅链接" }
+    do {
+      let (data, _) = try await URLSession.shared.data(from: url)
+      let body = String(data: data, encoding: .utf8) ?? ""
+      guard body.contains("proxies:") else { return "订阅内容不是 Clash YAML" }
+      if let i = profiles.firstIndex(where: { $0.id == entry.id }) {
+        profiles[i].text = body
+        profiles[i].updatedAt = ISO8601DateFormatter().string(from: Date())
+        persistProfiles()
+        if entry.id == currentProfileID {
+          switchProfile(profiles[i])
+        }
+      }
+      return "已更新 \(entry.name)"
+    } catch {
+      return "更新失败: \(error.localizedDescription)"
+    }
+  }
+
   /// Import Clash YAML or mao profile JSON (file or pasted text).
   /// Clash YAML goes through the Go converter; skipped entries are
   /// reported, not hidden.
-  func importAny(_ text: String, name: String) -> String {
+  func importAny(_ text: String, name: String, sourceURL: String? = nil) -> String {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     var profileJSON = trimmed
     var note = ""
@@ -665,7 +1132,8 @@ final class TunnelModel: ObservableObject {
     let entry = ProfileEntry(
       name: name.isEmpty ? (profile?.name ?? "导入配置") : name,
       text: yamlText,
-      updatedAt: ISO8601DateFormatter().string(from: Date()))
+      updatedAt: ISO8601DateFormatter().string(from: Date()),
+      sourceURL: sourceURL)
     profiles.append(entry)
     currentProfileID = entry.id
     persistProfiles()

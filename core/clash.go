@@ -54,6 +54,12 @@ func ConvertClashYAML(text string) (string, error) {
 	if v, ok := doc["ipv6"].(bool); ok {
 		prof.IPv6 = &v
 	}
+	if v, ok := doc["reject-aaaa"].(bool); ok {
+		prof.RejectAAAA = &v
+	}
+	if v, ok := doc["happy-eyeballs"].(bool); ok {
+		prof.HappyEyeballs = &v
+	}
 	if sn, ok := doc["sniffer"].(map[string]any); ok {
 		if v, ok := sn["enable"].(bool); ok {
 			prof.Sniffer = &v
@@ -76,52 +82,103 @@ func ConvertClashYAML(text string) (string, error) {
 			prof.Tun.StrictRoute = &v
 		}
 	}
+	if hosts, ok := doc["hosts"].(map[string]any); ok {
+		prof.Hosts = map[string][]string{}
+		for domain, v := range hosts {
+			switch t := v.(type) {
+			case string:
+				prof.Hosts[domain] = []string{t}
+			case []any:
+				prof.Hosts[domain] = stringList(t)
+			}
+		}
+		if len(prof.Hosts) == 0 {
+			prof.Hosts = nil
+		}
+	}
 	if dns, ok := doc["dns"].(map[string]any); ok {
 		if v, ok := dns["enable"].(bool); ok {
 			prof.DNS.Enable = &v
 		}
 		if em, _ := dns["enhanced-mode"].(string); em != "" {
-			prof.DNS.FakeIP = em == "fake-ip"
+			prof.DNS.EnhancedMode = strings.ToLower(em)
+			prof.DNS.FakeIP = prof.DNS.EnhancedMode == "fake-ip"
 		}
-		if v, _ := dns["fake-ip-range"].(string); v != "" {
-			prof.DNS.FakeIPRange = v
-		}
-		prof.DNS.FakeIPFilter = stringList(dns["fake-ip-filter"])
-		prof.DNS.Nameserver = stringList(dns["nameserver"])
-		prof.DNS.Fallback = stringList(dns["fallback"])
-		prof.DNS.DefaultNS = stringList(dns["default-nameserver"])
-		if v, ok := dns["respect-rules"].(bool); ok {
-			prof.DNS.RespectRules = v
+		if v, _ := dns["listen"].(string); v != "" {
+			prof.DNS.Listen = v
 		}
 		if v, ok := dns["ipv6"].(bool); ok {
 			prof.DNS.IPv6 = &v
 		}
+		if v, ok := dns["use-hosts"].(bool); ok {
+			prof.DNS.UseHosts = &v
+		}
+		if v, ok := dns["use-system-hosts"].(bool); ok {
+			prof.DNS.UseSystemHosts = &v
+		}
+		if v, ok := dns["skip-cert-verify"].(bool); ok {
+			prof.DNS.SkipCertVerify = &v
+		}
+		if v, _ := dns["user-agent"].(string); v != "" {
+			prof.DNS.UserAgent = v
+		}
+		if v, ok := dns["respect-rules"].(bool); ok {
+			prof.DNS.RespectRules = v
+		}
+		if v, _ := dns["fake-ip-range"].(string); v != "" {
+			prof.DNS.FakeIPRange = v
+		}
+		if v, _ := dns["fake-ip-range6"].(string); v != "" {
+			prof.DNS.FakeIPRange6 = v
+		}
+		if v, _ := dns["fake-ip-filter-mode"].(string); v != "" {
+			prof.DNS.FakeIPFilterMode = strings.ToLower(v)
+		}
+		prof.DNS.FakeIPFilter = stringList(dns["fake-ip-filter"])
+		prof.DNS.DefaultNS = stringList(dns["default-nameserver"])
+		prof.DNS.Nameserver = stringList(dns["nameserver"])
+		prof.DNS.Fallback = stringList(dns["fallback"])
+		prof.DNS.ProxyServerNS = stringList(dns["proxy-server-nameserver"])
+		prof.DNS.DirectNS = stringList(dns["direct-nameserver"])
+		if v, ok := dns["direct-nameserver-follow-policy"].(bool); ok {
+			prof.DNS.DirectNSFollow = v
+		}
+		if ff, ok := dns["fallback-filter"].(map[string]any); ok {
+			filter := &FallbackFilter{
+				IPCIDR: stringList(ff["ipcidr"]),
+				Domain: stringList(ff["domain"]),
+			}
+			if v, ok := ff["geoip"].(bool); ok {
+				filter.GeoIP = &v
+			}
+			if v, _ := ff["geoip-code"].(string); v != "" {
+				filter.GeoIPCode = v
+			}
+			prof.DNS.FallbackFilter = filter
+		}
 		if pol, ok := dns["nameserver-policy"].(map[string]any); ok {
-			prof.DNS.NameserverPolicy = map[string]string{}
+			prof.DNS.NameserverPolicy = NameserverPolicy{}
 			for k, v := range pol {
 				switch t := v.(type) {
 				case string:
-					prof.DNS.NameserverPolicy[k] = t
+					prof.DNS.NameserverPolicy[k] = []string{t}
 				case []any:
-					if len(t) > 0 {
-						if str, ok := t[0].(string); ok {
-							prof.DNS.NameserverPolicy[k] = str
-						}
-					}
+					prof.DNS.NameserverPolicy[k] = stringList(t)
 				}
 			}
 		}
-		// First plain-IP nameserver becomes the local (direct) DoH;
-		// a https nameserver host becomes remote when present.
+		// Keep the simple Remote/Local pair in sync for the UI
+		// summary: first plain-IP nameserver is local, first https
+		// fallback/nameserver host is remote.
 		for _, ns := range prof.DNS.Nameserver {
 			if !strings.Contains(ns, "://") {
-				prof.DNS.Local = ns
+				prof.DNS.Local = strings.Split(ns, "#")[0]
 				break
 			}
 		}
 		for _, ns := range append(append([]string{}, prof.DNS.Fallback...), prof.DNS.Nameserver...) {
 			if strings.HasPrefix(ns, "https://") {
-				if u, err := url.Parse(ns); err == nil && u.Hostname() != "" {
+				if u, err := url.Parse(strings.Split(ns, "#")[0]); err == nil && u.Hostname() != "" {
 					prof.DNS.Remote = u.Hostname()
 					break
 				}
@@ -142,6 +199,17 @@ func ConvertClashYAML(text string) (string, error) {
 		}
 		prof.Nodes = append(prof.Nodes, link)
 		nodeTags = append(nodeTags, name)
+		meta := NodeMeta{}
+		meta.DialerProxy, _ = p["dialer-proxy"].(string)
+		meta.InterfaceName, _ = p["interface-name"].(string)
+		meta.Remark, _ = p["remark"].(string)
+		meta.DelayTestURL, _ = p["delay-test-url"].(string)
+		if meta != (NodeMeta{}) {
+			if prof.NodeMeta == nil {
+				prof.NodeMeta = map[string]NodeMeta{}
+			}
+			prof.NodeMeta[name] = meta
+		}
 	}
 	if len(prof.Nodes) == 0 {
 		return "", fmt.Errorf("clash yaml: no supported proxies (hysteria2/anytls/vless/tsubasa); skipped: %s", strings.Join(prof.Skipped, ", "))
@@ -259,7 +327,10 @@ func ConvertClashYAML(text string) (string, error) {
 			}
 		}
 	}
-	// Rules.
+	// Rules. Exact duplicates collapse (first wins): configs in
+	// the wild repeat GEOSITE,CN,DIRECT style lines, and the rule
+	// list must not show them twice.
+	seenRuleLines := map[string]bool{}
 	for _, item := range listOf(doc["rules"]) {
 		line, ok := item.(string)
 		if !ok {
@@ -272,6 +343,11 @@ func ConvertClashYAML(text string) (string, error) {
 		if len(parts) < 2 {
 			continue
 		}
+		lineKey := strings.ToLower(strings.Join(parts, ","))
+		if seenRuleLines[lineKey] {
+			continue
+		}
+		seenRuleLines[lineKey] = true
 		kind := strings.ToUpper(parts[0])
 		if kind == "MATCH" || kind == "FINAL" {
 			if o, ok := mapOut(parts[1]); ok {
@@ -389,7 +465,7 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 	if name == "" {
 		name = server
 	}
-	if server == "" {
+	if server == "" && typ != "direct" && typ != "reject" {
 		return "", name, fmt.Errorf("no server")
 	}
 	q := url.Values{}
@@ -486,10 +562,145 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 			return "", name, fmt.Errorf("vless transport %s unsupported", netw)
 		}
 		return fmt.Sprintf("vless://%s@%s:%d?%s%s", uuid, host, port, q.Encode(), frag), name, nil
+	case "direct":
+		return "direct://direct" + frag, name, nil
+	case "reject":
+		return "reject://reject" + frag, name, nil
+	case "http", "https":
+		user, _ := p["username"].(string)
+		pw, _ := p["password"].(string)
+		scheme := "http"
+		if typ == "https" {
+			scheme = "https"
+		}
+		if tlsOn, _ := p["tls"].(bool); tlsOn {
+			q.Set("tls", "1")
+		}
+		auth := ""
+		if user != "" {
+			auth = url.PathEscape(user) + ":" + url.PathEscape(pw) + "@"
+		}
+		return fmt.Sprintf("%s://%s%s:%d?%s%s", scheme, auth, host, port, q.Encode(), frag), name, nil
+	case "socks5", "socks":
+		user, _ := p["username"].(string)
+		pw, _ := p["password"].(string)
+		auth := ""
+		if user != "" {
+			auth = url.PathEscape(user) + ":" + url.PathEscape(pw) + "@"
+		}
+		return fmt.Sprintf("socks5://%s%s:%d%s", auth, host, port, frag), name, nil
+	case "ss", "shadowsocks":
+		cipher, _ := p["cipher"].(string)
+		pw, _ := p["password"].(string)
+		q.Set("method", cipher)
+		return fmt.Sprintf("ss://%s:%s@%s:%d?%s%s",
+			url.PathEscape(cipher), url.PathEscape(pw), host, port, q.Encode(), frag), name, nil
+	case "trojan":
+		pw, _ := p["password"].(string)
+		if netw, _ := p["network"].(string); netw != "" {
+			q.Set("type", netw)
+			if ws, ok := p["ws-opts"].(map[string]any); ok {
+				if path, _ := ws["path"].(string); path != "" {
+					q.Set("path", path)
+				}
+				if headers, ok := ws["headers"].(map[string]any); ok {
+					if h, _ := headers["Host"].(string); h != "" {
+						q.Set("host", h)
+					}
+				}
+			}
+			if grpc, ok := p["grpc-opts"].(map[string]any); ok {
+				if svc, _ := grpc["grpc-service-name"].(string); svc != "" {
+					q.Set("path", svc)
+				}
+			}
+		}
+		return fmt.Sprintf("trojan://%s@%s:%d?%s%s", url.PathEscape(pw), host, port, q.Encode(), frag), name, nil
+	case "hysteria":
+		if auth, _ := p["auth-str"].(string); auth != "" {
+			q.Set("auth", auth)
+		}
+		if v, ok := p["up"].(int); ok {
+			q.Set("upmbps", strconv.Itoa(v))
+		}
+		if v, ok := p["down"].(int); ok {
+			q.Set("downmbps", strconv.Itoa(v))
+		}
+		if obfs, _ := p["obfs"].(string); obfs != "" {
+			q.Set("obfs", obfs)
+		}
+		return fmt.Sprintf("hysteria://%s:%d?%s%s", host, port, q.Encode(), frag), name, nil
+	case "vmess":
+		uuid, _ := p["uuid"].(string)
+		if uuid == "" {
+			return "", name, fmt.Errorf("vmess no uuid")
+		}
+		if cipher, _ := p["cipher"].(string); cipher != "" {
+			q.Set("security", cipher)
+		}
+		if aid, ok := p["alterId"].(int); ok && aid > 0 {
+			q.Set("alterId", strconv.Itoa(aid))
+		}
+		if netw, _ := p["network"].(string); netw != "" && netw != "tcp" {
+			q.Set("type", netw)
+			if ws, ok := p["ws-opts"].(map[string]any); ok {
+				if path, _ := ws["path"].(string); path != "" {
+					q.Set("path", path)
+				}
+				if headers, ok := ws["headers"].(map[string]any); ok {
+					if h, _ := headers["Host"].(string); h != "" {
+						q.Set("host", h)
+					}
+				}
+			}
+			if grpc, ok := p["grpc-opts"].(map[string]any); ok {
+				if svc, _ := grpc["grpc-service-name"].(string); svc != "" {
+					q.Set("path", svc)
+				}
+			}
+		}
+		if tlsOn, _ := p["tls"].(bool); tlsOn {
+			q.Set("tls", "1")
+		}
+		return fmt.Sprintf("vmess://%s@%s:%d?%s%s", uuid, host, port, q.Encode(), frag), name, nil
+	case "tuic":
+		uuid, _ := p["uuid"].(string)
+		pw, _ := p["password"].(string)
+		if cc, _ := p["congestion-controller"].(string); cc != "" {
+			q.Set("congestion_control", cc)
+		}
+		if mode, _ := p["udp-relay-mode"].(string); mode != "" {
+			q.Set("udp_relay_mode", mode)
+		}
+		return fmt.Sprintf("tuic://%s:%s@%s:%d?%s%s",
+			url.PathEscape(uuid), url.PathEscape(pw), host, port, q.Encode(), frag), name, nil
+	case "snell":
+		psk, _ := p["psk"].(string)
+		if v, ok := p["version"].(int); ok {
+			q.Set("version", strconv.Itoa(v))
+		}
+		if obfsOpts, ok := p["obfs-opts"].(map[string]any); ok {
+			if mode, _ := obfsOpts["mode"].(string); mode != "" {
+				q.Set("obfs", mode)
+			}
+			if h, _ := obfsOpts["host"].(string); h != "" {
+				q.Set("obfs-host", h)
+			}
+		}
+		profNoteSnell(name)
+		return fmt.Sprintf("snell://%s@%s:%d?%s%s", url.PathEscape(psk), host, port, q.Encode(), frag), name, nil
+	case "trusttunnel":
+		user, _ := p["username"].(string)
+		pw, _ := p["password"].(string)
+		return fmt.Sprintf("trusttunnel://%s:%s@%s:%d?%s%s",
+			url.PathEscape(user), url.PathEscape(pw), host, port, q.Encode(), frag), name, nil
 	}
 	return "", name, fmt.Errorf("type %s unsupported", typ)
 }
 
+// profNoteSnell is a no-op hook: Snell/TrustTunnel exclusion is
+// surfaced by the app from the node protocol, not the converter.
+func profNoteSnell(name string) {}
 
 func stringList(v any) []string {
 	var out []string
@@ -506,8 +717,8 @@ func stringList(v any) []string {
 type clashProxyOut struct {
 	Name              string            `yaml:"name"`
 	Type              string            `yaml:"type"`
-	Server            string            `yaml:"server"`
-	Port              int               `yaml:"port"`
+	Server            string            `yaml:"server,omitempty"`
+	Port              int               `yaml:"port,omitempty"`
 	Password          string            `yaml:"password,omitempty"`
 	UUID              string            `yaml:"uuid,omitempty"`
 	Flow              string            `yaml:"flow,omitempty"`
@@ -520,6 +731,23 @@ type clashProxyOut struct {
 	ObfsPassword      string            `yaml:"obfs-password,omitempty"`
 	ClientFingerprint string            `yaml:"client-fingerprint,omitempty"`
 	RealityOpts       map[string]string `yaml:"reality-opts,omitempty"`
+	Username          string            `yaml:"username,omitempty"`
+	Cipher            string            `yaml:"cipher,omitempty"`
+	AlterID           int               `yaml:"alterId,omitempty"`
+	Network           string            `yaml:"network,omitempty"`
+	WSOpts            map[string]any    `yaml:"ws-opts,omitempty"`
+	GRPCOpts          map[string]any    `yaml:"grpc-opts,omitempty"`
+	PSK               string            `yaml:"psk,omitempty"`
+	Version           int               `yaml:"version,omitempty"`
+	AuthStr           string            `yaml:"auth-str,omitempty"`
+	Up                int               `yaml:"up,omitempty"`
+	Down              int               `yaml:"down,omitempty"`
+	Congestion        string            `yaml:"congestion-controller,omitempty"`
+	UDPRelayMode      string            `yaml:"udp-relay-mode,omitempty"`
+	DialerProxy       string            `yaml:"dialer-proxy,omitempty"`
+	InterfaceName     string            `yaml:"interface-name,omitempty"`
+	Remark            string            `yaml:"remark,omitempty"`
+	DelayTestURL      string            `yaml:"delay-test-url,omitempty"`
 }
 
 type clashGroupOut struct {
@@ -532,26 +760,47 @@ type clashGroupOut struct {
 }
 
 type clashDNSOut struct {
-	Enable           bool              `yaml:"enable"`
-	IPv6             *bool             `yaml:"ipv6,omitempty"`
-	EnhancedMode     string            `yaml:"enhanced-mode"`
-	FakeIPRange      string            `yaml:"fake-ip-range,omitempty"`
-	FakeIPFilter     []string          `yaml:"fake-ip-filter,omitempty"`
-	DefaultNS        []string          `yaml:"default-nameserver,omitempty"`
-	Nameserver       []string          `yaml:"nameserver,omitempty"`
-	Fallback         []string          `yaml:"fallback,omitempty"`
-	NameserverPolicy map[string]string `yaml:"nameserver-policy,omitempty"`
-	RespectRules     bool              `yaml:"respect-rules,omitempty"`
+	Enable           bool                `yaml:"enable"`
+	Listen           string              `yaml:"listen,omitempty"`
+	IPv6             *bool               `yaml:"ipv6,omitempty"`
+	UseHosts         *bool               `yaml:"use-hosts,omitempty"`
+	UseSystemHosts   *bool               `yaml:"use-system-hosts,omitempty"`
+	RespectRules     bool                `yaml:"respect-rules,omitempty"`
+	EnhancedMode     string              `yaml:"enhanced-mode"`
+	FakeIPRange      string              `yaml:"fake-ip-range,omitempty"`
+	FakeIPRange6     string              `yaml:"fake-ip-range6,omitempty"`
+	FakeIPFilterMode string              `yaml:"fake-ip-filter-mode,omitempty"`
+	FakeIPFilter     []string            `yaml:"fake-ip-filter,omitempty"`
+	DefaultNS        []string            `yaml:"default-nameserver,omitempty"`
+	Nameserver       []string            `yaml:"nameserver,omitempty"`
+	Fallback         []string            `yaml:"fallback,omitempty"`
+	FallbackFilter   *clashFallbackOut   `yaml:"fallback-filter,omitempty"`
+	ProxyServerNS    []string            `yaml:"proxy-server-nameserver,omitempty"`
+	DirectNS         []string            `yaml:"direct-nameserver,omitempty"`
+	DirectNSFollow   bool                `yaml:"direct-nameserver-follow-policy,omitempty"`
+	NameserverPolicy map[string][]string `yaml:"nameserver-policy,omitempty"`
+	SkipCertVerify   *bool               `yaml:"skip-cert-verify,omitempty"`
+	UserAgent        string              `yaml:"user-agent,omitempty"`
+}
+
+type clashFallbackOut struct {
+	GeoIP     *bool    `yaml:"geoip,omitempty"`
+	GeoIPCode string   `yaml:"geoip-code,omitempty"`
+	IPCIDR    []string `yaml:"ipcidr,omitempty"`
+	Domain    []string `yaml:"domain,omitempty"`
 }
 
 type clashDocOut struct {
 	Mode               string                       `yaml:"mode"`
 	LogLevel           string                       `yaml:"log-level,omitempty"`
 	IPv6               *bool                        `yaml:"ipv6,omitempty"`
+	RejectAAAA         *bool                        `yaml:"reject-aaaa,omitempty"`
+	HappyEyeballs      *bool                        `yaml:"happy-eyeballs,omitempty"`
 	MixedPort          int                          `yaml:"mixed-port,omitempty"`
 	ExternalController string                       `yaml:"external-controller,omitempty"`
 	Secret             string                       `yaml:"secret,omitempty"`
 	DNS                clashDNSOut                  `yaml:"dns"`
+	Hosts              map[string][]string          `yaml:"hosts,omitempty"`
 	Tun                map[string]any               `yaml:"tun"`
 	Sniffer            map[string]any               `yaml:"sniffer"`
 	Proxies            []clashProxyOut              `yaml:"proxies"`
@@ -570,6 +819,7 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 		return "", fmt.Errorf("profile is not valid JSON: %w", err)
 	}
 	doc := clashDocOut{Mode: prof.Mode, LogLevel: prof.LogLevel, IPv6: prof.IPv6,
+		RejectAAAA: prof.RejectAAAA, HappyEyeballs: prof.HappyEyeballs,
 		MixedPort: prof.MixedPort, ExternalController: prof.ExternalController,
 		Secret: prof.Secret}
 	if doc.Mode == "" {
@@ -587,6 +837,50 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 			SNI: n.SNI, SkipCertVerify: n.Insecure, ALPN: n.ALPN,
 			Obfs: n.Obfs, ObfsPassword: n.ObfsPassword,
 			ClientFingerprint: n.Fingerprint}
+		px.Username = n.Username
+		px.Cipher = n.Method
+		if n.Protocol == "vmess" {
+			px.Cipher = n.Security
+			px.AlterID = n.AlterID
+		}
+		if n.Transport != "" && n.Transport != "tcp" {
+			px.Network = n.Transport
+			if n.Transport == "ws" {
+				px.WSOpts = map[string]any{"path": n.Path}
+				if n.HostHeader != "" {
+					px.WSOpts["headers"] = map[string]any{"Host": n.HostHeader}
+				}
+			}
+			if n.Transport == "grpc" {
+				px.GRPCOpts = map[string]any{"grpc-service-name": n.Path}
+			}
+		}
+		switch n.Protocol {
+		case "shadowsocks":
+			px.Type = "ss"
+		case "socks":
+			px.Type = "socks5"
+		case "snell":
+			px.PSK = n.Password
+			px.Password = ""
+			px.Version = n.Version
+		case "hysteria":
+			px.AuthStr = n.Auth
+			px.Up = n.UpMbps
+			px.Down = n.DownMbps
+		case "tuic":
+			px.Congestion = n.Congestion
+			px.UDPRelayMode = n.UDPMode
+		case "direct", "reject":
+			px.Server = ""
+			px.Port = 0
+		}
+		if meta, ok := prof.NodeMeta[name]; ok {
+			px.DialerProxy = meta.DialerProxy
+			px.InterfaceName = meta.InterfaceName
+			px.Remark = meta.Remark
+			px.DelayTestURL = meta.DelayTestURL
+		}
 		if n.Protocol == "vless" {
 			px.ServerName = n.SNI
 			px.SNI = ""
@@ -626,27 +920,46 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 		}
 		doc.ProxyGroups = append(doc.ProxyGroups, grp)
 	}
-	enhanced := "redir-host"
-	if prof.DNS.FakeIP {
-		enhanced = "fake-ip"
+	enhanced := prof.DNS.EnhancedMode
+	if enhanced == "" {
+		enhanced = "redir-host"
+		if prof.DNS.FakeIP {
+			enhanced = "fake-ip"
+		}
 	}
 	ns := prof.DNS.Nameserver
 	if len(ns) == 0 && prof.DNS.Local != "" {
-		ns = []string{prof.DNS.Local}
+		ns = []string{"https://" + prof.DNS.Local + "/dns-query"}
 	}
 	fallback := prof.DNS.Fallback
 	if len(fallback) == 0 && prof.DNS.Remote != "" {
 		fallback = []string{"https://" + prof.DNS.Remote + "/dns-query"}
 	}
-	doc.DNS = clashDNSOut{Enable: true, IPv6: prof.DNS.IPv6,
-		EnhancedMode: enhanced, FakeIPRange: prof.DNS.FakeIPRange,
-		FakeIPFilter: prof.DNS.FakeIPFilter, DefaultNS: prof.DNS.DefaultNS,
+	doc.DNS = clashDNSOut{Enable: true, Listen: prof.DNS.Listen,
+		IPv6: prof.DNS.IPv6, UseHosts: prof.DNS.UseHosts,
+		UseSystemHosts: prof.DNS.UseSystemHosts,
+		RespectRules:   prof.DNS.RespectRules,
+		EnhancedMode:   enhanced, FakeIPRange: prof.DNS.FakeIPRange,
+		FakeIPRange6:     prof.DNS.FakeIPRange6,
+		FakeIPFilterMode: prof.DNS.FakeIPFilterMode,
+		FakeIPFilter:     prof.DNS.FakeIPFilter, DefaultNS: prof.DNS.DefaultNS,
 		Nameserver: ns, Fallback: fallback,
+		ProxyServerNS:    prof.DNS.ProxyServerNS,
+		DirectNS:         prof.DNS.DirectNS,
+		DirectNSFollow:   prof.DNS.DirectNSFollow,
 		NameserverPolicy: prof.DNS.NameserverPolicy,
-		RespectRules:     prof.DNS.RespectRules}
+		SkipCertVerify:   prof.DNS.SkipCertVerify,
+		UserAgent:        prof.DNS.UserAgent}
+	if prof.DNS.FallbackFilter != nil {
+		ff := prof.DNS.FallbackFilter
+		doc.DNS.FallbackFilter = &clashFallbackOut{
+			GeoIP: ff.GeoIP, GeoIPCode: ff.GeoIPCode,
+			IPCIDR: ff.IPCIDR, Domain: ff.Domain}
+	}
 	if prof.DNS.Enable != nil {
 		doc.DNS.Enable = *prof.DNS.Enable
 	}
+	doc.Hosts = prof.Hosts
 	mtu := prof.Tun.MTU
 	if mtu <= 0 {
 		mtu = 1400
@@ -732,8 +1045,28 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 			doc.Rules = append(doc.Rules, "GEOIP,"+strings.ToUpper(r.GeoIP)+","+out)
 		}
 	}
-	if prof.DNS.CNDirect && doc.Mode == "rule" {
-		doc.Rules = append(doc.Rules, "GEOSITE,CN,DIRECT", "GEOIP,CN,DIRECT")
+	// Dedupe rendered rules, then add built-in CN-direct only for
+	// the half not already present (GEOSITE cn twice bug).
+	{
+		seen := map[string]bool{}
+		uniq := doc.Rules[:0]
+		for _, line := range doc.Rules {
+			k := strings.ToLower(line)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			uniq = append(uniq, line)
+		}
+		doc.Rules = uniq
+		if prof.DNS.CNDirect && doc.Mode == "rule" {
+			if !seen["geosite,cn,direct"] {
+				doc.Rules = append(doc.Rules, "GEOSITE,CN,DIRECT")
+			}
+			if !seen["geoip,cn,direct"] {
+				doc.Rules = append(doc.Rules, "GEOIP,CN,DIRECT")
+			}
+		}
 	}
 	final := prof.Final
 	if final == "" && len(prof.Groups) > 0 {
@@ -748,7 +1081,6 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 	}
 	return "# mao Clash YAML 配置（节点/策略组/规则/DNS/嗅探/tun 都可直接改）\n" + string(b), nil
 }
-
 
 // MergeProviderNodes merges one fetched proxy-provider body into
 // the profile: body may be a Clash YAML with proxies, a base64
@@ -836,7 +1168,6 @@ func MergeProviderNodes(profileJSON, providerName, body string) (string, error) 
 	b, err := json.MarshalIndent(prof, "", "  ")
 	return string(b), err
 }
-
 
 // noteProcessRule records the iOS limit once: a packet tunnel
 // extension gets IP packets with no originating-app identity

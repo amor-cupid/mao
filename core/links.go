@@ -21,6 +21,7 @@
 package core
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -50,6 +51,21 @@ type Node struct {
 	// Hysteria2 obfuscation
 	Obfs         string `json:"obfs,omitempty"`
 	ObfsPassword string `json:"obfsPassword,omitempty"`
+	// Other sing-box protocols (Stash type list).
+	Username   string `json:"username,omitempty"`
+	Method     string `json:"method,omitempty"`   // shadowsocks cipher
+	Security   string `json:"security,omitempty"` // vmess security
+	AlterID    int    `json:"alterId,omitempty"`
+	Congestion string `json:"congestion,omitempty"` // tuic
+	UDPMode    string `json:"udpMode,omitempty"`    // tuic udp_relay_mode
+	Transport  string `json:"transport,omitempty"`  // ws | grpc | tcp
+	Path       string `json:"path,omitempty"`
+	HostHeader string `json:"hostHeader,omitempty"`
+	UpMbps     int    `json:"upMbps,omitempty"`
+	DownMbps   int    `json:"downMbps,omitempty"`
+	Auth       string `json:"auth,omitempty"`    // hysteria v1 auth_str
+	Version    int    `json:"version,omitempty"` // snell version
+	TLS        bool   `json:"tls,omitempty"`
 	// Raw is the original link, kept so a tsubasa node can be handed to
 	// yamabiko verbatim (it parses its own link format, including options
 	// this parser does not model, e.g. also= for a second address).
@@ -63,8 +79,16 @@ func ParseLink(link string) (*Node, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse link: %w", err)
 	}
+	if strings.HasPrefix(strings.ToLower(link), "vmess://") {
+		if node, ok := parseVMessBase64(link); ok {
+			return node, nil
+		}
+	}
 	n := &Node{Raw: link, Name: u.Fragment}
 	host := u.Hostname()
+	if host == "" && (u.Scheme == "direct" || u.Scheme == "reject") {
+		host = u.Scheme
+	}
 	portStr := u.Port()
 	if host == "" {
 		return nil, fmt.Errorf("link has no server")
@@ -140,11 +164,157 @@ func ParseLink(link string) (*Node, error) {
 		if t := q.Get("type"); t != "" && t != "tcp" && t != "raw" {
 			return nil, fmt.Errorf("unsupported vless transport %q (MVP: tcp)", t)
 		}
+	case "direct", "reject":
+		n.Protocol = strings.ToLower(u.Scheme)
+		n.Port = 0
+	case "http", "https":
+		n.Protocol = "http"
+		n.TLS = strings.ToLower(u.Scheme) == "https" || truthy(q.Get("tls"))
+		if u.User != nil {
+			n.Username = u.User.Username()
+			n.Password, _ = u.User.Password()
+		}
+		if n.Port == 0 {
+			n.Port = 8080
+		}
+		n.SNI = first(q, "sni", "peer")
+		n.Insecure = truthy(first(q, "insecure", "allowInsecure", "skip-cert-verify"))
+		n.Path = q.Get("path")
+	case "socks5", "socks":
+		n.Protocol = "socks"
+		if u.User != nil {
+			n.Username = u.User.Username()
+			n.Password, _ = u.User.Password()
+		}
+		if n.Port == 0 {
+			n.Port = 1080
+		}
+	case "ss", "shadowsocks":
+		n.Protocol = "shadowsocks"
+		if u.User != nil {
+			user := u.User.Username()
+			if pw, ok := u.User.Password(); ok && pw != "" {
+				n.Method = user
+				n.Password = pw
+			} else if decoded, err := decodeBase64Loose(user); err == nil {
+				if m, pw, ok := strings.Cut(decoded, ":"); ok {
+					n.Method, n.Password = m, pw
+				}
+			}
+		}
+		if n.Method == "" {
+			n.Method = first(q, "method", "cipher")
+		}
+		if n.Password == "" {
+			n.Password = q.Get("password")
+		}
+		if n.Port == 0 {
+			n.Port = 8388
+		}
+	case "trojan":
+		n.Protocol = "trojan"
+		if u.User != nil {
+			n.Password = u.User.Username()
+		}
+		if n.Port == 0 {
+			n.Port = 443
+		}
+		n.SNI = first(q, "sni", "peer")
+		n.Insecure = truthy(first(q, "allowInsecure", "insecure", "skip-cert-verify"))
+		n.Transport = q.Get("type")
+		n.Path = q.Get("path")
+		n.HostHeader = q.Get("host")
+		if a := q.Get("alpn"); a != "" {
+			n.ALPN = strings.Split(a, ",")
+		}
+	case "hysteria", "hy1":
+		n.Protocol = "hysteria"
+		if n.Port == 0 {
+			n.Port = 443
+		}
+		n.Auth = first(q, "auth", "auth_str", "password")
+		if u.User != nil && n.Auth == "" {
+			n.Auth = u.User.Username()
+		}
+		n.SNI = first(q, "peer", "sni")
+		n.Insecure = truthy(first(q, "insecure", "allowInsecure"))
+		n.Obfs = q.Get("obfs")
+		n.UpMbps, _ = strconv.Atoi(first(q, "upmbps", "up_mbps", "up"))
+		n.DownMbps, _ = strconv.Atoi(first(q, "downmbps", "down_mbps", "down"))
+		if a := q.Get("alpn"); a != "" {
+			n.ALPN = strings.Split(a, ",")
+		}
+	case "vmess":
+		n.Protocol = "vmess"
+		if u.User != nil {
+			n.UUID = u.User.Username()
+		}
+		if n.UUID == "" {
+			return nil, fmt.Errorf("vmess link has no uuid")
+		}
+		if n.Port == 0 {
+			n.Port = 443
+		}
+		n.Security = first(q, "security", "cipher")
+		if n.Security == "" {
+			n.Security = "auto"
+		}
+		n.AlterID, _ = strconv.Atoi(first(q, "alterId", "aid"))
+		n.Transport = first(q, "type", "network")
+		n.Path = q.Get("path")
+		n.HostHeader = q.Get("host")
+		n.SNI = q.Get("sni")
+		n.TLS = truthy(q.Get("tls")) || q.Get("security") == "tls"
+		n.Insecure = truthy(first(q, "allowInsecure", "insecure"))
+	case "tuic":
+		n.Protocol = "tuic"
+		if u.User != nil {
+			n.UUID = u.User.Username()
+			n.Password, _ = u.User.Password()
+		}
+		if n.Port == 0 {
+			n.Port = 443
+		}
+		n.SNI = first(q, "sni", "peer")
+		n.Congestion = first(q, "congestion_control", "congestion-controller")
+		n.UDPMode = first(q, "udp_relay_mode", "udp-relay-mode")
+		n.Insecure = truthy(first(q, "allow_insecure", "allowInsecure", "insecure"))
+		if a := q.Get("alpn"); a != "" {
+			n.ALPN = strings.Split(a, ",")
+		}
+	case "snell":
+		// Kept in config/YAML; sing-box has no Snell outbound, so
+		// compile excludes it like tsubasa and the app says so.
+		n.Protocol = "snell"
+		if u.User != nil {
+			n.Password = u.User.Username()
+		}
+		if n.Port == 0 {
+			n.Port = 10086
+		}
+		n.Version, _ = strconv.Atoi(q.Get("version"))
+		n.Obfs = q.Get("obfs")
+		n.HostHeader = q.Get("obfs-host")
+	case "trusttunnel":
+		n.Protocol = "trusttunnel"
+		if u.User != nil {
+			n.Username = u.User.Username()
+			n.Password, _ = u.User.Password()
+		}
+		if n.Port == 0 {
+			n.Port = 443
+		}
+		n.SNI = first(q, "sni", "peer")
+		n.Insecure = truthy(first(q, "insecure", "allowInsecure"))
 	default:
 		return nil, fmt.Errorf("unsupported scheme %q", u.Scheme)
 	}
 	if n.Name == "" {
-		n.Name = net.JoinHostPort(n.Server, strconv.Itoa(n.Port))
+		if n.Protocol == "direct" || n.Protocol == "reject" {
+			n.Name = strings.ToUpper(n.Protocol)
+		} else {
+			n.Name = net.JoinHostPort(n.Server, strconv.Itoa(n.Port))
+		}
 	}
 	return n, nil
 }
@@ -288,10 +458,198 @@ func (n *Node) outboundTag(tag string) (map[string]any, error) {
 			}
 			base["tls"] = tls
 		}
+	case "direct":
+		return map[string]any{"type": "direct", "tag": tag}, nil
+	case "reject":
+		return map[string]any{"type": "block", "tag": tag}, nil
+	case "http":
+		base["type"] = "http"
+		if n.Username != "" {
+			base["username"] = n.Username
+		}
+		if n.Password != "" {
+			base["password"] = n.Password
+		}
+		if n.Path != "" {
+			base["path"] = n.Path
+		}
+		if n.TLS {
+			base["tls"] = n.tls(false)
+		}
+	case "socks":
+		base["type"] = "socks"
+		base["version"] = "5"
+		if n.Username != "" {
+			base["username"] = n.Username
+		}
+		if n.Password != "" {
+			base["password"] = n.Password
+		}
+	case "shadowsocks":
+		base["type"] = "shadowsocks"
+		method := n.Method
+		if method == "" {
+			method = "aes-256-gcm"
+		}
+		base["method"] = method
+		base["password"] = n.Password
+	case "trojan":
+		base["type"] = "trojan"
+		base["password"] = n.Password
+		base["tls"] = n.tls(false)
+		if tr := n.transport(); tr != nil {
+			base["transport"] = tr
+		}
+	case "hysteria":
+		base["type"] = "hysteria"
+		if n.UpMbps > 0 {
+			base["up_mbps"] = n.UpMbps
+		}
+		if n.DownMbps > 0 {
+			base["down_mbps"] = n.DownMbps
+		}
+		if n.Obfs != "" {
+			base["obfs"] = n.Obfs
+		}
+		if n.Auth != "" {
+			base["auth_str"] = n.Auth
+		}
+		base["tls"] = n.tls(false)
+	case "vmess":
+		base["type"] = "vmess"
+		base["uuid"] = n.UUID
+		security := n.Security
+		if security == "" {
+			security = "auto"
+		}
+		base["security"] = security
+		if n.AlterID > 0 {
+			base["alter_id"] = n.AlterID
+		}
+		if n.TLS {
+			base["tls"] = n.tls(false)
+		}
+		if tr := n.transport(); tr != nil {
+			base["transport"] = tr
+		}
+	case "tuic":
+		base["type"] = "tuic"
+		if n.UUID != "" {
+			base["uuid"] = n.UUID
+		}
+		if n.Password != "" {
+			base["password"] = n.Password
+		}
+		if n.Congestion != "" {
+			base["congestion_control"] = n.Congestion
+		}
+		if n.UDPMode != "" {
+			base["udp_relay_mode"] = n.UDPMode
+		}
+		base["tls"] = n.tls(false)
 	default:
 		return nil, fmt.Errorf("no sing-box outbound for %q", n.Protocol)
 	}
 	return base, nil
+}
+
+// transport renders ws/grpc V2Ray transport options, nil for tcp.
+func (n *Node) transport() map[string]any {
+	switch strings.ToLower(n.Transport) {
+	case "ws", "websocket":
+		tr := map[string]any{"type": "ws"}
+		if n.Path != "" {
+			tr["path"] = n.Path
+		}
+		if n.HostHeader != "" {
+			tr["headers"] = map[string]any{"Host": n.HostHeader}
+		}
+		return tr
+	case "grpc":
+		tr := map[string]any{"type": "grpc"}
+		if n.Path != "" {
+			tr["service_name"] = n.Path
+		}
+		return tr
+	}
+	return nil
+}
+
+// SupportedBySingBox reports whether compile can emit an outbound.
+// Snell and TrustTunnel are in the Stash type list but sing-box
+// v1.12 has no outbound for them; they stay in YAML and are
+// excluded from the sing-box config with a visible note.
+func (n *Node) SupportedBySingBox() bool {
+	switch n.Protocol {
+	case "snell", "trusttunnel", "tsubasa":
+		return false
+	}
+	return true
+}
+
+func decodeBase64Loose(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil {
+			return string(b), nil
+		}
+	}
+	return "", fmt.Errorf("not base64")
+}
+
+// parseVMessBase64 handles the classic vmess://base64(JSON) link.
+func parseVMessBase64(link string) (*Node, bool) {
+	body := strings.TrimSpace(link[len("vmess://"):])
+	if strings.Contains(body, "@") {
+		return nil, false
+	}
+	decoded, err := decodeBase64Loose(body)
+	if err != nil {
+		return nil, false
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(decoded), &doc); err != nil {
+		return nil, false
+	}
+	str := func(k string) string {
+		if v, ok := doc[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	n := &Node{Raw: link, Protocol: "vmess", Name: str("ps"),
+		Server: str("add"), UUID: str("id"), Security: str("scy"),
+		Transport: str("net"), Path: str("path"), HostHeader: str("host"),
+		SNI: str("sni")}
+	switch v := doc["port"].(type) {
+	case float64:
+		n.Port = int(v)
+	case string:
+		n.Port, _ = strconv.Atoi(v)
+	}
+	switch v := doc["aid"].(type) {
+	case float64:
+		n.AlterID = int(v)
+	case string:
+		n.AlterID, _ = strconv.Atoi(v)
+	}
+	if n.Security == "" {
+		n.Security = "auto"
+	}
+	n.TLS = str("tls") == "tls"
+	if n.Server == "" || n.UUID == "" {
+		return nil, false
+	}
+	if n.Port == 0 {
+		n.Port = 443
+	}
+	if n.Name == "" {
+		n.Name = net.JoinHostPort(n.Server, strconv.Itoa(n.Port))
+	}
+	return n, true
 }
 
 func (n *Node) tls(reality bool) map[string]any {

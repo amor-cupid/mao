@@ -65,6 +65,7 @@ private struct HomeView: View {
           header
           connectCard
           featureGrid
+          rulesDNSCard
           subscriptionCard
           exitCard
           networkCard
@@ -194,6 +195,42 @@ private struct HomeView: View {
     }
   }
 
+  private var rulesDNSCard: some View {
+    Card {
+      VStack(alignment: .leading, spacing: 10) {
+        HStack {
+          Image(systemName: "arrow.triangle.branch").foregroundColor(.indigo)
+          Text("规则 / DNS").font(.headline)
+          Spacer()
+          Text(modeName(model.mode)).font(.caption).foregroundColor(.secondary)
+        }
+        NavigationLink(destination: RulesListView(model: model)) {
+          HStack {
+            Text("分流规则")
+            Spacer()
+            Text("\(model.profile?.rules?.count ?? 0) 条")
+              .foregroundColor(.secondary)
+            Image(systemName: "chevron.right").font(.caption)
+              .foregroundColor(.secondary)
+          }
+        }
+        .foregroundColor(.primary)
+        NavigationLink(destination: DNSSettingsView(model: model)) {
+          HStack {
+            Text("DNS 设置")
+            Spacer()
+            Text(model.profile?.dns?.enhanced_mode
+              ?? ((model.profile?.dns?.fake_ip ?? true) ? "fake-ip" : "redir-host"))
+              .foregroundColor(.secondary)
+            Image(systemName: "chevron.right").font(.caption)
+              .foregroundColor(.secondary)
+          }
+        }
+        .foregroundColor(.primary)
+      }
+    }
+  }
+
   private var exitCard: some View {
     Card {
       VStack(alignment: .leading, spacing: 8) {
@@ -205,6 +242,17 @@ private struct HomeView: View {
             .font(.caption)
             .disabled(fetchingIP)
         }
+        NavigationLink(destination: ProxyListView(model: model)) {
+          HStack {
+            Text("全部节点").font(.subheadline)
+            Spacer()
+            Text("\(model.profileNodes.count + model.nodes.count) 个")
+              .font(.caption).foregroundColor(.secondary)
+            Image(systemName: "chevron.right").font(.caption)
+              .foregroundColor(.secondary)
+          }
+        }
+        .foregroundColor(.primary)
         Text(exitIP.isEmpty ? "未查询" : exitIP)
           .font(.title3).fontWeight(.semibold)
         Text(model.connected
@@ -543,7 +591,7 @@ private struct ToolsView: View {
           NavigationLink(destination: DNSLookupView()) {
             ToolRow(title: "检视 DNS", icon: "list.clipboard", color: .green)
           }
-          NavigationLink(destination: SpeedTestView()) {
+          NavigationLink(destination: SpeedTestFullView(model: model)) {
             ToolRow(title: "网速测试", icon: "gauge", color: .teal)
           }
           NavigationLink(destination: RulesView(model: model)) {
@@ -638,40 +686,6 @@ private struct DNSLookupView: View {
   }
 }
 
-private struct SpeedTestView: View {
-  @State private var result = ""
-  @State private var busy = false
-  var body: some View {
-    Form {
-      Section {
-        Button(busy ? "测速中…" : "开始测速（下载 10 MB）") { run() }
-          .disabled(busy)
-        if !result.isEmpty { Text(result) }
-        Text("经当前网络（连隧道时测的是隧道速度），用 Cloudflare 测速端点。")
-          .font(.caption).foregroundColor(.secondary)
-      }
-    }
-    .navigationTitle("网速测试")
-  }
-  private func run() {
-    busy = true
-    result = ""
-    Task {
-      defer { busy = false }
-      guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=10000000") else { return }
-      let started = Date()
-      if let (data, _) = try? await URLSession.shared.data(from: url) {
-        let seconds = max(Date().timeIntervalSince(started), 0.01)
-        let mbps = Double(data.count) * 8 / seconds / 1_000_000
-        result = String(format: "下载 %.1f Mbps（%.1f MB，%.1f 秒）",
-                        mbps, Double(data.count) / 1_000_000, seconds)
-      } else {
-        result = "测速失败"
-      }
-    }
-  }
-}
-
 private struct SystemInfoView: View {
   @ObservedObject var model: TunnelModel
   private var deviceModel: String {
@@ -706,48 +720,7 @@ private struct SystemInfoView: View {
 
 private struct RulesView: View {
   @ObservedObject var model: TunnelModel
-  var body: some View {
-    List {
-      Section("DNS") {
-        Toggle("Fake-IP", isOn: Binding(
-          get: { model.profile?.dns?.fake_ip ?? true },
-          set: { model.setFakeIP($0) }))
-        Toggle("国内域名直连解析", isOn: Binding(
-          get: { model.profile?.dns?.cn_direct ?? true },
-          set: { model.setCNDirect($0) }))
-        LabeledContent("国外 DoH（经代理）", value: model.profile?.dns?.remote ?? "1.1.1.1")
-        LabeledContent("国内 DoH（直连）", value: model.profile?.dns?.local ?? "223.5.5.5")
-        Text("国外域名走代理 DoH + Fake-IP，不泄露到本地运营商；国内域名走国内 DoH 直连，CDN 调度不跑偏。")
-          .font(.caption).foregroundColor(.secondary)
-      }
-      Section("分流规则") {
-        if model.mode == "rule" {
-          ruleRow("GEOSITE CN", "direct")
-          ruleRow("GEOIP CN", "direct")
-        }
-        ForEach(model.profile?.rules ?? []) { rule in
-          ruleRow(rule.summary, rule.outbound)
-        }
-        ruleRow("FINAL", model.profile?.final ?? "Proxy")
-      }
-      Section {
-        Text("规则在「设置 → 配置文件」编辑 Clash YAML 的 rules，支持 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / DST-PORT / GEOIP / GEOSITE / RULE-SET / MATCH。PROCESS-NAME/UID 可写可保留，但 iOS 隧道拿不到来源应用、不生效，应用分流请用域名/GEOSITE。")
-          .font(.caption).foregroundColor(.secondary)
-      }
-    }
-    .navigationTitle("规则")
-  }
-  private func ruleRow(_ match: String, _ outbound: String) -> some View {
-    HStack {
-      Text(match).font(.system(.footnote, design: .monospaced))
-      Spacer()
-      Text(outbound)
-        .font(.caption)
-        .padding(.horizontal, 8).padding(.vertical, 2)
-        .background(outbound == "direct" ? Color.green.opacity(0.2) : Color.blue.opacity(0.2))
-        .cornerRadius(6)
-    }
-  }
+  var body: some View { RulesListView(model: model) }
 }
 
 // MARK: 配置
@@ -906,8 +879,17 @@ private struct SettingsView: View {
             .onAppear { ssidDraft = model.onDemandSSIDs }
         }
         Section("网络") {
+          NavigationLink(destination: NetworkSettingsView(model: model)) {
+            ToolRow(title: "网络设置", icon: "antenna.radiowaves.left.and.right", color: .indigo)
+          }
           NavigationLink(destination: RulesView(model: model)) {
             ToolRow(title: "规则与 DNS", icon: "globe", color: .green)
+          }
+          NavigationLink(destination: DNSSettingsView(model: model)) {
+            ToolRow(title: "DNS 设置", icon: "network", color: .teal)
+          }
+          NavigationLink(destination: ProxyListView(model: model)) {
+            ToolRow(title: "代理节点", icon: "paperplane.fill", color: .orange)
           }
           Toggle("Fake-IP", isOn: Binding(
             get: { model.profile?.dns?.fake_ip ?? true },
@@ -947,54 +929,7 @@ private struct SettingsView: View {
 
 private struct ProfilesView: View {
   @ObservedObject var model: TunnelModel
-  @State private var newName = ""
-  @State private var pasteText = ""
-  @State private var message = ""
-  var body: some View {
-    List {
-      Section("当前配置") {
-        Text(model.profile?.name ?? "mao")
-        TextField("另存为名称", text: $newName)
-        Button("保存当前为新配置") {
-          model.saveCurrentAsProfile(name: newName)
-          newName = ""
-        }
-      }
-      Section("全部配置 (\(model.profiles.count))") {
-        ForEach(model.profiles) { entry in
-          HStack {
-            VStack(alignment: .leading) {
-              Text(entry.name)
-              Text("Clash YAML · " + entry.updatedAt).font(.caption).foregroundColor(.secondary)
-            }
-            Spacer()
-            if entry.id == model.currentProfileID {
-              Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-            }
-          }
-          .contentShape(Rectangle())
-          .onTapGesture { model.switchProfile(entry); message = "已切换到 \(entry.name)，重连生效" }
-        }
-        .onDelete { offsets in
-          for i in offsets { model.deleteProfile(model.profiles[i]) }
-        }
-      }
-      Section("粘贴导入（Clash YAML / JSON）") {
-        TextEditor(text: $pasteText)
-          .font(.system(.footnote, design: .monospaced))
-          .frame(minHeight: 120)
-        Button("导入并切换") {
-          message = model.importAny(pasteText, name: newName)
-          pasteText = ""
-        }
-        .disabled(pasteText.isEmpty)
-      }
-      if !message.isEmpty {
-        Section { Text(message).font(.caption) }
-      }
-    }
-    .navigationTitle("多配置")
-  }
+  var body: some View { ConfigListView(model: model) }
 }
 
 private struct SyncView: View {

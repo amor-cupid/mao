@@ -15,6 +15,10 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -40,13 +44,33 @@ type Profile struct {
 	// Clash YAML full-field carry-over (dns/sniffer/tun/log etc.),
 	// mapped to sing-box in compile. Pointers distinguish unset
 	// (use defaults) from an explicit false in the YAML.
-	LogLevel           string   `json:"log_level,omitempty"`
-	MixedPort          int      `json:"mixed_port,omitempty"`
-	ExternalController string   `json:"external_controller,omitempty"`
-	Secret             string   `json:"secret,omitempty"`
-	Sniffer            *bool    `json:"sniffer,omitempty"`
-	Tun                TunOpts  `json:"tun,omitempty"`
-	IPv6               *bool    `json:"ipv6,omitempty"`
+	LogLevel           string  `json:"log_level,omitempty"`
+	MixedPort          int     `json:"mixed_port,omitempty"`
+	ExternalController string  `json:"external_controller,omitempty"`
+	Secret             string  `json:"secret,omitempty"`
+	Sniffer            *bool   `json:"sniffer,omitempty"`
+	Tun                TunOpts `json:"tun,omitempty"`
+	IPv6               *bool   `json:"ipv6,omitempty"`
+	// RejectAAAA: answer AAAA queries with reject (Stash 网络设置).
+	RejectAAAA *bool `json:"reject_aaaa,omitempty"`
+	// HappyEyeballs: route default_domain_strategy prefer_ipv4 +
+	// default_fallback_delay, sing-box dual-stack dial racing.
+	HappyEyeballs *bool `json:"happy_eyeballs,omitempty"`
+	// Hosts: Clash top-level hosts map, domain -> IP list.
+	// Compiled to a sing-box hosts DNS server (predefined).
+	Hosts map[string][]string `json:"hosts,omitempty"`
+	// NodeMeta: per-node form fields from the add-proxy page
+	// (proxy chain, interface, remark, delay-test URL), keyed by
+	// node tag. DialerProxy compiles to sing-box detour,
+	// InterfaceName to bind_interface.
+	NodeMeta map[string]NodeMeta `json:"node_meta,omitempty"`
+}
+
+type NodeMeta struct {
+	DialerProxy   string `json:"dialer_proxy,omitempty"`
+	InterfaceName string `json:"interface_name,omitempty"`
+	Remark        string `json:"remark,omitempty"`
+	DelayTestURL  string `json:"delay_test_url,omitempty"`
 }
 
 type TunOpts struct {
@@ -77,17 +101,72 @@ type ProfileDNS struct {
 	Remote   string `json:"remote"` // DoH server IP/host, via proxy
 	Local    string `json:"local"`  // DoH server IP/host, direct (CN domains)
 	CNDirect bool   `json:"cn_direct"`
-	// Full Clash dns carry-over.
-	Enable         *bool             `json:"enable,omitempty"`
-	FakeIPRange    string            `json:"fake_ip_range,omitempty"`
-	FakeIPFilter   []string          `json:"fake_ip_filter,omitempty"`
-	Nameserver     []string          `json:"nameserver,omitempty"`
-	Fallback       []string          `json:"fallback,omitempty"`
-	DefaultNS      []string          `json:"default_nameserver,omitempty"`
-	NameserverPolicy map[string]string `json:"nameserver_policy,omitempty"`
-	RespectRules   bool              `json:"respect_rules,omitempty"`
-	IPv6           *bool             `json:"ipv6,omitempty"`
+	// Full Clash dns carry-over (Stash/Clash-Client DNS page fields).
+	Enable           *bool            `json:"enable,omitempty"`
+	EnhancedMode     string           `json:"enhanced_mode,omitempty"` // fake-ip | redir-host
+	Listen           string           `json:"listen,omitempty"`
+	IPv6             *bool            `json:"ipv6,omitempty"`
+	UseHosts         *bool            `json:"use_hosts,omitempty"`
+	UseSystemHosts   *bool            `json:"use_system_hosts,omitempty"`
+	RespectRules     bool             `json:"respect_rules,omitempty"`
+	FakeIPRange      string           `json:"fake_ip_range,omitempty"`
+	FakeIPRange6     string           `json:"fake_ip_range6,omitempty"`
+	FakeIPFilter     []string         `json:"fake_ip_filter,omitempty"`
+	FakeIPFilterMode string           `json:"fake_ip_filter_mode,omitempty"` // blacklist | whitelist
+	DefaultNS        []string         `json:"default_nameserver,omitempty"`
+	Nameserver       []string         `json:"nameserver,omitempty"`
+	Fallback         []string         `json:"fallback,omitempty"`
+	FallbackFilter   *FallbackFilter  `json:"fallback_filter,omitempty"`
+	ProxyServerNS    []string         `json:"proxy_server_nameserver,omitempty"`
+	DirectNS         []string         `json:"direct_nameserver,omitempty"`
+	DirectNSFollow   bool             `json:"direct_nameserver_follow_policy,omitempty"`
+	NameserverPolicy NameserverPolicy `json:"nameserver_policy,omitempty"`
+	SkipCertVerify   *bool            `json:"skip_cert_verify,omitempty"`
+	UserAgent        string           `json:"user_agent,omitempty"`
 }
+
+type FallbackFilter struct {
+	GeoIP     *bool    `json:"geoip,omitempty"`
+	GeoIPCode string   `json:"geoip_code,omitempty"`
+	IPCIDR    []string `json:"ipcidr,omitempty"`
+	Domain    []string `json:"domain,omitempty"`
+}
+
+// NameserverPolicy maps a domain/geosite key to its DNS servers.
+// Clash YAML allows a single string or a list per key, and older
+// mao profiles stored a plain string, so unmarshal accepts both.
+type NameserverPolicy map[string][]string
+
+func (p *NameserverPolicy) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	out := NameserverPolicy{}
+	for k, v := range raw {
+		var list []string
+		if err := json.Unmarshal(v, &list); err == nil {
+			out[k] = list
+			continue
+		}
+		var single string
+		if err := json.Unmarshal(v, &single); err != nil {
+			return err
+		}
+		out[k] = []string{single}
+	}
+	*p = out
+	return nil
+}
+
+func (d ProfileDNS) fakeIPEnabled() bool {
+	if d.EnhancedMode != "" {
+		return d.EnhancedMode == "fake-ip"
+	}
+	return d.FakeIP
+}
+
+func (d ProfileDNS) enabled() bool { return d.Enable == nil || *d.Enable }
 
 type ProfileRule struct {
 	Domain        []string `json:"domain,omitempty"`
@@ -201,7 +280,7 @@ func (prof *Profile) compile() (string, error) {
 		}
 		tag := uniqueTag(n.Name, seen)
 		nodeTags = append(nodeTags, tag)
-		if n.Engine() == "tsubasa" {
+		if !n.SupportedBySingBox() {
 			// Second kernel: selectable in groups, but sing-box
 			// has no such outbound. It is dropped from the
 			// sing-box config; selecting it in the app switches
@@ -213,10 +292,32 @@ func (prof *Profile) compile() (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if meta, ok := prof.NodeMeta[tag]; ok {
+			if meta.DialerProxy != "" && meta.DialerProxy != tag &&
+				!tsubasaTags[meta.DialerProxy] {
+				// Proxy chain: dial this node through another
+				// outbound/group. DIRECT means no detour key.
+				if meta.DialerProxy == "DIRECT" {
+					delete(out, "detour")
+				} else {
+					out["detour"] = meta.DialerProxy
+				}
+			}
+			if meta.InterfaceName != "" {
+				out["bind_interface"] = meta.InterfaceName
+			}
+		}
 		outbounds = append(outbounds, out)
 	}
 	if len(outbounds) == 0 {
-		return "", fmt.Errorf("profile has only tsubasa nodes; select one to run the tsubasa engine")
+		return "", fmt.Errorf("profile has only tsubasa/unsupported nodes; select a tsubasa node to run its engine, Snell/TrustTunnel need another kernel")
+	}
+	for _, out := range outbounds {
+		if m, ok := out.(map[string]any); ok {
+			if d, _ := m["detour"].(string); tsubasaTags[d] {
+				delete(m, "detour")
+			}
+		}
 	}
 	known := map[string]bool{"direct": true, "block": true}
 	for _, t := range nodeTags {
@@ -303,83 +404,242 @@ func (prof *Profile) compile() (string, error) {
 		proxyTag = "direct"
 	}
 
-	// DNS: remote DoH through the proxy (foreign domains, no leak),
-	// local DoH direct for CN domains (fast CDN scheduling), fake-ip
-	// for everything else so routing sees domains, not polluted IPs.
-	remote := prof.DNS.Remote
+	// DNS, Clash/mihomo semantics mapped to sing-box:
+	// nameserver = primary (direct unless respect-rules), fallback
+	// = foreign resolver through the proxy, default-nameserver =
+	// bootstrap for DoH hostnames, proxy-server-nameserver =
+	// resolves outbound server domains (route default resolver),
+	// nameserver-policy pins domains/geosites to specific servers,
+	// hosts predefined answers, fake-ip for A/AAAA so routing sees
+	// domains. No detour "direct" anywhere: sing-box v1.12 FATALs
+	// at start on it ("detour to an empty direct outbound"), while
+	// check passes; omitting detour already means direct.
+	dnsCfg := prof.DNS
+	remote := dnsCfg.Remote
 	if remote == "" {
 		remote = "1.1.1.1"
 	}
-	local := prof.DNS.Local
+	local := dnsCfg.Local
 	if local == "" {
 		local = "223.5.5.5"
 	}
-	// No "detour": "direct" on dns-local: sing-box v1.12 refuses to
-	// start with it ("detour to an empty direct outbound makes no
-	// sense", verified with the real binary 2026-12-28 — this alone
-	// killed every sing-box node on the phone while `sing-box check`
-	// passed). Omitting detour already means direct.
-	dnsRemote := map[string]any{"type": "https", "tag": "dns-remote", "server": remote}
-	if proxyTag != "direct" {
-		// Same trap as dns-local: in direct mode proxyTag is
-		// "direct" and an explicit detour to it is fatal at start.
-		dnsRemote["detour"] = proxyTag
-	}
-	dnsServers := []any{
-		dnsRemote,
-		map[string]any{"type": "https", "tag": "dns-local", "server": local},
-		map[string]any{"type": "local", "tag": "dns-system"},
-	}
+	var dnsServers []any
 	var dnsRules []any
 	var addRuleSetLater []string
-	needRuleSets := prof.DNS.CNDirect && prof.Mode == "rule"
-	if needRuleSets {
-		dnsRules = append(dnsRules, map[string]any{"rule_set": "geosite-cn", "server": "dns-local"})
+	needRuleSets := dnsCfg.CNDirect && prof.Mode == "rule" && dnsCfg.enabled()
+	defaultResolver := "dns-local"
+	strategy := "prefer_ipv4"
+	if dnsCfg.IPv6 != nil && !*dnsCfg.IPv6 {
+		strategy = "ipv4_only"
 	}
-	for key, server := range prof.DNS.NameserverPolicy {
-		_ = server
-		if strings.HasPrefix(key, "geosite:") {
-			tag := "geosite-" + strings.TrimPrefix(key, "geosite:")
-			dnsRules = append(dnsRules, map[string]any{"rule_set": tag, "server": "dns-local"})
-			addRuleSetLater = append(addRuleSetLater, tag)
-		} else {
+	if !dnsCfg.enabled() {
+		dnsServers = []any{map[string]any{"type": "local", "tag": "dns-system"}}
+		defaultResolver = "dns-system"
+	} else {
+		bootstrapTag := ""
+		for i, entry := range dnsCfg.DefaultNS {
+			tag := fmt.Sprintf("dns-default-%d", i)
+			if i == 0 {
+				bootstrapTag = tag
+			}
+			dnsServers = append(dnsServers, dnsServerEntry(entry, tag, "", "", known))
+		}
+		nsDetour := ""
+		if dnsCfg.RespectRules {
+			nsDetour = proxyTag
+		}
+		nsEntries := dnsCfg.Nameserver
+		if len(nsEntries) == 0 {
+			nsEntries = []string{"https://" + local + "/dns-query"}
+		}
+		for i, entry := range nsEntries {
+			tag := "dns-local"
+			if i > 0 {
+				tag = fmt.Sprintf("dns-ns-%d", i)
+			}
+			dnsServers = append(dnsServers, dnsServerEntry(entry, tag, nsDetour, bootstrapTag, known))
+		}
+		fbEntries := dnsCfg.Fallback
+		if len(fbEntries) == 0 {
+			fbEntries = []string{"https://" + remote + "/dns-query"}
+		}
+		for i, entry := range fbEntries {
+			tag := "dns-remote"
+			if i > 0 {
+				tag = fmt.Sprintf("dns-fb-%d", i)
+			}
+			dnsServers = append(dnsServers, dnsServerEntry(entry, tag, proxyTag, bootstrapTag, known))
+		}
+		for i, entry := range dnsCfg.ProxyServerNS {
+			tag := fmt.Sprintf("dns-proxy-%d", i)
+			if i == 0 {
+				defaultResolver = tag
+			}
+			dnsServers = append(dnsServers, dnsServerEntry(entry, tag, "", bootstrapTag, known))
+		}
+		directTag := "dns-local"
+		for i, entry := range dnsCfg.DirectNS {
+			tag := fmt.Sprintf("dns-direct-%d", i)
+			if i == 0 {
+				directTag = tag
+			}
+			dnsServers = append(dnsServers, dnsServerEntry(entry, tag, "", bootstrapTag, known))
+		}
+		dnsServers = append(dnsServers, map[string]any{"type": "local", "tag": "dns-system"})
+		// hosts: predefined answers win over everything.
+		if len(prof.Hosts) > 0 && (dnsCfg.UseHosts == nil || *dnsCfg.UseHosts) {
+			predefined := map[string][]string{}
+			var domains []string
+			for domain, ips := range prof.Hosts {
+				predefined[domain] = ips
+				domains = append(domains, domain)
+			}
+			sort.Strings(domains)
+			dnsServers = append(dnsServers, map[string]any{
+				"type": "hosts", "tag": "dns-hosts", "predefined": predefined})
 			dnsRules = append(dnsRules, map[string]any{
-				"domain_suffix": []string{strings.TrimPrefix(key, "+.")}, "server": "dns-local"})
+				"domain": domains, "server": "dns-hosts"})
 		}
-	}
-	if prof.DNS.FakeIP {
-		range4 := prof.DNS.FakeIPRange
-		if range4 == "" {
-			range4 = "198.18.0.0/15"
+		// nameserver-policy: pin to the configured server, not
+		// blindly dns-local (the old code ignored the value).
+		policyServers := map[string]string{}
+		policyTag := func(entry string) string {
+			if tag, ok := policyServers[entry]; ok {
+				return tag
+			}
+			tag := fmt.Sprintf("dns-policy-%d", len(policyServers))
+			policyServers[entry] = tag
+			dnsServers = append(dnsServers,
+				dnsServerEntry(entry, tag, nsDetour, bootstrapTag, known))
+			return tag
 		}
-		dnsServers = append(dnsServers, map[string]any{
-			"type": "fakeip", "tag": "dns-fakeip",
-			"inet4_range": range4, "inet6_range": "fc00::/18",
-		})
-		// fake-ip-filter domains resolve for real (local DoH),
-		// never fake: LAN/NTP/STUN style entries from Clash.
-		for _, f := range prof.DNS.FakeIPFilter {
-			f = strings.TrimSpace(f)
-			if f == "" {
+		policyKeys := make([]string, 0, len(dnsCfg.NameserverPolicy))
+		for k := range dnsCfg.NameserverPolicy {
+			policyKeys = append(policyKeys, k)
+		}
+		sort.Strings(policyKeys)
+		for _, key := range policyKeys {
+			servers := dnsCfg.NameserverPolicy[key]
+			if len(servers) == 0 {
 				continue
 			}
-			if strings.HasPrefix(f, "geosite:") {
-				dnsRules = append(dnsRules, map[string]any{
-					"rule_set": "geosite-" + strings.TrimPrefix(f, "geosite:"),
-					"server":   "dns-local"})
-				addRuleSetLater = append(addRuleSetLater, "geosite-"+strings.TrimPrefix(f, "geosite:"))
+			rule := map[string]any{"server": policyTag(servers[0])}
+			switch {
+			case strings.HasPrefix(key, "geosite:"):
+				tag := "geosite-" + strings.TrimPrefix(key, "geosite:")
+				rule["rule_set"] = tag
+				addRuleSetLater = append(addRuleSetLater, tag)
+			case strings.HasPrefix(key, "rule-set:"):
+				rule["rule_set"] = sanitizeTag(strings.TrimPrefix(key, "rule-set:"))
+			default:
+				rule["domain_suffix"] = []string{
+					strings.TrimPrefix(strings.TrimPrefix(key, "+."), "*.")}
+			}
+			dnsRules = append(dnsRules, rule)
+		}
+		if needRuleSets {
+			dnsRules = append(dnsRules, map[string]any{
+				"rule_set": "geosite-cn", "server": directTag})
+		}
+		// fallback-filter domain list goes straight to fallback;
+		// geoip/ipcidr filtering is approximated by the CN split
+		// above plus final=dns-remote (sing-box cannot race two
+		// resolvers and compare result IPs like mihomo).
+		if ff := dnsCfg.FallbackFilter; ff != nil && len(ff.Domain) > 0 {
+			var suffixes []string
+			for _, d := range ff.Domain {
+				suffixes = append(suffixes,
+					strings.TrimPrefix(strings.TrimPrefix(d, "+."), "*."))
+			}
+			dnsRules = append(dnsRules, map[string]any{
+				"domain_suffix": suffixes, "server": "dns-remote"})
+		}
+		if dnsCfg.fakeIPEnabled() {
+			range4 := dnsCfg.FakeIPRange
+			if range4 == "" {
+				range4 = "198.18.0.0/15"
+			}
+			range6 := dnsCfg.FakeIPRange6
+			if range6 == "" {
+				range6 = "fc00::/18"
+			}
+			dnsServers = append(dnsServers, map[string]any{
+				"type": "fakeip", "tag": "dns-fakeip",
+				"inet4_range": range4, "inet6_range": range6,
+			})
+			if dnsCfg.FakeIPFilterMode == "whitelist" {
+				// Only listed domains get fake IPs.
+				var suffixes []string
+				for _, f := range dnsCfg.FakeIPFilter {
+					f = strings.TrimSpace(f)
+					if f == "" || strings.HasPrefix(f, "geosite:") {
+						continue
+					}
+					suffixes = append(suffixes,
+						strings.TrimPrefix(strings.TrimPrefix(f, "+."), "*."))
+				}
+				if len(suffixes) > 0 {
+					dnsRules = append(dnsRules, map[string]any{
+						"domain_suffix": suffixes,
+						"query_type":    []string{"A", "AAAA"},
+						"server":        "dns-fakeip"})
+				}
 			} else {
+				// blacklist (default): filter domains resolve for
+				// real, never fake (LAN/NTP/STUN entries).
+				for _, f := range dnsCfg.FakeIPFilter {
+					f = strings.TrimSpace(f)
+					if f == "" {
+						continue
+					}
+					if strings.HasPrefix(f, "geosite:") {
+						tag := "geosite-" + strings.TrimPrefix(f, "geosite:")
+						dnsRules = append(dnsRules, map[string]any{
+							"rule_set": tag, "server": directTag})
+						addRuleSetLater = append(addRuleSetLater, tag)
+					} else {
+						dnsRules = append(dnsRules, map[string]any{
+							"domain_suffix": []string{
+								strings.TrimPrefix(strings.TrimPrefix(f, "+."), "*.")},
+							"server": directTag})
+					}
+				}
 				dnsRules = append(dnsRules, map[string]any{
-					"domain_suffix": []string{strings.TrimPrefix(f, "+.")},
-					"server":        "dns-local"})
+					"query_type": []string{"A", "AAAA"}, "server": "dns-fakeip",
+				})
 			}
 		}
-		dnsRules = append(dnsRules, map[string]any{
-			"query_type": []string{"A", "AAAA"}, "server": "dns-fakeip",
-		})
+	}
+	// Skip-cert-verify / UA apply to every encrypted DNS server.
+	if dnsCfg.SkipCertVerify != nil && *dnsCfg.SkipCertVerify || dnsCfg.UserAgent != "" {
+		for _, srv := range dnsServers {
+			m, ok := srv.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			if typ != "https" && typ != "tls" && typ != "quic" {
+				continue
+			}
+			if dnsCfg.SkipCertVerify != nil && *dnsCfg.SkipCertVerify {
+				m["tls"] = map[string]any{"enabled": true, "insecure": true}
+			}
+			if dnsCfg.UserAgent != "" && typ == "https" {
+				m["headers"] = map[string]any{"User-Agent": dnsCfg.UserAgent}
+			}
+		}
+	}
+	if prof.RejectAAAA != nil && *prof.RejectAAAA {
+		dnsRules = append([]any{map[string]any{
+			"query_type": []string{"AAAA"}, "action": "reject",
+		}}, dnsRules...)
+	}
+	dnsFinal := "dns-remote"
+	if !dnsCfg.enabled() {
+		dnsFinal = "dns-system"
 	}
 	dns := map[string]any{
-		"servers": dnsServers, "final": "dns-remote", "strategy": "prefer_ipv4",
+		"servers": dnsServers, "final": dnsFinal, "strategy": strategy,
 	}
 	if len(dnsRules) > 0 {
 		dns["rules"] = dnsRules
@@ -390,8 +650,11 @@ func (prof *Profile) compile() (string, error) {
 	if prof.Sniffer == nil || *prof.Sniffer {
 		rules = append(rules, map[string]any{"action": "sniff"})
 	}
+	if dnsCfg.enabled() {
+		rules = append(rules,
+			map[string]any{"protocol": "dns", "action": "hijack-dns"})
+	}
 	rules = append(rules,
-		map[string]any{"protocol": "dns", "action": "hijack-dns"},
 		map[string]any{"ip_is_private": true, "outbound": "direct"})
 	ruleSets := map[string]string{}
 	for tag, u := range prof.RuleSetURLs {
@@ -409,7 +672,26 @@ func (prof *Profile) compile() (string, error) {
 			addRuleSet(tag, "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/"+tag+".srs")
 		}
 	}
+	seenRules := map[string]bool{}
+	hasGeositeCN := false
+	hasGeoIPCN := false
 	for i, r := range prof.Rules {
+		// Exact duplicates (screenshot 2026-12-28: GEOSITE cn
+		// twice) collapse to one; first occurrence wins so rule
+		// order semantics stay.
+		if key, err := json.Marshal(r); err == nil {
+			k := strings.ToLower(string(key))
+			if seenRules[k] {
+				continue
+			}
+			seenRules[k] = true
+		}
+		if strings.EqualFold(r.Geosite, "cn") && r.Outbound == "direct" {
+			hasGeositeCN = true
+		}
+		if strings.EqualFold(r.GeoIP, "cn") && r.Outbound == "direct" {
+			hasGeoIPCN = true
+		}
 		if r.Outbound == "" || !known[r.Outbound] {
 			return "", fmt.Errorf("rule %d references unknown outbound %q", i+1, r.Outbound)
 		}
@@ -453,12 +735,12 @@ func (prof *Profile) compile() (string, error) {
 		}
 		sets := append([]string{}, r.RuleSet...)
 		if r.GeoIP != "" {
-			tag := "geoip-" + r.GeoIP
+			tag := "geoip-" + strings.ToLower(r.GeoIP)
 			addRuleSet(tag, "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/"+tag+".srs")
 			sets = append(sets, tag)
 		}
 		if r.Geosite != "" {
-			tag := "geosite-" + r.Geosite
+			tag := "geosite-" + strings.ToLower(r.Geosite)
 			addRuleSet(tag, "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/"+tag+".srs")
 			sets = append(sets, tag)
 		}
@@ -471,13 +753,30 @@ func (prof *Profile) compile() (string, error) {
 		rules = append(rules, rule)
 	}
 	if prof.Mode == "rule" && prof.DNS.CNDirect {
-		rules = append(rules,
-			map[string]any{"rule_set": "geosite-cn", "outbound": "direct"},
-			map[string]any{"rule_set": "geoip-cn", "outbound": "direct"})
+		// Built-in CN-direct only for the half the user rules do
+		// not already cover, else the list shows GEOSITE cn twice.
+		if !hasGeositeCN {
+			rules = append(rules,
+				map[string]any{"rule_set": "geosite-cn", "outbound": "direct"})
+		}
+		if !hasGeoIPCN {
+			rules = append(rules,
+				map[string]any{"rule_set": "geoip-cn", "outbound": "direct"})
+		}
 	}
 	route := map[string]any{
 		"rules": rules, "final": proxyTag,
-		"auto_detect_interface": true, "default_domain_resolver": "dns-local",
+		"auto_detect_interface": true, "default_domain_resolver": defaultResolver,
+	}
+	if prof.HappyEyeballs == nil || *prof.HappyEyeballs {
+		// Happy Eyeballs: prefer IPv4, race the other family
+		// after 300ms (sing-box resolver strategy +
+		// default_fallback_delay; there is no route-level
+		// default_domain_strategy field in v1.12).
+		route["default_domain_resolver"] = map[string]any{
+			"server": defaultResolver, "strategy": "prefer_ipv4",
+		}
+		route["default_fallback_delay"] = "300ms"
 	}
 	if len(ruleSets) > 0 {
 		var sets []any
@@ -515,18 +814,22 @@ func (prof *Profile) compile() (string, error) {
 	inbounds := []any{map[string]any{
 		"type": "tun", "tag": "tun-in",
 		"address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
-		"mtu": mtu, "auto_route": autoRoute, "strict_route": strictRoute, "stack": stack,
+		"mtu":     mtu, "auto_route": autoRoute, "strict_route": strictRoute, "stack": stack,
 	}}
-	if prof.MixedPort > 0 {
+	// One mixed inbound only: external access widens the listen
+	// address of the configured mixed port (default 7890).
+	if prof.MixedPort > 0 || prof.ExternalAccess {
+		port := prof.MixedPort
+		if port <= 0 {
+			port = 7890
+		}
+		listen := "127.0.0.1"
+		if prof.ExternalAccess {
+			listen = "0.0.0.0"
+		}
 		inbounds = append(inbounds, map[string]any{
 			"type": "mixed", "tag": "mixed-in",
-			"listen": "127.0.0.1", "listen_port": prof.MixedPort,
-		})
-	}
-	if prof.ExternalAccess {
-		inbounds = append(inbounds, map[string]any{
-			"type": "mixed", "tag": "mixed-in",
-			"listen": "0.0.0.0", "listen_port": 7890,
+			"listen": listen, "listen_port": port,
 		})
 	}
 	cfg := map[string]any{
@@ -535,7 +838,7 @@ func (prof *Profile) compile() (string, error) {
 		// rewrote its whole log file per line; under real traffic
 		// that churn is a prime suspect for the extension being
 		// jetsammed under a minute after connecting (2026-12-28).
-		"log": map[string]any{"level": logLevel(prof.LogLevel), "timestamp": true},
+		"log":       map[string]any{"level": logLevel(prof.LogLevel), "timestamp": true},
 		"dns":       dns,
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
@@ -561,7 +864,6 @@ func controllerAddr(external bool) string {
 	return "127.0.0.1:9090"
 }
 
-
 func logLevel(v string) string {
 	switch strings.ToLower(v) {
 	case "debug", "info", "warn", "error", "fatal", "panic":
@@ -583,4 +885,75 @@ func clashAPI(prof *Profile) map[string]any {
 		api["secret"] = prof.Secret
 	}
 	return api
+}
+
+// dnsServerEntry converts one Clash nameserver entry to a sing-box
+// DNS server. Entries: plain IP or host[:port] (UDP), https:// DoH,
+// tls:// DoT, quic://, tcp://, system, dhcp://. A trailing
+// #<group> fragment (mihomo syntax) pins the detour outbound.
+// detour "" or "direct" emits no detour key (fatal at start, see
+// compile). Hostname servers get domain_resolver=bootstrapTag when
+// default-nameserver provided one.
+func dnsServerEntry(entry, tag, detour, bootstrapTag string, known map[string]bool) map[string]any {
+	entry = strings.TrimSpace(entry)
+	if entry == "" || entry == "system" {
+		return map[string]any{"type": "local", "tag": tag}
+	}
+	if i := strings.LastIndex(entry, "#"); i >= 0 {
+		frag := entry[i+1:]
+		entry = entry[:i]
+		if frag == "DIRECT" {
+			detour = ""
+		} else if known[frag] {
+			detour = frag
+		}
+	}
+	server := map[string]any{"tag": tag}
+	host := entry
+	if strings.Contains(entry, "://") {
+		u, err := url.Parse(entry)
+		if err == nil && u.Host != "" {
+			host = u.Hostname()
+			switch strings.ToLower(u.Scheme) {
+			case "https", "http":
+				server["type"] = "https"
+				if u.Path != "" && u.Path != "/dns-query" {
+					server["path"] = u.Path
+				}
+			case "tls":
+				server["type"] = "tls"
+			case "quic":
+				server["type"] = "quic"
+			case "tcp":
+				server["type"] = "tcp"
+			case "dhcp":
+				return map[string]any{"type": "dhcp", "tag": tag}
+			default:
+				server["type"] = "udp"
+			}
+			if port := u.Port(); port != "" {
+				if n, err := strconv.Atoi(port); err == nil {
+					server["server_port"] = n
+				}
+			}
+		}
+	}
+	if _, ok := server["type"]; !ok {
+		server["type"] = "udp"
+		if h, port, err := net.SplitHostPort(entry); err == nil {
+			host = h
+			if n, err := strconv.Atoi(port); err == nil {
+				server["server_port"] = n
+			}
+		}
+	}
+	server["server"] = strings.Trim(host, "[]")
+	if detour != "" && detour != "direct" {
+		server["detour"] = detour
+	}
+	if bootstrapTag != "" && tag != bootstrapTag &&
+		net.ParseIP(strings.Trim(host, "[]")) == nil {
+		server["domain_resolver"] = bootstrapTag
+	}
+	return server
 }

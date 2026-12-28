@@ -1,5 +1,6 @@
 import Core
 import Foundation
+import Network
 import NetworkExtension
 import os
 
@@ -126,7 +127,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       switch request.op {
       case "logs": completionHandler?((self.logLines.joined(separator: "\n") + "\n" + CoreLogs()).data(using: .utf8))
       case "engine": completionHandler?(self.engine.data(using: .utf8))
-      case "delay": self.delayTest(tag: request.tag ?? "", completionHandler: completionHandler)
+      case "delay": self.delayTest(tag: request.tag ?? "", testURL: request.url, completionHandler: completionHandler)
+      case "closeConnections": self.closeConnections(completionHandler: completionHandler)
       default: completionHandler?(nil)
       }
     }
@@ -138,7 +140,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   /// failures (all nodes showed timeout) whenever the sing-box
   /// engine was not the one running, and loopback reachability
   /// app->extension is not guaranteed either.
-  private func delayTest(tag: String, completionHandler: ((Data?) -> Void)?) {
+  private func closeConnections(completionHandler: ((Data?) -> Void)?) {
+    guard let url = URL(string: "http://127.0.0.1:9090/connections") else {
+      completionHandler?(nil)
+      return
+    }
+    var request = URLRequest(url: url)
+    request.httpMethod = "DELETE"
+    request.timeoutInterval = 5
+    URLSession.shared.dataTask(with: request) { _, _, _ in
+      completionHandler?("ok".data(using: .utf8))
+    }.resume()
+  }
+
+  private func delayTest(tag: String, testURL: String?, completionHandler: ((Data?) -> Void)?) {
+    // TCP method: raw connect timing to the node server.
+    if let testURL, testURL.hasPrefix("tcp://"),
+      let url = URL(string: testURL), let host = url.host,
+      let port = url.port, let nwPort = NWEndpoint.Port(rawValue: UInt16(port))
+    {
+      let started = Date()
+      let connection = NWConnection(
+        host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+      var done = false
+      connection.stateUpdateHandler = { state in
+        if done { return }
+        switch state {
+        case .ready:
+          done = true
+          let ms = Int(Date().timeIntervalSince(started) * 1000)
+          connection.cancel()
+          completionHandler?("{\"delay\":\(ms)}".data(using: .utf8))
+        case .failed, .cancelled:
+          done = true
+          completionHandler?(nil)
+        default:
+          break
+        }
+      }
+      connection.start(queue: .global())
+      DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+        if !done {
+          done = true
+          connection.cancel()
+          completionHandler?(nil)
+        }
+      }
+      return
+    }
     guard engine == "singbox" else {
       completionHandler?("engine:\(engine)".data(using: .utf8))
       return
@@ -147,7 +196,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     let encoded = tag.addingPercentEncoding(withAllowedCharacters: allowed) ?? tag
     var components = URLComponents(string: "http://127.0.0.1:9090/proxies/\(encoded)/delay")
     components?.queryItems = [
-      URLQueryItem(name: "url", value: "https://www.gstatic.com/generate_204"),
+      URLQueryItem(name: "url", value: testURL ?? "https://www.gstatic.com/generate_204"),
       URLQueryItem(name: "timeout", value: "5000"),
     ]
     guard let url = components?.url else { completionHandler?(nil); return }
