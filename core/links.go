@@ -209,7 +209,7 @@ func (n *Node) SingBoxConfig() (string, error) {
 	if n.Engine() != "singbox" {
 		return "", fmt.Errorf("node %s is not a sing-box node", n.Name)
 	}
-	out, err := n.outbound()
+	out, err := n.outboundTag("proxy")
 	if err != nil {
 		return "", err
 	}
@@ -253,9 +253,9 @@ func (n *Node) SingBoxConfig() (string, error) {
 	return string(b), err
 }
 
-func (n *Node) outbound() (map[string]any, error) {
+func (n *Node) outboundTag(tag string) (map[string]any, error) {
 	base := map[string]any{
-		"tag":         "proxy",
+		"tag":         tag,
 		"server":      n.Server,
 		"server_port": n.Port,
 	}
