@@ -1110,7 +1110,7 @@ private struct ConfigView: View {
         ShareLink(item: draft) { Text("导出") }
           .buttonStyle(.bordered)
         Button("重置默认") {
-          model.regenerateProfile()
+          model.regenerateProfile(force: true)
           draft = model.yamlText
           lastSynced = draft
           message = "已按当前节点重置"

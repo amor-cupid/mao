@@ -42,6 +42,10 @@ struct ProfileDoc: Codable {
     var `default`: String?
     var use: [String]?
     var filter: String?
+    var excludeFilter: String?
+    var includeAll: Bool?
+    var url: String?
+    var interval: String?
   }
   struct NodeMeta: Codable {
     var dialer_proxy: String?
@@ -159,6 +163,142 @@ struct ProfileEntry: Identifiable, Codable {
   var sourceURL: String?
 }
 
+/// Tolerant decoding for everything persisted across versions: a
+/// field added, renamed or nulled by a newer build must never make
+/// the whole document fail to decode, because the old code then
+/// treated the profile as empty and overwrote it, taking every
+/// node with it (真机反馈 2026-12-28: 装新版节点没了). Missing or
+/// null fields fall back to defaults; unknown fields are ignored.
+extension NodeItem {
+  init(from decoder: Decoder) throws {
+    let box = try decoder.container(keyedBy: CodingKeys.self)
+    protocolName = try box.decodeIfPresent(String.self, forKey: .protocolName) ?? ""
+    name = try box.decodeIfPresent(String.self, forKey: .name) ?? ""
+    server = try box.decodeIfPresent(String.self, forKey: .server) ?? ""
+    port = try box.decodeIfPresent(Int.self, forKey: .port) ?? 0
+    raw = try box.decodeIfPresent(String.self, forKey: .raw) ?? ""
+  }
+  func encode(to encoder: Encoder) throws {
+    var box = encoder.container(keyedBy: CodingKeys.self)
+    try box.encode(protocolName, forKey: .protocolName)
+    try box.encode(name, forKey: .name)
+    try box.encode(server, forKey: .server)
+    try box.encode(port, forKey: .port)
+    try box.encode(raw, forKey: .raw)
+  }
+}
+
+extension ProfileDoc.Group {
+  enum CodingKeys: String, CodingKey {
+    case tag, type, outbounds, `default`, use, filter
+    case excludeFilter = "exclude_filter"
+    case includeAll = "include_all"
+    case url, interval
+  }
+  init(from decoder: Decoder) throws {
+    let box = try decoder.container(keyedBy: CodingKeys.self)
+    tag = try box.decodeIfPresent(String.self, forKey: .tag) ?? ""
+    type = try box.decodeIfPresent(String.self, forKey: .type) ?? "selector"
+    // Provider-only groups carry "outbounds": null from Go.
+    outbounds = try box.decodeIfPresent([String].self, forKey: .outbounds) ?? []
+    self.default = try box.decodeIfPresent(String.self, forKey: .default)
+    use = try box.decodeIfPresent([String].self, forKey: .use)
+    filter = try box.decodeIfPresent(String.self, forKey: .filter)
+    excludeFilter = try box.decodeIfPresent(String.self, forKey: .excludeFilter)
+    includeAll = try box.decodeIfPresent(Bool.self, forKey: .includeAll)
+    url = try box.decodeIfPresent(String.self, forKey: .url)
+    interval = try box.decodeIfPresent(String.self, forKey: .interval)
+  }
+  func encode(to encoder: Encoder) throws {
+    var box = encoder.container(keyedBy: CodingKeys.self)
+    try box.encode(tag, forKey: .tag)
+    try box.encode(type, forKey: .type)
+    try box.encode(outbounds, forKey: .outbounds)
+    try box.encodeIfPresent(self.default, forKey: .default)
+    try box.encodeIfPresent(use, forKey: .use)
+    try box.encodeIfPresent(filter, forKey: .filter)
+    try box.encodeIfPresent(excludeFilter, forKey: .excludeFilter)
+    try box.encodeIfPresent(includeAll, forKey: .includeAll)
+    try box.encodeIfPresent(url, forKey: .url)
+    try box.encodeIfPresent(interval, forKey: .interval)
+  }
+}
+
+extension ProfileDoc.Rule {
+  enum CodingKeys: String, CodingKey {
+    case domain
+    case domainSuffix = "domain_suffix"
+    case domainKeyword = "domain_keyword"
+    case domainRegex = "domain_regex"
+    case network
+    case processName = "process_name"
+    case processPath = "process_path"
+    case uid
+    case ipCidr = "ip_cidr"
+    case port, `protocol`
+    case ruleSet = "rule_set"
+    case geoip, geosite, outbound
+  }
+  init(from decoder: Decoder) throws {
+    let box = try decoder.container(keyedBy: CodingKeys.self)
+    domain = try box.decodeIfPresent([String].self, forKey: .domain)
+    domain_suffix = try box.decodeIfPresent([String].self, forKey: .domainSuffix)
+    domain_keyword = try box.decodeIfPresent([String].self, forKey: .domainKeyword)
+    domain_regex = try box.decodeIfPresent([String].self, forKey: .domainRegex)
+    network = try box.decodeIfPresent(String.self, forKey: .network)
+    process_name = try box.decodeIfPresent([String].self, forKey: .processName)
+    process_path = try box.decodeIfPresent([String].self, forKey: .processPath)
+    uid = try box.decodeIfPresent([Int].self, forKey: .uid)
+    ip_cidr = try box.decodeIfPresent([String].self, forKey: .ipCidr)
+    port = try box.decodeIfPresent([Int].self, forKey: .port)
+    self.protocol = try box.decodeIfPresent(String.self, forKey: .protocol)
+    rule_set = try box.decodeIfPresent([String].self, forKey: .ruleSet)
+    geoip = try box.decodeIfPresent(String.self, forKey: .geoip)
+    geosite = try box.decodeIfPresent(String.self, forKey: .geosite)
+    outbound = try box.decodeIfPresent(String.self, forKey: .outbound) ?? "direct"
+  }
+  func encode(to encoder: Encoder) throws {
+    var box = encoder.container(keyedBy: CodingKeys.self)
+    try box.encodeIfPresent(domain, forKey: .domain)
+    try box.encodeIfPresent(domain_suffix, forKey: .domainSuffix)
+    try box.encodeIfPresent(domain_keyword, forKey: .domainKeyword)
+    try box.encodeIfPresent(domain_regex, forKey: .domainRegex)
+    try box.encodeIfPresent(network, forKey: .network)
+    try box.encodeIfPresent(process_name, forKey: .processName)
+    try box.encodeIfPresent(process_path, forKey: .processPath)
+    try box.encodeIfPresent(uid, forKey: .uid)
+    try box.encodeIfPresent(ip_cidr, forKey: .ipCidr)
+    try box.encodeIfPresent(port, forKey: .port)
+    try box.encodeIfPresent(self.protocol, forKey: .protocol)
+    try box.encodeIfPresent(rule_set, forKey: .ruleSet)
+    try box.encodeIfPresent(geoip, forKey: .geoip)
+    try box.encodeIfPresent(geosite, forKey: .geosite)
+    try box.encode(outbound, forKey: .outbound)
+  }
+}
+
+extension ProfileEntry {
+  enum CodingKeys: String, CodingKey {
+    case id, name, text, updatedAt, sourceURL
+  }
+  init(from decoder: Decoder) throws {
+    let box = try decoder.container(keyedBy: CodingKeys.self)
+    id = try box.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+    name = try box.decodeIfPresent(String.self, forKey: .name) ?? "配置"
+    text = try box.decodeIfPresent(String.self, forKey: .text) ?? ""
+    updatedAt = try box.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+    sourceURL = try box.decodeIfPresent(String.self, forKey: .sourceURL)
+  }
+  func encode(to encoder: Encoder) throws {
+    var box = encoder.container(keyedBy: CodingKeys.self)
+    try box.encode(id, forKey: .id)
+    try box.encode(name, forKey: .name)
+    try box.encode(text, forKey: .text)
+    try box.encode(updatedAt, forKey: .updatedAt)
+    try box.encodeIfPresent(sourceURL, forKey: .sourceURL)
+  }
+}
+
 @MainActor
 final class TunnelModel: ObservableObject {
   @Published var profiles: [ProfileEntry] = []
@@ -273,12 +413,219 @@ final class TunnelModel: ObservableObject {
     }
     """
 
-  /// Guarantee profileText holds a parseable document, preserving
-  /// the user's mode/DNS choices when falling back to the starter.
+  /// Guarantee profileText holds a parseable document. Never
+  /// overwrite a non-empty saved profile just because this build
+  /// cannot decode it: keep the raw text (and its nodes) and let
+  /// recovery try the other copies first. Only a truly empty
+  /// profile gets the starter.
   private func ensureProfile() {
     if profile != nil { return }
+    if !profileText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return
+    }
     profileText = Self.starterProfile
     UserDefaults.standard.set(profileText, forKey: profileKey)
+  }
+
+  // MARK: 备份与恢复 (节点防丢)
+
+  /// Every non-empty state is mirrored to backup keys, the app
+  /// group container and iCloud KV, so a container reset, a bad
+  /// decode or a delete-then-reinstall still has a copy to
+  /// recover from. Empty/starter state never overwrites a backup.
+  private func writeBackup() {
+    let defaults = UserDefaults.standard
+    if !nodes.isEmpty, let data = try? JSONEncoder().encode(nodes) {
+      defaults.set(data, forKey: "backup." + storeKey)
+    }
+    if let raw = selected?.raw, !raw.isEmpty {
+      defaults.set(raw, forKey: "backup." + selectedKey)
+    }
+    let hasProfileNodes = !(profile?.nodes ?? []).isEmpty
+    if hasProfileNodes {
+      defaults.set(profileText, forKey: "backup." + profileKey)
+    }
+    if !yamlText.isEmpty, yamlText.contains("proxies:") {
+      defaults.set(yamlText, forKey: "backup." + yamlKey)
+      if yamlText.utf8.count < 900_000 {
+        let store = NSUbiquitousKeyValueStore.default
+        if store.string(forKey: "mao.backup.yaml") != yamlText {
+          store.set(yamlText, forKey: "mao.backup.yaml")
+          store.synchronize()
+        }
+      }
+    }
+    if !profiles.isEmpty, let data = try? JSONEncoder().encode(profiles) {
+      defaults.set(data, forKey: "backup.profiles.v1")
+      defaults.set(currentProfileID, forKey: "backup.profiles.current")
+    }
+    if let dir = Shared.sharedContainer {
+      var doc: [String: String] = [:]
+      if hasProfileNodes { doc["profile"] = profileText }
+      if !yamlText.isEmpty { doc["yaml"] = yamlText }
+      if !nodes.isEmpty, let data = try? JSONEncoder().encode(nodes) {
+        doc["nodes"] = data.base64EncodedString()
+      }
+      if !profiles.isEmpty, let data = try? JSONEncoder().encode(profiles) {
+        doc["profiles"] = data.base64EncodedString()
+      }
+      if let raw = selected?.raw { doc["selected"] = raw }
+      if !doc.isEmpty,
+        let data = try? JSONSerialization.data(withJSONObject: doc)
+      {
+        try? data.write(
+          to: dir.appendingPathComponent("mao-backup.json"),
+          options: [.atomic])
+      }
+    }
+  }
+
+  private func sharedBackup() -> [String: String] {
+    guard let dir = Shared.sharedContainer,
+      let data = try? Data(
+        contentsOf: dir.appendingPathComponent("mao-backup.json")),
+      let doc = (try? JSONSerialization.jsonObject(with: data))
+        as? [String: String]
+    else { return [:] }
+    return doc
+  }
+
+  /// Node links inside a profile JSON text, read with plain
+  /// JSONSerialization so a strict-decode failure elsewhere in
+  /// the document cannot hide the nodes.
+  private func linksInProfileJSON(_ text: String) -> [String] {
+    guard let data = text.data(using: .utf8),
+      let doc = (try? JSONSerialization.jsonObject(with: data))
+        as? [String: Any],
+      let links = doc["nodes"] as? [String]
+    else { return [] }
+    return links.filter { $0.contains("://") }
+  }
+
+  /// Adopt a candidate profile text (JSON or YAML) if it carries
+  /// nodes. Returns true when adopted.
+  private func adoptProfileCandidate(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    if trimmed.hasPrefix("{") {
+      guard !linksInProfileJSON(trimmed).isEmpty else { return false }
+      suppressYAMLRegen = true
+      profileText = trimmed
+      suppressYAMLRegen = false
+      UserDefaults.standard.set(trimmed, forKey: profileKey)
+      refreshYAMLFromProfile()
+      return true
+    }
+    var err: NSError?
+    let converted = CoreConvertClashYAML(trimmed, &err)
+    guard err == nil, !linksInProfileJSON(converted).isEmpty else {
+      return false
+    }
+    setProfilePreservingYAML(converted, yaml: text)
+    return true
+  }
+
+  /// Run at load, before ensureProfile: if the live copies lost
+  /// their nodes, restore from backup keys, config list entries,
+  /// the YAML copy, the app-group file, iCloud, the selected
+  /// link, in that order. The system VPN config is tried after
+  /// the manager loads (recoverFromProviderConfig).
+  private func recoverIfNeeded() {
+    let defaults = UserDefaults.standard
+    let shared = sharedBackup()
+    if nodes.isEmpty {
+      var restored: [NodeItem] = []
+      if let data = defaults.data(forKey: "backup." + storeKey),
+        let saved = try? JSONDecoder().decode([NodeItem].self, from: data)
+      { restored = saved }
+      if restored.isEmpty, let b64 = shared["nodes"],
+        let data = Data(base64Encoded: b64),
+        let saved = try? JSONDecoder().decode([NodeItem].self, from: data)
+      { restored = saved }
+      if restored.isEmpty,
+        let raw = defaults.string(forKey: selectedKey)
+          ?? defaults.string(forKey: "backup." + selectedKey)
+          ?? shared["selected"],
+        raw.contains("://")
+      {
+        var parseError: NSError?
+        let json = CoreParseLinks(raw, &parseError)
+        if parseError == nil, let data = json.data(using: .utf8),
+          let parsed = try? JSONDecoder().decode([NodeItem].self, from: data)
+        { restored = parsed }
+      }
+      if !restored.isEmpty {
+        nodes = restored.filter { !$0.raw.isEmpty }
+        if let data = try? JSONEncoder().encode(nodes) {
+          defaults.set(data, forKey: storeKey)
+        }
+      }
+    }
+    if profiles.isEmpty {
+      if let data = defaults.data(forKey: "backup.profiles.v1"),
+        let saved = try? JSONDecoder().decode([ProfileEntry].self, from: data)
+      { profiles = saved }
+      if profiles.isEmpty, let b64 = shared["profiles"],
+        let data = Data(base64Encoded: b64),
+        let saved = try? JSONDecoder().decode([ProfileEntry].self, from: data)
+      { profiles = saved }
+      if !profiles.isEmpty {
+        if currentProfileID.isEmpty {
+          currentProfileID =
+            defaults.string(forKey: "backup.profiles.current") ?? ""
+        }
+        persistProfiles()
+      }
+    }
+    let liveLinks = linksInProfileJSON(profileText)
+    if liveLinks.isEmpty {
+      var candidates: [String] = []
+      if let text = defaults.string(forKey: "backup." + profileKey) {
+        candidates.append(text)
+      }
+      let ordered = profiles.sorted {
+        ($0.id == currentProfileID ? 0 : 1) < ($1.id == currentProfileID ? 0 : 1)
+      }
+      candidates.append(contentsOf: ordered.map(\.text))
+      if !yamlText.isEmpty { candidates.append(yamlText) }
+      if let text = defaults.string(forKey: "backup." + yamlKey) {
+        candidates.append(text)
+      }
+      if let text = shared["profile"] { candidates.append(text) }
+      if let text = shared["yaml"] { candidates.append(text) }
+      let store = NSUbiquitousKeyValueStore.default
+      store.synchronize()
+      if let text = store.string(forKey: "mao.backup.yaml") {
+        candidates.append(text)
+      }
+      if let text = store.string(forKey: "mao.profile") {
+        candidates.append(text)
+      }
+      for candidate in candidates where adoptProfileCandidate(candidate) {
+        error = "已从备份恢复 \(profileNodes.count) 个节点"
+        break
+      }
+    }
+  }
+
+  /// Last resort: the system still holds the last tunnel config
+  /// in the VPN preferences even when the app container is gone.
+  /// Rebuild the node links from it.
+  private func recoverFromProviderConfig() {
+    guard nodes.isEmpty, profileNodes.isEmpty,
+      let proto = manager?.protocolConfiguration
+        as? NETunnelProviderProtocol,
+      let config = proto.providerConfiguration?[Shared.configKey]
+        as? String,
+      !config.isEmpty
+    else { return }
+    var err: NSError?
+    let links = CoreRecoverLinks(config, &err)
+    guard err == nil, !links.isEmpty else { return }
+    addLinks(links)
+    if !nodes.isEmpty || !profileNodes.isEmpty {
+      error = "已从系统 VPN 配置恢复 \(nodes.count + profileNodes.count) 个节点"
+    }
   }
 
   func load() async {
@@ -308,6 +655,7 @@ final class TunnelModel: ObservableObject {
     delayConcurrency = savedConcurrency > 0 ? savedConcurrency : 5
     switchBreaksConnections = UserDefaults.standard.bool(forKey: "net.switch.break")
     subscriptionURL = UserDefaults.standard.string(forKey: subscriptionKey) ?? ""
+    recoverIfNeeded()
     ensureProfile()
     if yamlText.isEmpty { refreshYAMLFromProfile() }
     // Selected may be a profile node (imported config), which is not
@@ -326,6 +674,11 @@ final class TunnelModel: ObservableObject {
       ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
         == Shared.tunnelBundleID
     }
+    recoverFromProviderConfig()
+    if selected == nil {
+      selected = profileNodes.first ?? nodes.first
+    }
+    writeBackup()
     refreshStatus()
     NotificationCenter.default.addObserver(
       forName: .NEVPNStatusDidChange, object: nil, queue: .main
@@ -366,10 +719,11 @@ final class TunnelModel: ObservableObject {
 
   func delete(at offsets: IndexSet) {
     let singBoxChanged = offsets.contains { nodes[$0].isSingBox }
+    let removed = Set(offsets.map { nodes[$0].raw })
     nodes.remove(atOffsets: offsets)
     if let selected, !nodes.contains(selected) { self.selected = nodes.first }
-    persist()
-    if singBoxChanged { regenerateProfile() }
+    persist(allowEmpty: true)
+    if singBoxChanged { regenerateProfile(excluding: removed) }
   }
 
   func select(_ node: NodeItem) {
@@ -384,7 +738,7 @@ final class TunnelModel: ObservableObject {
   /// compiles. Without this the imported nodes were invisible and
   /// only the tsubasa node showed in the list (真机反馈 2026-12-28).
   var profileNodes: [NodeItem] {
-    let links = (profile?.nodes ?? []).joined(separator: "\n")
+    let links = linksInProfileJSON(profileText).joined(separator: "\n")
     guard !links.isEmpty else { return [] }
     var parseError: NSError?
     let json = CoreParseLinks(links, &parseError)
@@ -585,9 +939,42 @@ final class TunnelModel: ObservableObject {
   /// Rebuild the default profile from current sing-box nodes. Only
   /// called when nodes change or the user taps reset, so hand edits
   /// survive until then.
-  func regenerateProfile() {
+  func regenerateProfile(excluding: Set<String> = [], force: Bool = false) {
+    // An imported config carries nodes that are not in the manual
+    // list; rebuilding from manual nodes alone would delete them
+    // (and the groups/rules). Merge instead: keep the document,
+    // sync its node list with manual additions/removals.
+    if !force {
+      let oldLinks = linksInProfileJSON(profileText)
+      let manualLinks = nodes.map(\.raw).filter { !excluding.contains($0) }
+      let foreign = oldLinks.filter {
+        !manualLinks.contains($0) && !excluding.contains($0)
+      }
+      if !foreign.isEmpty,
+        let data = profileText.data(using: .utf8),
+        var doc = (try? JSONSerialization.jsonObject(with: data))
+          as? [String: Any]
+      {
+        var merged = oldLinks.filter { !excluding.contains($0) }
+        for link in manualLinks where !merged.contains(link) {
+          merged.append(link)
+        }
+        doc["nodes"] = merged
+        if let out = try? JSONSerialization.data(
+          withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]),
+          let text = String(data: out, encoding: .utf8)
+        {
+          profileText = text
+          UserDefaults.standard.set(text, forKey: profileKey)
+          writeBackup()
+          return
+        }
+      }
+    }
     let old = profile
-    let links = nodes.map(\.raw).joined(separator: "\n")
+    let links = nodes.map(\.raw)
+      .filter { !excluding.contains($0) }
+      .joined(separator: "\n")
     var text = Self.starterProfile
     if !links.isEmpty {
       var err: NSError?
@@ -617,6 +1004,7 @@ final class TunnelModel: ObservableObject {
     }
     profileText = text
     UserDefaults.standard.set(text, forKey: profileKey)
+    writeBackup()
   }
 
   /// Editor save: Clash YAML is the format. Legacy JSON still
@@ -629,6 +1017,7 @@ final class TunnelModel: ObservableObject {
       if let err { error = err.localizedDescription; return false }
       profileText = trimmed
       UserDefaults.standard.set(trimmed, forKey: profileKey)
+      writeBackup()
       error = nil
       return true
     }
@@ -878,6 +1267,7 @@ final class TunnelModel: ObservableObject {
     // Compile validation still runs on config save and on start.
     profileText = text
     UserDefaults.standard.set(text, forKey: profileKey)
+    writeBackup()
     error = nil
   }
 
@@ -957,18 +1347,34 @@ final class TunnelModel: ObservableObject {
     }
   }
 
-  private func persist() {
-    if let data = try? JSONEncoder().encode(nodes) {
+  private func persist(allowEmpty: Bool = false) {
+    // Never let an empty in-memory list wipe the saved nodes:
+    // that is how a bad decode turned into permanent loss. Only
+    // an explicit user delete may clear them (and the backup).
+    if !nodes.isEmpty, let data = try? JSONEncoder().encode(nodes) {
       UserDefaults.standard.set(data, forKey: storeKey)
+    } else if allowEmpty {
+      UserDefaults.standard.removeObject(forKey: storeKey)
+      UserDefaults.standard.removeObject(forKey: "backup." + storeKey)
     }
-    UserDefaults.standard.set(selected?.raw, forKey: selectedKey)
+    if let raw = selected?.raw, !raw.isEmpty {
+      UserDefaults.standard.set(raw, forKey: selectedKey)
+    } else if allowEmpty {
+      UserDefaults.standard.removeObject(forKey: selectedKey)
+      UserDefaults.standard.removeObject(forKey: "backup." + selectedKey)
+    }
+    writeBackup()
   }
 
   // MARK: 多配置 / 导入 / 资源 / 连接
 
   func persistProfiles() {
-    UserDefaults.standard.set(try? JSONEncoder().encode(profiles), forKey: "profiles.v1")
+    if !profiles.isEmpty {
+      UserDefaults.standard.set(
+        try? JSONEncoder().encode(profiles), forKey: "profiles.v1")
+    }
     UserDefaults.standard.set(currentProfileID, forKey: "profiles.current")
+    writeBackup()
   }
 
   func saveCurrentAsProfile(name: String) {
@@ -1005,6 +1411,10 @@ final class TunnelModel: ObservableObject {
 
   func deleteProfile(_ entry: ProfileEntry) {
     profiles.removeAll { $0.id == entry.id }
+    if profiles.isEmpty {
+      UserDefaults.standard.removeObject(forKey: "profiles.v1")
+      UserDefaults.standard.removeObject(forKey: "backup.profiles.v1")
+    }
     persistProfiles()
   }
 
