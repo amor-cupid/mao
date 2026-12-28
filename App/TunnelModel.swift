@@ -14,7 +14,6 @@ struct NodeItem: Identifiable, Codable, Equatable {
     case name, server, port, raw
   }
   var isSingBox: Bool { protocolName != "tsubasa" }
-  }
 }
 
 /// Mirror of core.Profile for display/editing; the Go core remains the
@@ -524,14 +523,17 @@ final class TunnelModel: ObservableObject {
       return
     }
     guard !testingTags.contains(tag),
-      let session = manager?.connection as? NETunnelProviderSession,
-      var testURL = profile?.node_meta?[tag]?.delay_test_url
-      if delayMethod == "tcp",
-        let node = profileNodes.first(where: { $0.name == tag }),
-        node.port > 0
-      {
-        testURL = "tcp://\(node.server):\(node.port)"
-      }
+      let session = manager?.connection as? NETunnelProviderSession
+    else { return }
+    var testURL =
+      profile?.node_meta?[tag]?.delay_test_url ?? "https://www.gstatic.com/generate_204"
+    if delayMethod == "tcp",
+      let node = profileNodes.first(where: { $0.name == tag }),
+      node.port > 0
+    {
+      testURL = "tcp://\(node.server):\(node.port)"
+    }
+    guard
       let data = try? JSONEncoder().encode(TunnelRequest(op: "delay", tag: tag, url: testURL))
     else { return }
     testingTags.insert(tag)
