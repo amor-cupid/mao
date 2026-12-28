@@ -12,8 +12,10 @@ Clash-style profile (App 配置页, JSON, import/export):
 - dns: fake_ip, remote DoH via proxy, local DoH direct for CN domains
 - rules: domain / domain_suffix / domain_keyword / ip_cidr / port /
   protocol / geoip / geosite / rule_set -> outbound, top to bottom
-- mode: rule (CN direct via geosite-cn + geoip-cn rule sets, remote,
-  7d auto-update) / global / direct; final: fallback outbound
+- mode: rule (CN direct via geosite-cn + geoip-cn rule sets, bundled
+  in the core and written locally at start — a remote set whose first
+  download fails aborts sing-box start) / global / direct;
+  final: fallback outbound
 core/profile.go compiles the profile to a full sing-box config
 (tun gVisor inbound, hijack-dns, private-IP direct, local clash API
 on 127.0.0.1:9090 for the dashboard). tsubasa nodes start from the
@@ -26,17 +28,35 @@ delay test, profile + manual nodes) / 工具 (日志, DNS lookup, speed
 test, 规则与 DNS, system info) / 设置 (配置文件 editor import/export,
 外观, 隧道, 网络, 资源 subscription update, 关于).
 
-Stash feature roadmap (分阶段补齐):
-- [x] 首页/策略组/工具/设置四栏布局, 模式下拉, 连接卡, 订阅卡,
+Feature roadmap — target: Clash-Client (ProjectClash, native iOS
+Clash client) + Stash feature parity, every entry real and usable,
+no placeholder pages. Checked = implemented and locally verified;
+真机确认 pending items say so.
+
+Done:
+- [x] 四栏 首页/策略组/工具/设置, 模式下拉, 连接卡 (start failure
+      surfaces the extension's error on the home card), 订阅卡,
       出口 IP, 网络速率, 策略组图标卡片, 成员点选+测速
-- [x] 工具: 日志, DNS 检视 (DoH), 网速测试, 系统信息, 规则与 DNS
-- [x] 配置文件编辑/导入/导出, 订阅远程更新, Fake-IP DNS 分流
-- [ ] 覆写 (Override modules) — 首页开关+入口占位
-- [ ] MitM CA (生成/安装/信任/主机名) — 首页开关+入口占位
-- [ ] HTTP 改写 (URL/头部/正文/模拟响应) — 依赖 MitM
-- [ ] 脚本/面板/定时脚本 — 依赖 MitM
-- [ ] 工具: HTTP 抓包, 终端, 网络诊断, 路由追踪, GeoSite 浏览器
-- [ ] 配置同步, 按需连接, 外观/图标定制, 远程资源管理页
+- [x] 策略组 selector/urltest, 分流规则, Fake-IP + 分流 DNS,
+      CN 直连 (bundled geosite-cn/geoip-cn), 配置编辑/导入/导出,
+      订阅远程更新
+- [x] 工具: 日志 (app-group persisted, survives failed start),
+      DNS 检视 (DoH), 网速测试, 系统信息, 规则与 DNS
+- [x] tsubasa + Hy2/AnyTLS/VLESS Reality 双引擎, app group 共享容器
+
+Gap vs Clash-Client / Stash, in order:
+- [ ] Clash YAML 配置直接导入 (proxies/proxy-groups/rules/
+      rule-providers/proxy-providers -> profile 编译), 多配置文件
+      管理与切换, 配置同步 (iCloud/远程)
+- [ ] 连接列表/请求日志 (clash API connections), 规则命中检视
+- [ ] 覆写 (Override modules: 远程/本地模块, 启用/禁用, 搜索)
+- [ ] MitM CA (生成/安装/信任/主机名列表) — 改写与脚本的前提
+- [ ] HTTP 改写 (URL/头部/正文/模拟响应)
+- [ ] 脚本/面板/定时脚本 (JS 引擎, $httpClient 等 Stash API)
+- [ ] 工具: HTTP 抓包, 终端, 网络诊断, 路由追踪, GeoSite 浏览器,
+      iPerf, 远程控制器
+- [ ] 按需连接 (NEOnDemandRule), 外观/图标定制, 远程资源管理页
+      (规则集/订阅更新状态), 通知, 外部访问 (局域网代理/API)
 
 Layout:
 - core/ — Go core: link parsing, profile compiler, engine entry points

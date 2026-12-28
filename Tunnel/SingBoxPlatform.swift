@@ -148,18 +148,46 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   func includeAllNetworks() -> Bool { false }
   func clearDNSCache() {}
 
+  /// auto_detect_interface is on in the generated config, so libbox
+  /// binds outbound sockets to the interface reported here; the old
+  /// no-op monitor left it with no default interface and outbound
+  /// dials (including the rule-set download that gates start) had
+  /// nowhere to go. Same shape as sing-box-for-apple's
+  /// ExtensionPlatformInterface: block until the first path arrives,
+  /// then report every change.
   func startDefaultInterfaceMonitor(_ listener: CoreInterfaceUpdateListenerProtocol?) throws {
     self.listener = listener
     let monitor = NWPathMonitor()
     self.monitor = monitor
+    let sem = DispatchSemaphore(value: 0)
+    var first = true
     monitor.pathUpdateHandler = { [weak self] path in
-      guard let listener = self?.listener else { return }
-      // TODO(ci-spike): report interface name/index/flags via
-      // listener.updateDefaultInterface(_:interfaceIndex:isExpensive:isConstrained:).
-      _ = path
-      _ = listener
+      self?.reportDefaultInterface(path)
+      if first {
+        first = false
+        sem.signal()
+      }
     }
     monitor.start(queue: DispatchQueue(label: "maovpn.path"))
+    // Never hang engine start on a path that does not come; libbox
+    // still gets later updates through the handler.
+    _ = sem.wait(timeout: .now() + 3)
+  }
+
+  private func reportDefaultInterface(_ path: NWPath) {
+    guard let listener else { return }
+    guard path.status != .unsatisfied,
+      let iface = path.availableInterfaces.first
+    else {
+      listener.updateDefaultInterface("", interfaceIndex: -1,
+                                      isExpensive: false, isConstrained: false)
+      onLog?("default interface: none")
+      return
+    }
+    listener.updateDefaultInterface(iface.name, interfaceIndex: Int32(iface.index),
+                                    isExpensive: path.isExpensive,
+                                    isConstrained: path.isConstrained)
+    onLog?("default interface: \(iface.name)#\(iface.index)")
   }
 
   func closeDefaultInterfaceMonitor(_ listener: CoreInterfaceUpdateListenerProtocol?) throws {
@@ -173,10 +201,22 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   // _Nullable returns below (localDNSTransport/readWIFIState/
   // systemCertificates/getSystemProxyStatus), which stay optional.
   func getInterfaces() throws -> CoreNetworkInterfaceIteratorProtocol {
-    // Empty list: libbox only needs this for interface-aware routing;
-    // auto_detect_interface is off in our generated config and the
-    // default-interface monitor reports changes separately.
-    EmptyNetworkInterfaceIterator()
+    // Real list from the path monitor (auto_detect_interface is on;
+    // an empty list was part of why outbound dials went nowhere).
+    guard let monitor else { return EmptyNetworkInterfaceIterator() }
+    let path = monitor.currentPath
+    if path.status == .unsatisfied { return EmptyNetworkInterfaceIterator() }
+    let items = path.availableInterfaces.map { iface -> CoreNetworkInterface in
+      let out = CoreNetworkInterface()
+      out.index = Int32(iface.index)
+      out.name = iface.name
+      out.mtu = 0
+      out.flags = 0
+      out.type = 0
+      out.metered = path.isExpensive
+      return out
+    }
+    return NetworkInterfaceListIterator(items: items)
   }
 
   func writeLog(_ message: String?) {
@@ -224,4 +264,15 @@ final class EmptyNetworkInterfaceIterator: NSObject,
 {
   func hasNext() -> Bool { false }
   func next() -> CoreNetworkInterface? { nil }
+}
+
+final class NetworkInterfaceListIterator: NSObject,
+  CoreNetworkInterfaceIteratorProtocol
+{
+  private var items: [CoreNetworkInterface]
+  init(items: [CoreNetworkInterface]) { self.items = items }
+  func hasNext() -> Bool { !items.isEmpty }
+  func next() -> CoreNetworkInterface? {
+    items.isEmpty ? nil : items.removeFirst()
+  }
 }

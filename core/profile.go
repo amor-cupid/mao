@@ -237,9 +237,20 @@ func (prof *Profile) compile() (string, error) {
 	if local == "" {
 		local = "223.5.5.5"
 	}
+	// No "detour": "direct" on dns-local: sing-box v1.12 refuses to
+	// start with it ("detour to an empty direct outbound makes no
+	// sense", verified with the real binary 2026-12-28 — this alone
+	// killed every sing-box node on the phone while `sing-box check`
+	// passed). Omitting detour already means direct.
+	dnsRemote := map[string]any{"type": "https", "tag": "dns-remote", "server": remote}
+	if proxyTag != "direct" {
+		// Same trap as dns-local: in direct mode proxyTag is
+		// "direct" and an explicit detour to it is fatal at start.
+		dnsRemote["detour"] = proxyTag
+	}
 	dnsServers := []any{
-		map[string]any{"type": "https", "tag": "dns-remote", "server": remote, "detour": proxyTag},
-		map[string]any{"type": "https", "tag": "dns-local", "server": local, "detour": "direct"},
+		dnsRemote,
+		map[string]any{"type": "https", "tag": "dns-local", "server": local},
 		map[string]any{"type": "local", "tag": "dns-system"},
 	}
 	var dnsRules []any
@@ -331,6 +342,18 @@ func (prof *Profile) compile() (string, error) {
 	if len(ruleSets) > 0 {
 		var sets []any
 		for tag, url := range ruleSets {
+			if _, bundled := bundledRuleSets[tag]; bundled {
+				// Local file the extension writes from the embedded
+				// copy before start (WriteRuleSets). A remote set
+				// whose first download fails aborts the whole
+				// service start in sing-box, so the CN sets the
+				// default profile always needs must not be remote.
+				sets = append(sets, map[string]any{
+					"type": "local", "tag": tag, "format": "binary",
+					"path": "rulesets/" + tag + ".srs",
+				})
+				continue
+			}
 			sets = append(sets, map[string]any{
 				"type": "remote", "tag": tag, "format": "binary",
 				"url": url, "download_detour": proxyTag, "update_interval": "7d",

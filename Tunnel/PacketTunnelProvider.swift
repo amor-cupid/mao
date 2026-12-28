@@ -26,6 +26,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     let stamp = ISO8601DateFormatter().string(from: Date())
     logLines.append("[\(stamp)] \(line)")
     if logLines.count > 500 { logLines.removeFirst(logLines.count - 500) }
+    // Persist to the app group so the app can show the log after a
+    // failed start killed this process; in-memory lines alone meant
+    // "连接不上" came with no evidence at all.
+    if let file = Shared.logFile {
+      try? logLines.joined(separator: "\n").write(
+        to: file, atomically: true, encoding: .utf8)
+    }
   }
 
   override func startTunnel(
@@ -222,19 +229,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private func startSingBox(config: String, completionHandler: @escaping (Error?) -> Void) {
     let base = stateDirectory()
     var error: NSError?
+    // Bundled CN rule sets the generated config points at (local
+    // paths relative to the libbox working directory = base).
+    guard CoreWriteRuleSets(base, &error) else {
+      completionHandler(problem("write rule sets: \(error?.localizedDescription ?? "?")"))
+      return
+    }
     guard CoreSetupSingBox(base, base, base, &error) else {
       completionHandler(problem(error?.localizedDescription ?? "libbox setup failed"))
       return
     }
     let platform = SingBoxPlatform(provider: self)
     platform.onLog = { [weak self] line in self?.appendLog(line) }
-    appendLog("sing-box starting")
+    appendLog("sing-box starting, memory available \(os_proc_available_memory() >> 20) MB")
     self.platform = platform
     DispatchQueue.global(qos: .userInitiated).async {
       var error: NSError?
       // libbox calls platform.openTun synchronously during start; openTun
       // applies network settings and only then returns the fd.
       if CoreStartSingBox(config, platform, platform, &error) {
+        self.appendLog("sing-box started")
+        if let file = Shared.lastErrorFile {
+          try? FileManager.default.removeItem(at: file)
+        }
         completionHandler(nil)
       } else {
         completionHandler(self.problem(error?.localizedDescription ?? "sing-box start failed"))
@@ -250,6 +267,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   }
 
   private func stateDirectory() -> String {
+    if let shared = Shared.sharedContainer {
+      let dir = shared.appendingPathComponent("maovpn", isDirectory: true)
+      try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+      return dir.path
+    }
     guard
       let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
     else { return NSTemporaryDirectory() }
@@ -260,6 +282,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   func problem(_ text: String) -> NSError {
     log.error("\(text, privacy: .public)")
+    appendLog("ERROR: \(text)")
+    if let file = Shared.lastErrorFile {
+      try? text.write(to: file, atomically: true, encoding: .utf8)
+    }
     return NSError(domain: "maovpn", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
   }
 }

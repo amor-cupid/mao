@@ -55,6 +55,46 @@ func TestProfileCustomRuleAndMode(t *testing.T) {
 	}
 }
 
+// Regression (真机 2026-12-28): sing-box v1.12 FATALs at service
+// start on a DNS server with detour "direct" and on a remote
+// rule-set whose initial download fails, while `sing-box check`
+// passes both. Generated configs must contain neither.
+func TestProfileStartsWithoutNetwork(t *testing.T) {
+	for _, mode := range []string{"rule", "global", "direct"} {
+		prof := `{"name":"t","mode":"` + mode + `","nodes":["` + hy2Link + `"],
+			"groups":[{"tag":"Proxy","type":"selector","outbounds":["hy2-node","direct"],"default":"hy2-node"}],
+			"dns":{"fake_ip":true,"remote":"1.1.1.1","local":"223.5.5.5","cn_direct":true},
+			"rules":[{"geosite":"cn","outbound":"direct"},{"geoip":"cn","outbound":"direct"}],
+			"final":"Proxy"}`
+		out, err := BuildProfile(prof)
+		if err != nil {
+			t.Fatalf("%s: %v", mode, err)
+		}
+		if strings.Contains(out, `\"detour\": \"direct\"`) {
+			t.Fatalf("%s: detour direct is fatal at sing-box start\n%s", mode, out)
+		}
+		if mode == "rule" {
+			for _, want := range []string{
+				`\"type\": \"local\"`, `rulesets/geosite-cn.srs`, `rulesets/geoip-cn.srs`,
+			} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("rule: config missing %s\n%s", want, out)
+				}
+			}
+			if strings.Contains(out, "raw.githubusercontent.com") {
+				t.Fatalf("rule: CN rule sets must be bundled local, not remote\n%s", out)
+			}
+		}
+	}
+	if len(bundledRuleSets["geosite-cn"]) == 0 || len(bundledRuleSets["geoip-cn"]) == 0 {
+		t.Fatal("bundled rule sets empty")
+	}
+	dir := t.TempDir()
+	if err := WriteRuleSets(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProfileValidation(t *testing.T) {
 	for _, bad := range []string{
 		`{"mode":"rule","nodes":[],"dns":{}}`,

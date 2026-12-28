@@ -417,8 +417,16 @@ final class TunnelModel: ObservableObject {
   }
 
   func fetchLogs() {
+    // Shared-container log first: it survives a failed start that
+    // killed the extension, which is exactly when logs matter.
+    if let file = Shared.logFile,
+      let text = try? String(contentsOf: file, encoding: .utf8), !text.isEmpty
+    {
+      logs = text
+      if !connected { return }
+    }
     guard let session = manager?.connection as? NETunnelProviderSession else {
-      logs = "隧道未运行，无日志"
+      if logs.isEmpty { logs = "隧道未运行，无日志" }
       return
     }
     let request = TunnelRequest(op: "logs")
@@ -427,11 +435,19 @@ final class TunnelModel: ObservableObject {
       Task { @MainActor in
         if let reply, let text = String(data: reply, encoding: .utf8), !text.isEmpty {
           self?.logs = text
-        } else {
+        } else if self?.logs.isEmpty == true {
           self?.logs = "暂无日志（先连接一次）"
         }
       }
     }
+  }
+
+  private func lastExtensionError() -> String? {
+    guard let file = Shared.lastErrorFile,
+      let text = try? String(contentsOf: file, encoding: .utf8),
+      !text.isEmpty
+    else { return nil }
+    return text
   }
 
   /// Dashboard numbers from the local clash API the generated config
@@ -535,11 +551,45 @@ final class TunnelModel: ObservableObject {
         manager.connection.stopVPNTunnel()
         try await Task.sleep(nanoseconds: 500_000_000)
       }
+      // Clear the previous failure so the poll below only reports
+      // this attempt's error.
+      if let file = Shared.lastErrorFile {
+        try? FileManager.default.removeItem(at: file)
+      }
+      connecting = true
+      statusText = "连接中…"
       try manager.connection.startVPNTunnel()
       persist()
       refreshStatus()
+      // startVPNTunnel only asks the system; the extension can
+      // still fail seconds later (engine start error, OOM kill)
+      // and the status silently falls back to disconnected. Poll
+      // and surface the extension's own error instead of leaving
+      // "轻点连接一直不行" with no reason on screen.
+      var sawConnecting = false
+      for tick in 0..<24 {
+        try await Task.sleep(nanoseconds: 500_000_000)
+        refreshStatus()
+        if connected { error = nil; return }
+        if connecting { sawConnecting = true }
+        // Ignore the initial disconnected before the system picks
+        // the request up; only a fall-back after connecting (or a
+        // last-error file appearing) is a failure.
+        if manager.connection.status == .disconnected,
+          sawConnecting || tick >= 4 || lastExtensionError() != nil
+        {
+          error = lastExtensionError() ?? "连接失败，工具页看日志"
+          fetchLogs()
+          return
+        }
+      }
+      if !connected {
+        error = lastExtensionError() ?? "连接超时，工具页看日志"
+      }
     } catch {
-      self.error = error.localizedDescription
+      connecting = false
+      refreshStatus()
+      self.error = lastExtensionError() ?? error.localizedDescription
     }
   }
 

@@ -15,6 +15,20 @@ enum Shared {
   static let keysKey = "keys"
   /// Must be the app bundle id + ".tunnel" (see project.yml).
   static let tunnelBundleID = "com.amorcupid.mao.tunnel"
+  /// App group shared by app and extension (both entitlements):
+  /// the extension writes its log and last start error there so the
+  /// app can show why a start failed even after the extension
+  /// process is gone (Clash-Client does the same). Falls back to
+  /// nil when the entitlement is not honored; callers must cope.
+  static let appGroupID = "group.com.amorcupid.mao"
+  static var sharedContainer: URL? {
+    FileManager.default.containerURL(
+      forSecurityApplicationGroupIdentifier: appGroupID)
+  }
+  static var logFile: URL? { sharedContainer?.appendingPathComponent("tunnel.log") }
+  static var lastErrorFile: URL? {
+    sharedContainer?.appendingPathComponent("last-error.txt")
+  }
 }
 
 struct TunnelRequest: Codable {
