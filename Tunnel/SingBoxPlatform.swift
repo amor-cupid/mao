@@ -38,7 +38,11 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   /// socketpair, pumps packetFlow <-> one end, returns the other end.
   /// Port that pump (ExtensionPlatformInterface.openTun0) once the
   /// TunOptions accessors are confirmed against generated headers.
-  func openTun(_ options: CoreTunOptionsProtocol?) throws -> Int32 {
+  // gomobile (value, error) returns cross as ret0_ out-pointer + throws;
+  // signatures below are verbatim from the generated Core.objc.h Swift
+  // import (Codemagic log 2026-12-28), not the Go shapes.
+  func openTun(_ options: CoreTunOptionsProtocol?,
+               ret0_: UnsafeMutablePointer<Int32>?) throws {
     guard let provider, let options else {
       throw NSError(domain: "maovpn", code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "openTun without provider/options"])
@@ -100,9 +104,15 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   func useProcFS() -> Bool { false }
   func findConnectionOwner(_ ipProtocol: Int32, sourceAddress: String?,
                            sourcePort: Int32, destinationAddress: String?,
-                           destinationPort: Int32) throws -> Int32 { -1 }
-  func packageNameByUid(_ uid: Int32) throws -> String { "" }
-  func uidByPackageName(_ packageName: String?) throws -> Int32 { -1 }
+                           destinationPort: Int32,
+                           ret0_: UnsafeMutablePointer<Int32>?) throws {
+    ret0_?.pointee = -1
+  }
+  func packageName(byUid uid: Int32, error: NSErrorPointer) -> String { "" }
+  func uid(byPackageName packageName: String?,
+           ret0_: UnsafeMutablePointer<Int32>?) throws {
+    ret0_?.pointee = -1
+  }
   func readWIFIState() -> CoreWIFIState? { nil }
   func systemCertificates() -> CoreStringIteratorProtocol? { nil }
   func sendNotification(_ notification: CoreNotification?) throws {}
