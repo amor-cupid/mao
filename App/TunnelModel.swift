@@ -301,7 +301,6 @@ extension ProfileEntry {
   }
 }
 
-@MainActor
 /// What a delay test on a tag actually dials: a node, or a group
 /// resolved recursively to its current/first node.
 private enum DelayTarget {
@@ -312,6 +311,7 @@ private enum DelayTarget {
   case unknown
 }
 
+@MainActor
 final class TunnelModel: ObservableObject {
   @Published var profiles: [ProfileEntry] = []
   @Published var currentProfileID = ""
@@ -2225,14 +2225,12 @@ final class TunnelModel: ObservableObject {
         message = error ?? "节点已合并"
       }
       let nodeTotal = nodes.count + profileNodes.count
-      await MainActor.run {
-        if let i = FeatureStore.shared.resources.firstIndex(where: { $0.id == item.id }) {
-          FeatureStore.shared.resources[i].updatedAt =
-            ISO8601DateFormatter().string(from: Date())
-          FeatureStore.shared.resources[i].traffic = traffic
-          FeatureStore.shared.resources[i].nodeCount = nodeTotal
-          FeatureStore.shared.save()
-        }
+      if let i = FeatureStore.shared.resources.firstIndex(where: { $0.id == item.id }) {
+        FeatureStore.shared.resources[i].updatedAt =
+          ISO8601DateFormatter().string(from: Date())
+        FeatureStore.shared.resources[i].traffic = traffic
+        FeatureStore.shared.resources[i].nodeCount = nodeTotal
+        FeatureStore.shared.save()
       }
       return message
     } catch {
@@ -2406,7 +2404,7 @@ final class TunnelModel: ObservableObject {
       ensureProfile()
       if (profile?.nodes ?? []).isEmpty { regenerateProfile() }
       var effectiveProfile = profileText
-      let overridesJSON = await FeatureStore.shared.enabledOverridesJSON
+      let overridesJSON = FeatureStore.shared.enabledOverridesJSON
       if overridesJSON != "[]" {
         var oErr: NSError?
         let merged = CoreApplyOverrides(profileText, overridesJSON, &oErr)
@@ -2415,7 +2413,7 @@ final class TunnelModel: ObservableObject {
       // 临时规则: live temp rules go to the very front so they
       // win over profile rules; expired ones are pruned by the
       // store and never reach the config.
-      let tempRules = await FeatureStore.shared.activeTempRules
+      let tempRules = FeatureStore.shared.activeTempRules
       if !tempRules.isEmpty,
         let data = effectiveProfile.data(using: .utf8),
         var doc = (try? JSONSerialization.jsonObject(with: data))
