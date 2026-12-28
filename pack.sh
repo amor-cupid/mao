@@ -33,3 +33,4 @@ rm -f "$2"
 out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 (cd "$work" && zip -qr "$out" Payload)
 ls -la "$out"
+# CI retrigger: macos job was cancelled while queued.
