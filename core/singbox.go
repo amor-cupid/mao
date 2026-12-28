@@ -32,8 +32,16 @@ type PlatformInterface = libbox.PlatformInterface
 type CommandServerHandler = libbox.CommandServerHandler
 type TunOptions = libbox.TunOptions
 type InterfaceUpdateListener = libbox.InterfaceUpdateListener
+type LocalDNSTransport = libbox.LocalDNSTransport
+type StringIterator = libbox.StringIterator
+type NetworkInterface = libbox.NetworkInterface
+type NetworkInterfaceIterator = libbox.NetworkInterfaceIterator
+type WIFIState = libbox.WIFIState
+type Notification = libbox.Notification
+type SystemProxyStatus = libbox.SystemProxyStatus
 
 var commandServer *libbox.CommandServer
+var boxService *libbox.BoxService
 
 // SetupSingBox prepares libbox paths. Call once per extension process,
 // before StartSingBox.
@@ -49,21 +57,35 @@ func SetupSingBox(basePath, workingPath, tempPath string) error {
 // ConfigForLink. platform is implemented in Swift by the extension
 // (openTun applies NEPacketTunnelNetworkSettings and pumps packetFlow).
 func StartSingBox(config string, platform PlatformInterface, handler CommandServerHandler) error {
-	server, err := libbox.NewCommandServer(handler, platform)
-	if err != nil {
-		return err
-	}
+	// sing-box v1.12.7 libbox API: NewCommandServer(handler, maxLines),
+	// service created separately and handed to the command server.
+	server := libbox.NewCommandServer(handler, 3000)
 	if err := server.Start(); err != nil {
 		return err
 	}
+	service, err := libbox.NewService(config, platform)
+	if err != nil {
+		server.Close()
+		return err
+	}
+	if err := service.Start(); err != nil {
+		service.Close()
+		server.Close()
+		return err
+	}
+	server.SetService(service)
 	commandServer = server
-	return server.StartOrReloadService(config, &libbox.OverrideOptions{})
+	boxService = service
+	return nil
 }
 
 // StopSingBox stops the sing-box service.
 func StopSingBox() {
+	if boxService != nil {
+		boxService.Close()
+		boxService = nil
+	}
 	if commandServer != nil {
-		commandServer.CloseService()
 		commandServer.Close()
 		commandServer = nil
 	}

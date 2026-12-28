@@ -39,7 +39,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   /// socketpair, pumps packetFlow <-> one end, returns the other end.
   /// Port that pump (ExtensionPlatformInterface.openTun0) once the
   /// TunOptions accessors are confirmed against generated headers.
-  func openTun(_ options: CoreTunOptions?) throws -> Int32 {
+  func openTun(_ options: CoreTunOptionsProtocol?) throws -> Int32 {
     guard let provider, let options else {
       throw NSError(domain: "maovpn", code: 2,
                     userInfo: [NSLocalizedDescriptionKey: "openTun without provider/options"])
@@ -86,26 +86,37 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     self.listener = nil
   }
 
-  func getInterfaces() throws -> [CoreNetworkInterface] { [] }
+  func getInterfaces() throws -> CoreNetworkInterfaceIteratorProtocol {
+    throw NSError(domain: "maovpn", code: 4,
+                  userInfo: [NSLocalizedDescriptionKey: "getInterfaces not implemented (MVP)"])
+  }
 
   func writeLog(_ message: String?) {
     if let message { log.info("\(message, privacy: .public)") }
   }
 
+  // Remaining PlatformInterface requirements (sing-box v1.12.7 libbox):
+  // features this MVP does not use, answered with empty/no-op values.
+  func localDNSTransport() -> CoreLocalDNSTransportProtocol? { nil }
+  func useProcFS() -> Bool { false }
+  func findConnectionOwner(_ ipProtocol: Int32, _ sourceAddress: String?,
+                           _ sourcePort: Int32, _ destinationAddress: String?,
+                           _ destinationPort: Int32) throws -> Int32 { -1 }
+  func packageNameByUid(_ uid: Int32) throws -> String { "" }
+  func uidByPackageName(_ packageName: String?) throws -> Int32 { -1 }
+  func readWIFIState() -> CoreWIFIState? { nil }
+  func systemCertificates() -> CoreStringIteratorProtocol? { nil }
+  func sendNotification(_ notification: CoreNotification?) throws {}
+
   // MARK: CommandServerHandler
 
-  func serviceStop() throws {
-    provider?.cancelTunnelWithError(nil)
-  }
-
   func serviceReload() throws {}
-  func getSystemProxyStatus() throws -> CoreSystemProxyStatus {
+  func postServiceClose() {}
+  func getSystemProxyStatus() -> CoreSystemProxyStatus? {
     let status = CoreSystemProxyStatus()
     status.available = false
     status.enabled = false
     return status
   }
   func setSystemProxyEnabled(_ isEnabled: Bool) throws {}
-  func triggerNativeCrash() throws {}
-  func writeDebugMessage(_ message: String?) {}
 }
