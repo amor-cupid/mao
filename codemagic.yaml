@@ -40,7 +40,13 @@ workflows:
           export PATH="$HOME/go-sdk/go/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH"
           go install golang.org/x/mobile/cmd/gomobile@latest
           go install golang.org/x/mobile/cmd/gobind@latest
-          go get golang.org/x/mobile/bind@latest
+          # tool directive, not a plain require: nothing imports
+          # x/mobile, so `go mod tidy` below would drop a plain
+          # `go get golang.org/x/mobile/bind` and gomobile bind then
+          # fails with "missing golang.org/x/mobile dependency"
+          # (Codemagic build 2, 2026-12-28). The tool directive is
+          # what tidy keeps.
+          go get -tool golang.org/x/mobile/cmd/gobind@latest
           # Pinned sing-box (AnyTLS since 1.12.0); not in go.mod so local
           # builds never resolve its graph. See core/singbox.go.
           go get github.com/sagernet/sing-box@v1.12.7
