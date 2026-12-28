@@ -46,7 +46,7 @@ private struct HomeView: View {
           Card {
             VStack(spacing: 12) {
               Button {
-                Task { model.connected ? model.stop() : await model.start() }
+                Task { if model.connected { model.stop() } else { await model.start() } }
               } label: {
                 ZStack {
                   Circle()
