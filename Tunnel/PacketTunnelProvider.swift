@@ -16,6 +16,22 @@ import os
 ///
 /// Switching engines = stop tunnel, rewrite providerConfiguration, start
 /// again. The app does that when the selected node's protocol changes.
+/// One-shot claim for start completion / watchdog races.
+private final class DoneFlag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var state = false
+  var claimed: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return state
+  }
+  func claim() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    if state { return false }
+    state = true
+    return true
+  }
+}
+
 final class PacketTunnelProvider: NEPacketTunnelProvider {
   private let log = Logger(subsystem: "maovpn", category: "tunnel")
   private var engine = ""
@@ -99,6 +115,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     self.engine = engine
     appendLog("start engine=\(engine)")
+    flushLog()
     CoreSetMemoryLimit(memoryLimit())
 
     switch engine {
@@ -521,6 +538,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   /// type: tsubasa nodes are native outbounds in the kernel.
   private func startMihomo(yaml: String,
                            completionHandler: @escaping (Error?) -> Void) {
+    // Completion exactly once, with a watchdog: hub.Parse can
+    // block on provider/rule-set downloads, and a tunnel that
+    // never completes leaves the app in 连接中 with no error
+    // and (log flush throttled) almost no log. Every step
+    // logs + flushes so the tool page shows where it stopped.
+    let done = DoneFlag()
+    let finish: (Error?) -> Void = { error in
+      guard done.claim() else { return }
+      completionHandler(error)
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 25) {
+      [weak self] in
+      guard let self, !done.claimed else { return }
+      self.appendLog("mihomo start watchdog: not finished in 25s")
+      self.appendLog(CoreMihomoLogs())
+      finish(self.problem(
+        "mihomo 启动超时（25秒未完成，工具页日志看卡在哪一步）"))
+    }
+    appendLog("mihomo keys \(tsubasaKeys.count) nodes")
+    flushLog()
     if !tsubasaKeys.isEmpty,
       let data = try? JSONEncoder().encode(tsubasaKeys),
       let json = String(data: data, encoding: .utf8)
@@ -528,6 +565,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       var keyError: NSError?
       if !CoreSetTsubasaKeys(json, &keyError) {
         appendLog("tsubasa keys rejected: \(keyError?.localizedDescription ?? "?")")
+        flushLog()
       }
     }
     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.18.0.1")
@@ -539,32 +577,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     dns.matchDomains = [""]
     settings.dnsSettings = dns
     settings.mtu = NSNumber(value: 1500)
+    appendLog("mihomo applying NE settings")
+    flushLog()
     setTunnelNetworkSettings(settings) { [weak self] error in
       guard let self else { return }
       if let error {
-        completionHandler(self.problem("mihomo settings: \(error.localizedDescription)"))
+        finish(self.problem("mihomo settings: \(error.localizedDescription)"))
         return
       }
+      self.appendLog("mihomo NE settings applied")
+      self.flushLog()
       let fd = self.tunnelFileDescriptor()
       guard fd >= 0 else {
-        completionHandler(self.problem("mihomo: packet flow has no socket fd"))
+        finish(self.problem("mihomo: packet flow has no socket fd"))
         return
       }
       self.appendLog("mihomo tun fd \(fd), memory available \(os_proc_available_memory() >> 20) MB")
+      self.flushLog()
       DispatchQueue.global(qos: .userInitiated).async {
-        var prepError: NSError?
-        let prepared = CorePrepareMihomo(yaml, Int(fd), &prepError)
-        if let prepError {
-          completionHandler(self.problem("mihomo prepare: \(prepError.localizedDescription)"))
-          return
-        }
         var runtimeYAML = yaml
-        if let data = prepared.data(using: .utf8),
-          let made = try? JSONDecoder().decode([String: String].self, from: data),
-          let y = made["yaml"]
-        {
-          runtimeYAML = y
+        if yaml.hasPrefix("# mao-prepared\n") {
+          // App already prepared; only inject the fd here.
+          var injectError: NSError?
+          let injected = CoreInjectTunFD(
+            String(yaml.dropFirst("# mao-prepared\n".count)),
+            Int(fd), &injectError)
+          if let injectError {
+            finish(self.problem(
+              "mihomo inject fd: \(injectError.localizedDescription)"))
+            return
+          }
+          runtimeYAML = injected
+          self.appendLog("mihomo fd injected into prepared yaml")
+        } else {
+          // Legacy providerConfiguration with raw YAML.
+          var prepError: NSError?
+          let prepared = CorePrepareMihomo(yaml, Int(fd), &prepError)
+          if let prepError {
+            finish(self.problem(
+              "mihomo prepare: \(prepError.localizedDescription)"))
+            return
+          }
+          if let data = prepared.data(using: .utf8),
+            let made = try? JSONDecoder().decode(
+              [String: String].self, from: data),
+            let y = made["yaml"]
+          {
+            runtimeYAML = y
+          }
+          self.appendLog("mihomo prepared in extension (legacy config)")
         }
+        self.flushLog()
+        self.appendLog("mihomo kernel starting")
+        self.flushLog()
         var startError: NSError?
         if CoreStartMihomo(runtimeYAML, self.stateDirectory(), &startError) {
           self.appendLog("mihomo started, memory available \(os_proc_available_memory() >> 20) MB")
@@ -585,9 +650,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           if let file = Shared.lastErrorFile {
             try? FileManager.default.removeItem(at: file)
           }
-          completionHandler(nil)
+          finish(nil)
         } else {
-          completionHandler(self.problem(
+          self.appendLog(CoreMihomoLogs())
+          finish(self.problem(
             "mihomo start failed: \(startError?.localizedDescription ?? "?")"))
         }
       }

@@ -2963,10 +2963,19 @@ final class TunnelModel: ObservableObject {
         return
       }
       engine = "mihomo"
+      // Hand the extension the PREPARED runtime YAML (marker
+      // first line): it only injects the packetFlow fd via
+      // CoreInjectTunFD instead of re-running full prepare
+      // in the extension, where a stall left 连接中 with
+      // only "start engine=mihomo" logged (真机 2026-12-29).
       config = yamlText
       if let data = prepared.data(using: .utf8),
-        let made = try? JSONDecoder().decode([String: String].self, from: data),
-        let tomlJSON = made["tsubasa"],
+        let made = try? JSONDecoder().decode([String: String].self, from: data)
+      {
+        if let runtime = made["yaml"], !runtime.isEmpty {
+          config = "# mao-prepared\n" + runtime
+        }
+        if let tomlJSON = made["tsubasa"],
         let tomlData = tomlJSON.data(using: .utf8),
         let map = try? JSONDecoder().decode([String: String].self, from: tomlData),
         !map.isEmpty
@@ -2980,6 +2989,7 @@ final class TunnelModel: ObservableObject {
         if let kd = try? JSONEncoder().encode(derived),
           let ks = String(data: kd, encoding: .utf8)
         { tsubasaKeys = ks }
+        }
       }
     } else if useSingBoxEngine {
       // Clash-style profile path: groups + rules + DNS. Engine

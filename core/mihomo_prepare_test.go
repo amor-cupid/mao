@@ -136,3 +136,20 @@ rules:
 		}
 	}
 }
+
+func TestInjectTunFD(t *testing.T) {
+	out, err := InjectTunFD("tun:\n  enable: true\nrules:\n  - MATCH,DIRECT\n", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "file-descriptor: 42") {
+		t.Errorf("fd not injected:\n%s", out)
+	}
+	out, err = InjectTunFD("rules:\n  - MATCH,DIRECT\n", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "file-descriptor: 7") {
+		t.Errorf("tun not created:\n%s", out)
+	}
+}

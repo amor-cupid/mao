@@ -328,3 +328,46 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 	})
 	return string(result), err
 }
+
+// InjectTunFD sets tun.file-descriptor on already-prepared
+// runtime YAML. The app runs PrepareMihomo (fd unknown there)
+// and hands the extension the prepared text; the extension
+// only injects the packetFlow fd instead of re-running the
+// full prepare (anchor expansion, tsubasa link parsing) in
+// the jetsam-limited extension, where a stall there left the
+// tunnel stuck in 连接中 with only "start engine=mihomo" in
+// the log (真机 2026-12-29).
+func InjectTunFD(yamlText string, fd int) (string, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+		return "", fmt.Errorf("yaml: %w", err)
+	}
+	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return "", fmt.Errorf("yaml: empty config")
+	}
+	root := doc.Content[0]
+	var tun *yaml.Node
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "tun" {
+			tun = root.Content[i+1]
+		}
+	}
+	if tun == nil || tun.Kind != yaml.MappingNode {
+		tun = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "tun"}, tun)
+	}
+	for i := 0; i+1 < len(tun.Content); i += 2 {
+		if tun.Content[i].Value == "file-descriptor" {
+			tun.Content[i+1].Value = fmt.Sprint(fd)
+			tun.Content[i+1].Tag = "!!int"
+			out, err := yaml.Marshal(&doc)
+			return string(out), err
+		}
+	}
+	tun.Content = append(tun.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "file-descriptor"},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: fmt.Sprint(fd)})
+	out, err := yaml.Marshal(&doc)
+	return string(out), err
+}
