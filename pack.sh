@@ -34,3 +34,4 @@ out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 (cd "$work" && zip -qr "$out" Payload)
 ls -la "$out"
 # CI retrigger: macos job was cancelled while queued.
+# CI retrigger 2: billing checked, no limit; retry macos-15 pool.
