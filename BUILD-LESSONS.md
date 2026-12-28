@@ -1,0 +1,41 @@
+# mao IPA 构建踩坑清单
+
+2026-12-28 首次出 IPA（Codemagic Index 10，commit 53f0c89，23.95 MB）全过程实测记录。以后改代码前先看这份，避免重复烧 CI 分钟。本地是 Linux 无 Xcode，Swift 编译只能靠 Codemagic 日志，所以每条都写清报错原文和修法。
+
+## CI 路线
+
+- GitHub Actions macOS arm64 runner 排队严重：多次排队 15 分钟被取消（runner_name 为空），账号额度没问题，是机器池拥堵。macos-14 镜像已退役（秒取消），用 macos-15。
+- Codemagic 个人免费档每月 250 分钟 Mac mini M2，手动触发不自动烧分钟；单次构建约 3-4 分钟。优先走 Codemagic，GitHub 作备用。
+- Muse GitHub App 无 workflows 权限，.github/workflows/ 下文件推不上去，只能用户手动在网页改；codemagic.yaml 没这个限制。
+- 仓库 amor-cupid/mao（旧名 maovpn 重定向），App 显示名 mao，bundle ID com.amorcupid.mao，扩展 com.amorcupid.mao.tunnel，不要改。
+
+## Go 依赖与 gomobile bind
+
+- `go get github.com/sagernet/sing-box@v1.12.7` 只加直接依赖，gomobile bind 带 withsingbox 标签需要完整传递依赖图，缺了报 `go: updates to go.mod needed; to update it: go mod tidy`。修法：CI 里 go get 后加 `GOFLAGS=-mod=mod go mod tidy`（tidy 无 -tags 参数，默认加载全部构建配置）。
+- tidy 会删掉没人 import 的 x/mobile 依赖，bind 报 missing golang.org/x/mobile dependency。修法：用 `go get -tool golang.org/x/mobile/cmd/gobind@latest`（tool 指令 tidy 会保留），位置在 tidy 之前。不要用普通 `go get golang.org/x/mobile/bind`。
+- gvisor 版本冲突：sing-box v1.12.7 钉的旧 gvisor 伪版本号排序高于 tsubasa 新版，MVS 选错导致 `udp.NewForwarder` 签名不合。go.mod 加 gvisor replace 强制 tsubasa 版本。
+- http2legacy 标签必需：sing-box v1.12.7 的 transport/v2rayhttp 用 go:linkname 挂 `x/net/http2.(*Transport).connPool`，x/net v0.60 起在 Go 1.27 下默认排除旧版 http2 transport，链接扩展时报 `Undefined symbols: _golang.org/x/net/http2.(*Transport).connPool`。修法：gomobile bind 标签加 `http2legacy`。pin 旧 x/net 没用（yamabiko 要求 v0.60 且同样有排除条件）。
+- bind 标签全集：`withsingbox with_quic with_utls with_gvisor with_clash_api http2legacy`。精简标签减体积和扩展内存（上限约 50 MB）。
+
+## gobind 生成规则
+
+- 类型别名不生成：core 里把 libbox 类型写成别名（type X = libbox.Y），gobind 只生成绑定包内声明的类型，别名被静默跳过，Swift 侧报 cannot find type。修法：在 core 内定义 libbox 的镜像接口/结构体，底部加适配层与真 libbox 类型互转。
+- 字段名撞 ObjC 关键字：新加 profile 类型字段名撞关键字，生成的 Core.objc.h 语法错，bind 报 `expected member name or ';' after declaration specifiers`。加新导出类型/字段前先想 ObjC 关键字（type、class、description、hash、id、new、copy、init 等），本地跑 gobind -lang=objc 生成头文件检查。
+- 本地验证手段：按 CI 步骤复现依赖图后 `gobind -lang=objc` 生成 Core.objc.h，逐个核对协议、类型、签名；go vet、go test、GOOS=ios GOARCH=arm64 交叉编译。Swift 编译本地验不了。
+
+## Swift 侧签名（对照真实实现，不要凭记忆）
+
+- gomobile 的 (value, error) 返回在 Swift 里是 `ret0_` 出参 + throws，不是返回值。openTun、findConnectionOwner、uid 都是这个形状，ret0_ 里写入占位值。
+- getInterfaces 可选性：头文件 _Nullable 返回 + NSError**，Swift 导入为 `throws -> 非可选`（nil 即错误），写可选返回报 different optionality。无 error 的 _Nullable 返回（localDNSTransport、readWIFIState、systemCertificates、getSystemProxyStatus）保持可选。
+- Swift 导入自动改名 5 个（方法名含参数类型名词会被删）：sendNotification 改 send(_:)、usePlatformAutoDetectInterfaceControl 改 usePlatformAutoDetectControl()、autoDetectInterfaceControl 改 autoDetectControl(_:)、packageNameByUid 改 packageName(byUid:error:)、uidByPackageName 改 uid(byPackageName:ret0_:)。
+- 其余 17 个原名不变：openTun、writeLog、clearDNSCache、startDefaultInterfaceMonitor、closeDefaultInterfaceMonitor、getInterfaces、localDNSTransport、useProcFS、findConnectionOwner、readWIFIState、systemCertificates、underNetworkExtension、includeAllNetworks、serviceReload、postServiceClose、getSystemProxyStatus、setSystemProxyEnabled。PacketFlow 的 writePacket/changeSettings 原名不变。
+- 官方 sing-box-for-apple 用带 Swift 名标注的新版 Libbox，所以能写原名；我们的 gomobile 镜像头文件没有标注，编译器才改名。照官方写会报错，要对照无标注的真实实现（如 Hiddify ExtensionPlatformInterface）。
+- 日志只贴尾部 50 行时，不要把尾部没报当成全部扫过——autoDetectInterfaceControl 就是这样漏的。扫同类问题要枚举全部方法逐个核对。
+
+## 架构与真机
+
+- 单扩展双互斥引擎：tsubasa 模式与 sing-box 模式（Hy2/AnyTLS/VLESS Reality），单合并 Go 运行时是内存前提，两个独立 Go framework 大概率超 50 MB 上限。切协议重启隧道。
+- 密钥派生约需 64 MiB，在 App 进程派生后 priming 到扩展（yamabiko 做法），扩展真机内存约 32-35 MB。
+- openTun fd 桥：libbox 给的地址/路由/排除路由/DNS/MTU 应用到系统隧道，再把 packetFlow 的 socket fd 交回 libbox gVisor 栈，参考 sing-box-for-apple。
+- 配置生成与密钥派生在 App 进程；sing-box 配置用真 sing-box 二进制 check 验证后再交付。
+- 编译能过不等于真机能用：三协议连通、分流效果、扩展内存都要用户真机测，不要提前声称可用。
