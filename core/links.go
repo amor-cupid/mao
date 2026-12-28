@@ -344,6 +344,24 @@ func (n *Node) YamabikoConfig() (string, error) {
 	return b.String(), nil
 }
 
+// TsubasaSocksPort is the loopback SOCKS5 port the extension's
+// yamabiko proxy listens on; sing-box tsubasa outbounds dial it.
+const TsubasaSocksPort = 18081
+
+// YamabikoProxyConfig renders proxy-mode TOML (no adapter): the
+// extension runs it beside sing-box so tsubasa is selectable in
+// strategy groups like any other outbound.
+func (n *Node) YamabikoProxyConfig() (string, error) {
+	if n.Protocol != "tsubasa" {
+		return "", fmt.Errorf("node %s is not tsubasa", n.Name)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "nodes = [%q]\n", sanitizeTsubasaLink(n.Raw))
+	fmt.Fprintf(&b, "socks-listen = \"127.0.0.1:%d\"\n", TsubasaSocksPort)
+	b.WriteString("\n[fec]\nenabled = true\n\n[obfs]\nenabled = true\n")
+	return b.String(), nil
+}
+
 // SingBoxConfig renders a complete sing-box JSON configuration for a
 // hysteria2/anytls/vless node: tun inbound (gVisor stack, the only stack
 // libbox can drive from a packet tunnel extension), one outbound, direct

@@ -17,6 +17,12 @@ enum Shared {
   /// extension prefetches these local files before start so
   /// sing-box never blocks startup on remote rule sets.
   static let ruleSetsKey = "rulesets"
+  /// tsubasa-as-outbound: JSON tag->proxy TOML, tag->derived
+  /// keys, and the initially selected tsubasa tag ("" = none).
+  /// sing-box dials it via loopback SOCKS5 127.0.0.1:18081.
+  static let tsubasaKey = "tsubasa"
+  static let tsubasaKeysKey = "tsubasaKeys"
+  static let tsubasaInitialKey = "tsubasaInitial"
   /// Must be the app bundle id + ".tunnel" (see project.yml).
   static let tunnelBundleID = "com.amorcupid.mao.tunnel"
   /// App group shared by app and extension (both entitlements):

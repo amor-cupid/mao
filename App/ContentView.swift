@@ -132,7 +132,7 @@ private struct HomeView: View {
             ? Color.green : Color.secondary.opacity(0.18))
           .cornerRadius(22)
       }
-      .disabled(model.selected == nil)
+      .disabled(model.displayNode == nil)
     }
   }
 
@@ -143,7 +143,7 @@ private struct HomeView: View {
         Text(model.statusText)
           .font(.system(.largeTitle, design: .default).weight(.semibold))
           .foregroundColor(model.connected ? .green : .primary)
-        if let node = model.selected {
+        if let node = model.displayNode {
           Text("\(node.name) · \(node.protocolName) · \(node.server):\(String(node.port))")
             .font(.subheadline).foregroundColor(.secondary)
         } else {

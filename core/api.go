@@ -64,6 +64,17 @@ func StartTsubasa(config, stateDir string, flow PacketFlow) (string, error) {
 // InputPacket hands one packet read from the adapter to the tsubasa core.
 func InputPacket(packet []byte) { mobile.InputPacket(packet) }
 
+// StartTsubasaProxy runs yamabiko proxy mode (loopback SOCKS5)
+// beside sing-box; one instance at a time, stop before switching
+// tsubasa nodes. Keys must be primed first (PrimeKeys).
+func StartTsubasaProxy(config string) error { return mobile.Start(config) }
+
+// StopTsubasaProxy stops the proxy-mode instance.
+func StopTsubasaProxy() { mobile.Stop() }
+
+// TsubasaProxyRunning reports whether proxy mode is up.
+func TsubasaProxyRunning() bool { return mobile.Running() }
+
 // StopTsubasa stops the tsubasa tunnel.
 func StopTsubasa() { mobile.StopTunnel() }
 

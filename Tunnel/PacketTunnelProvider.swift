@@ -22,6 +22,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private var reading = false
   private let adapter = Adapter()
   private var platform: SingBoxPlatform?
+  /// tsubasa-as-outbound state: tag->proxy TOML / derived keys,
+  /// and which tag the loopback SOCKS proxy currently serves.
+  private var tsubasaConfigs: [String: String] = [:]
+  private var tsubasaKeys: [String: String] = [:]
+  private var currentTsubasaTag = ""
   private(set) var logLines: [String] = []
   private let logLock = NSLock()
   private var lastLogFlush = Date.distantPast
@@ -101,8 +106,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       startTsubasa(config: config, keys: conf[Shared.keysKey] as? String,
                    completionHandler: completionHandler)
     case "singbox":
+      tsubasaConfigs = Self.decodeMap(conf[Shared.tsubasaKey] as? String)
+      tsubasaKeys = Self.decodeMap(conf[Shared.tsubasaKeysKey] as? String)
       startSingBox(config: config,
                    manifest: conf[Shared.ruleSetsKey] as? String ?? "{}",
+                   tsubasaInitial: conf[Shared.tsubasaInitialKey] as? String ?? "",
                    completionHandler: completionHandler)
     default:
       completionHandler(problem("unknown engine \(engine)"))
@@ -123,7 +131,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     DispatchQueue.global(qos: .userInitiated).async {
       switch self.engine {
       case "tsubasa": CoreStopTsubasa()
-      case "singbox": CoreStopSingBox()
+      case "singbox": CoreStopTsubasaProxy(); CoreStopSingBox()
       default: break
       }
       completionHandler()
@@ -189,6 +197,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   /// final kept dialing the old node.
   private func selectOutbound(group: String, member: String,
                               completionHandler: ((Data?) -> Void)?) {
+    if tsubasaConfigs[member] != nil {
+      switchTsubasaProxy(tag: member)
+    }
     let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
     let encoded = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
     guard engine == "singbox",
@@ -417,7 +428,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
   // MARK: sing-box engine
 
+  private static func decodeMap(_ text: String?) -> [String: String] {
+    guard let text, let data = text.data(using: .utf8),
+      let map = try? JSONDecoder().decode([String: String].self, from: data)
+    else { return [:] }
+    return map
+  }
+
+  /// (Re)start the yamabiko proxy for one tsubasa tag. Blocking
+  /// up to its 20 s handshake wait; call off the main queue.
+  private func switchTsubasaProxy(tag: String) {
+    guard let toml = tsubasaConfigs[tag], tag != currentTsubasaTag else { return }
+    if CoreTsubasaProxyRunning() { CoreStopTsubasaProxy() }
+    var error: NSError?
+    if let keys = tsubasaKeys[tag], !keys.isEmpty,
+      !CorePrimeKeys(keys, &error)
+    {
+      appendLog("tsubasa proxy prime keys failed: \(error?.localizedDescription ?? "?")")
+      return
+    }
+    if CoreStartTsubasaProxy(toml, &error) {
+      currentTsubasaTag = tag
+      appendLog("tsubasa proxy up tag=\(tag) socks=127.0.0.1:18081 memory available \(os_proc_available_memory() >> 20) MB")
+    } else {
+      appendLog("tsubasa proxy failed tag=\(tag): \(error?.localizedDescription ?? "?")")
+    }
+  }
+
   private func startSingBox(config: String, manifest: String,
+                            tsubasaInitial: String,
                             completionHandler: @escaping (Error?) -> Void) {
     let base = stateDirectory()
     var error: NSError?
@@ -450,6 +489,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     appendLog("sing-box starting, memory available \(os_proc_available_memory() >> 20) MB")
     self.platform = platform
     DispatchQueue.global(qos: .userInitiated).async {
+      if !tsubasaInitial.isEmpty {
+        self.switchTsubasaProxy(tag: tsubasaInitial)
+      }
       var error: NSError?
       // libbox calls platform.openTun synchronously during start; openTun
       // applies network settings and only then returns the fd.

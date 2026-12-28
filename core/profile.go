@@ -260,7 +260,7 @@ func BuildProfile(profileJSON string) (string, error) {
 	if err := json.Unmarshal([]byte(profileJSON), &prof); err != nil {
 		return "", fmt.Errorf("profile is not valid JSON: %w", err)
 	}
-	cfg, manifest, err := prof.compile()
+	cfg, manifest, tsubasa, err := prof.compile()
 	if err != nil {
 		return "", err
 	}
@@ -272,8 +272,17 @@ func BuildProfile(profileJSON string) (string, error) {
 		}
 		manifestJSON = string(mb)
 	}
+	tsubasaJSON := "{}"
+	if len(tsubasa) > 0 {
+		tb, terr := json.Marshal(tsubasa)
+		if terr != nil {
+			return "", terr
+		}
+		tsubasaJSON = string(tb)
+	}
 	b, err := json.Marshal(map[string]string{
-		"engine": "singbox", "config": cfg, "rulesets": manifestJSON})
+		"engine": "singbox", "config": cfg, "rulesets": manifestJSON,
+		"tsubasa": tsubasaJSON})
 	return string(b), err
 }
 
@@ -286,42 +295,53 @@ func BuildProfile(profileJSON string) (string, error) {
 // in "connecting" (真机 2026-12-28: WARN router initialize
 // rule-set take too much time). The extension prefetches the
 // manifest with timeouts before start instead (WriteRuleSets).
-func (prof *Profile) compile() (string, map[string]string, error) {
+func (prof *Profile) compile() (string, map[string]string, map[string]string, error) {
 	if prof.Mode == "" {
 		prof.Mode = "rule"
 	}
 	if prof.Mode != "rule" && prof.Mode != "global" && prof.Mode != "direct" {
-		return "", nil, fmt.Errorf("mode must be rule, global or direct, got %q", prof.Mode)
+		return "", nil, nil, fmt.Errorf("mode must be rule, global or direct, got %q", prof.Mode)
 	}
 	if len(prof.Nodes) == 0 {
-		return "", nil, fmt.Errorf("profile has no nodes")
+		return "", nil, nil, fmt.Errorf("profile has no nodes")
 	}
 	seen := map[string]bool{"direct": true, "block": true}
 	var outbounds []any
 	var nodeTags []string
 	tsubasaTags := map[string]bool{}
+	tsubasaConfigs := map[string]string{}
 	for _, link := range prof.Nodes {
 		n, err := ParseLink(strings.TrimSpace(link))
 		if err != nil {
-			return "", nil, fmt.Errorf("bad node link: %w", err)
+			return "", nil, nil, fmt.Errorf("bad node link: %w", err)
 		}
 		tag := uniqueTag(n.Name, seen)
 		nodeTags = append(nodeTags, tag)
 		if !n.SupportedBySingBox() {
-			// Second kernel: selectable in groups, but sing-box
-			// has no such outbound. It is dropped from the
-			// sing-box config; selecting it in the app switches
-			// the whole extension to the tsubasa engine.
+			// tsubasa as a sing-box outbound: yamabiko proxy mode
+			// runs inside the extension on a loopback SOCKS5 port
+			// and sing-box dials it like any node, so groups,
+			// rules and urltest select it freely. One proxy
+			// instance at a time (mobile.Start); the extension
+			// restarts it with the chosen node's TOML on select.
 			tsubasaTags[tag] = true
+			toml, terr := n.YamabikoProxyConfig()
+			if terr != nil {
+				return "", nil, nil, terr
+			}
+			tsubasaConfigs[tag] = toml
+			outbounds = append(outbounds, map[string]any{
+				"type": "socks", "tag": tag, "server": "127.0.0.1",
+				"server_port": TsubasaSocksPort, "version": "5",
+			})
 			continue
 		}
 		out, err := n.outboundTag(tag)
 		if err != nil {
-			return "", nil, err
+			return "", nil, nil, err
 		}
 		if meta, ok := prof.NodeMeta[tag]; ok {
-			if meta.DialerProxy != "" && meta.DialerProxy != tag &&
-				!tsubasaTags[meta.DialerProxy] {
+			if meta.DialerProxy != "" && meta.DialerProxy != tag {
 				// Proxy chain: dial this node through another
 				// outbound/group. DIRECT means no detour key.
 				if meta.DialerProxy == "DIRECT" {
@@ -337,14 +357,7 @@ func (prof *Profile) compile() (string, map[string]string, error) {
 		outbounds = append(outbounds, out)
 	}
 	if len(outbounds) == 0 {
-		return "", nil, fmt.Errorf("profile has only tsubasa nodes; select a tsubasa node to run its engine")
-	}
-	for _, out := range outbounds {
-		if m, ok := out.(map[string]any); ok {
-			if d, _ := m["detour"].(string); tsubasaTags[d] {
-				delete(m, "detour")
-			}
-		}
+		return "", nil, nil, fmt.Errorf("profile has no nodes")
 	}
 	known := map[string]bool{"direct": true, "block": true}
 	for _, t := range nodeTags {
@@ -354,34 +367,29 @@ func (prof *Profile) compile() (string, map[string]string, error) {
 		if g.Tag == "" || known[g.Tag] && g.Tag != "direct" && g.Tag != "block" {
 			// group tag colliding with a node tag is ambiguous
 			if g.Tag == "" {
-				return "", nil, fmt.Errorf("group with empty tag")
+				return "", nil, nil, fmt.Errorf("group with empty tag")
 			}
 		}
 		known[g.Tag] = true
 	}
 	for _, g := range prof.Groups {
 		if g.Type != "selector" && g.Type != "urltest" {
-			return "", nil, fmt.Errorf("group %s: type must be selector or urltest", g.Tag)
+			return "", nil, nil, fmt.Errorf("group %s: type must be selector or urltest", g.Tag)
 		}
 		if len(g.Outbounds) == 0 && len(g.Use) == 0 {
-			return "", nil, fmt.Errorf("group %s has no outbounds", g.Tag)
+			return "", nil, nil, fmt.Errorf("group %s has no outbounds", g.Tag)
 		}
 		for _, ref := range g.Outbounds {
 			if !known[ref] {
-				return "", nil, fmt.Errorf("group %s references unknown outbound %q", g.Tag, ref)
+				return "", nil, nil, fmt.Errorf("group %s references unknown outbound %q", g.Tag, ref)
 			}
 		}
-		var members []string
-		for _, m := range g.Outbounds {
-			if !tsubasaTags[m] {
-				members = append(members, m)
-			}
-		}
+		members := append([]string{}, g.Outbounds...)
 		if len(members) == 0 {
 			members = []string{"direct"}
 		}
 		grp := map[string]any{"type": g.Type, "tag": g.Tag, "outbounds": members}
-		if g.Type == "selector" && g.DefaultTag != "" && !tsubasaTags[g.DefaultTag] {
+		if g.Type == "selector" && g.DefaultTag != "" {
 			grp["default"] = g.DefaultTag
 		}
 		if g.Type == "urltest" {
@@ -412,26 +420,14 @@ func (prof *Profile) compile() (string, map[string]string, error) {
 		}
 	}
 	if !known[final] {
-		return "", nil, fmt.Errorf("final references unknown outbound %q", final)
-	}
-	if tsubasaTags[final] {
-		final = "direct"
-		for _, t := range nodeTags {
-			if !tsubasaTags[t] {
-				final = t
-				break
-			}
-		}
-		if len(prof.Groups) > 0 {
-			final = prof.Groups[0].Tag
-		}
+		return "", nil, nil, fmt.Errorf("final references unknown outbound %q", final)
 	}
 	proxyTag := final
 	if prof.Mode == "direct" {
 		proxyTag = "direct"
 	}
 	if prof.Mode == "global" && prof.GlobalOutbound != "" &&
-		known[prof.GlobalOutbound] && !tsubasaTags[prof.GlobalOutbound] {
+		known[prof.GlobalOutbound] {
 		proxyTag = prof.GlobalOutbound
 	}
 
@@ -730,7 +726,7 @@ func (prof *Profile) compile() (string, map[string]string, error) {
 			hasGeoIPCN = true
 		}
 		if r.Outbound == "" || !known[r.Outbound] {
-			return "", nil, fmt.Errorf("rule %d references unknown outbound %q", i+1, r.Outbound)
+			return "", nil, nil, fmt.Errorf("rule %d references unknown outbound %q", i+1, r.Outbound)
 		}
 		outbound := r.Outbound
 		if tsubasaTags[outbound] {
@@ -785,7 +781,7 @@ func (prof *Profile) compile() (string, map[string]string, error) {
 			rule["rule_set"] = sets
 		}
 		if len(rule) == 1 {
-			return "", nil, fmt.Errorf("rule %d has no matcher (domain/domain_suffix/ip_cidr/geoip/...)", i+1)
+			return "", nil, nil, fmt.Errorf("rule %d has no matcher (domain/domain_suffix/ip_cidr/geoip/...)", i+1)
 		}
 		rules = append(rules, rule)
 	}
@@ -899,7 +895,7 @@ func (prof *Profile) compile() (string, map[string]string, error) {
 		},
 	}
 	b, err := json.Marshal(cfg)
-	return string(b), manifest, err
+	return string(b), manifest, tsubasaConfigs, err
 }
 
 func controllerAddr(external bool) string {

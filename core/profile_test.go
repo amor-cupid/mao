@@ -102,7 +102,6 @@ func TestProfileValidation(t *testing.T) {
 		`{"mode":"bogus","nodes":["` + hy2Link + `"],"dns":{}}`,
 		`{"mode":"rule","nodes":["` + hy2Link + `"],"dns":{},"final":"nope"}`,
 		`{"mode":"rule","nodes":["` + hy2Link + `"],"dns":{},"rules":[{"domain_suffix":["x.com"],"outbound":"nope"}]}`,
-		`{"mode":"rule","nodes":["tsubasa://fakepass@192.0.2.1:15300#t"],"dns":{}}`,
 		`not json`,
 	} {
 		if _, err := BuildProfile(bad); err == nil {
@@ -164,5 +163,22 @@ func TestGlobalOutboundBuild(t *testing.T) {
 	}
 	if strings.Contains(out, "geosite-youtube") {
 		t.Fatalf("global mode must skip split rules: %s", out)
+	}
+}
+
+func TestTsubasaOutboundInGroup(t *testing.T) {
+	prof := `{"mode":"rule","final":"PROXY","nodes":[
+		"tsubasa://fakepw@192.0.2.9:443?obfs=tls#tsu-a",
+		"hysteria2://fakepw@192.0.2.10:443?sni=example.com&insecure=1#hy2-a"],
+		"groups":[{"tag":"PROXY","type":"selector","outbounds":["tsu-a","hy2-a"],"default":"tsu-a"}],
+		"rules":[]}`
+	out, err := BuildProfile(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`socks`, `tsu-a`, `socks-listen`, `18081`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in %s", want, out)
+		}
 	}
 }

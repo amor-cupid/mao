@@ -322,6 +322,14 @@ final class TunnelModel: ObservableObject {
   @Published var switchBreaksConnections = false
   @Published var nodes: [NodeItem] = []
   @Published var selected: NodeItem?
+  /// Explicit tsubasa engine choice (tapping a tsubasa node).
+  /// Selecting a sing-box node or any strategy-group member
+  /// clears it, so a stale tsubasa selection can never hijack
+  /// rule/global mode: PROXY=chain-los-rack must run sing-box
+  /// even if home previously showed tsubasa-104 (真机反馈).
+  @Published var tsubasaEngine = false
+  /// Engine of the live tunnel, for auto-restart on switch.
+  private var connectedEngine = ""
   @Published var connected = false
   @Published var connecting = false
   @Published var error: String?
@@ -656,6 +664,7 @@ final class TunnelModel: ObservableObject {
       let saved = try? JSONDecoder().decode([ProfileEntry].self, from: data)
     { profiles = saved }
     currentProfileID = UserDefaults.standard.string(forKey: "profiles.current") ?? ""
+    tsubasaEngine = UserDefaults.standard.bool(forKey: "engine.tsubasa")
     onDemandEnabled = UserDefaults.standard.bool(forKey: "ondemand.enabled")
     onDemandSSIDs = UserDefaults.standard.string(forKey: "ondemand.ssids") ?? ""
     keepRunning = UserDefaults.standard.bool(forKey: "ondemand.keepRunning")
@@ -745,6 +754,7 @@ final class TunnelModel: ObservableObject {
 
   func select(_ node: NodeItem) {
     selected = node
+    tsubasaEngine = !node.isSingBox
     persist()
   }
 
@@ -779,6 +789,36 @@ final class TunnelModel: ObservableObject {
     }
   }
 
+  /// sing-box runs whenever the profile has sing-box nodes and
+  /// the user has not explicitly tapped a tsubasa node.
+  var useSingBoxEngine: Bool {
+    // tsubasa nodes are sing-box socks outbounds now, so any
+    // profile node runs the single sing-box kernel.
+    !tsubasaEngine && !profileNodes.isEmpty
+  }
+
+  /// Node shown on home: in sing-box mode resolve the main
+  /// selector group (PROXY/Proxy, case-insensitive) default
+  /// recursively to a node, so display matches what dials.
+  var displayNode: NodeItem? {
+    guard useSingBoxEngine else { return selected }
+    let groups = profile?.groups ?? []
+    var tag = groups.first {
+      $0.tag.lowercased() == "proxy" && $0.type == "selector"
+    }?.default ?? profile?.final
+    var hops = 0
+    while let current = tag, hops < 8 {
+      if let idx = profileNodeTags.firstIndex(of: current) {
+        return profileNodes[idx]
+      }
+      tag = groups.first { $0.tag == current }?.default
+        ?? groups.first { $0.tag == current }?.outbounds.first
+      hops += 1
+    }
+    return selected?.isSingBox == true ? selected
+      : profileNodes.first { $0.isSingBox }
+  }
+
   func tag(forProfileNode node: NodeItem) -> String? {
     let nodes = profileNodes
     guard let idx = nodes.firstIndex(where: { $0.raw == node.raw }) else { return nil }
@@ -789,11 +829,14 @@ final class TunnelModel: ObservableObject {
   /// Proxy selector (if present) at it, so rules/final follow.
   func selectProfileNode(_ node: NodeItem) {
     selected = node
+    tsubasaEngine = false
     persist()
     if let tag = tag(forProfileNode: node),
-      (profile?.groups ?? []).contains(where: { $0.tag == "Proxy" && $0.type == "selector" })
+      let main = (profile?.groups ?? []).first(where: {
+        $0.tag.lowercased() == "proxy" && $0.type == "selector"
+      })
     {
-      setGroupDefault("Proxy", member: tag)
+      setGroupDefault(main.tag, member: tag)
     }
   }
 
@@ -807,14 +850,17 @@ final class TunnelModel: ObservableObject {
     setGroupDefault(groupTag, member: member)
     if let idx = profileNodeTags.firstIndex(of: member) {
       selected = profileNodes[idx]
-      persist()
-    } else if selected?.isSingBox != true, let first = profileNodes.first {
-      selected = first
-      persist()
+      tsubasaEngine = false
+    } else {
+      // Group/direct/block member: sing-box profile mode.
+      tsubasaEngine = false
+      if selected?.isSingBox != true,
+        let first = profileNodes.first(where: { $0.isSingBox })
+      {
+        selected = first
+      }
     }
-    if connected, selected?.isSingBox == false {
-      error = "已选 tsubasa 节点，断开重连后切换到 tsubasa 内核"
-    }
+    persist()
     Task {
       await applyLiveSelection(groupTag: groupTag, member: member)
       if switchBreaksConnections, connected {
@@ -915,7 +961,7 @@ final class TunnelModel: ObservableObject {
     guard !testingTags.contains(tag) else { return }
     // Unconnected (or tsubasa engine): direct TCP handshake to
     // the node itself, so 测速 still answers instead of nothing.
-    guard connected, selected?.isSingBox == true else {
+    guard connected, useSingBoxEngine else {
       directTCPDelay(tag: tag)
       return
     }
@@ -1642,6 +1688,7 @@ final class TunnelModel: ObservableObject {
       UserDefaults.standard.removeObject(forKey: selectedKey)
       UserDefaults.standard.removeObject(forKey: "backup." + selectedKey)
     }
+    UserDefaults.standard.set(tsubasaEngine, forKey: "engine.tsubasa")
     writeBackup()
   }
 
@@ -2137,7 +2184,8 @@ final class TunnelModel: ObservableObject {
 
 
   func start() async {
-    guard let selected, !startInProgress else { return }
+    guard !startInProgress, displayNode != nil else { return }
+    let selected = displayNode!
     startInProgress = true
     defer { startInProgress = false }
     error = nil
@@ -2145,8 +2193,12 @@ final class TunnelModel: ObservableObject {
     var config = ""
     var keys = ""
     var ruleSetsManifest = "{}"
-    if selected.isSingBox {
-      // Clash-style profile path: groups + rules + DNS.
+    var tsubasaConfigs = "{}"
+    var tsubasaKeys = "{}"
+    var tsubasaInitial = ""
+    if useSingBoxEngine {
+      // Clash-style profile path: groups + rules + DNS. Engine
+      // follows explicit choice, not a stale tsubasa selection.
       ensureProfile()
       if (profile?.nodes ?? []).isEmpty { regenerateProfile() }
       var effectiveProfile = profileText
@@ -2186,6 +2238,24 @@ final class TunnelModel: ObservableObject {
       else { error = "配置生成失败"; return }
       engine = e; config = c
       ruleSetsManifest = made["rulesets"] ?? "{}"
+      tsubasaConfigs = made["tsubasa"] ?? "{}"
+      if let data = tsubasaConfigs.data(using: .utf8),
+        let map = try? JSONDecoder().decode([String: String].self, from: data),
+        !map.isEmpty
+      {
+        var derived: [String: String] = [:]
+        for (tag, toml) in map {
+          var kErr: NSError?
+          let k = CoreDeriveKeys(toml, &kErr)
+          if kErr == nil { derived[tag] = k }
+        }
+        if let kd = try? JSONEncoder().encode(derived),
+          let ks = String(data: kd, encoding: .utf8)
+        { tsubasaKeys = ks }
+        if let node = displayNode, !node.isSingBox, map[node.name] != nil {
+          tsubasaInitial = node.name
+        }
+      }
     } else {
       var cfgError: NSError?
       let json = CoreConfigForLink(selected.raw, &cfgError)
@@ -2199,6 +2269,7 @@ final class TunnelModel: ObservableObject {
       keys = CoreDeriveKeys(config, &keyError)
       if let keyError { error = keyError.localizedDescription; return }
     }
+    connectedEngine = engine
     do {
       let manager = self.manager ?? NETunnelProviderManager()
       let proto = NETunnelProviderProtocol()
@@ -2209,6 +2280,9 @@ final class TunnelModel: ObservableObject {
         Shared.configKey: config,
         Shared.keysKey: keys,
         Shared.ruleSetsKey: ruleSetsManifest,
+        Shared.tsubasaKey: tsubasaConfigs,
+        Shared.tsubasaKeysKey: tsubasaKeys,
+        Shared.tsubasaInitialKey: tsubasaInitial,
       ]
       proto.disconnectOnSleep = !keepRunning
       manager.protocolConfiguration = proto
