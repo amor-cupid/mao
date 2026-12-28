@@ -20,7 +20,7 @@
 ## gobind 生成规则
 
 - 类型别名不生成：core 里把 libbox 类型写成别名（type X = libbox.Y），gobind 只生成绑定包内声明的类型，别名被静默跳过，Swift 侧报 cannot find type。修法：在 core 内定义 libbox 的镜像接口/结构体，底部加适配层与真 libbox 类型互转。
-- 字段名撞 ObjC 关键字：新加 profile 类型字段名撞关键字，生成的 Core.objc.h 语法错，bind 报 `expected member name or ';' after declaration specifiers`。加新导出类型/字段前先想 ObjC 关键字（type、class、description、hash、id、new、copy、init 等），本地跑 gobind -lang=objc 生成头文件检查。
+- 字段名撞 ObjC 关键字：ProfileGroup.Default 生成 `@property default`（C 关键字），已改名 DefaultTag（JSON 名仍 default），生成的 Core.objc.h 语法错，bind 报 `expected member name or ';' after declaration specifiers`。加新导出类型/字段前先想 ObjC 关键字（default、class、description、hash、id、new、copy、init 等；type/protocol/final/local 实测可作属性名），本地跑 gobind -lang=objc 生成头文件检查。
 - 本地验证手段：按 CI 步骤复现依赖图后 `gobind -lang=objc` 生成 Core.objc.h，逐个核对协议、类型、签名；go vet、go test、GOOS=ios GOARCH=arm64 交叉编译。Swift 编译本地验不了。
 
 ## Swift 侧签名（对照真实实现，不要凭记忆）
