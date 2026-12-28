@@ -536,7 +536,7 @@ struct ProxyListView: View {
   @State private var airportURL = ""
 
   private var profileRows: [(tag: String, node: NodeItem)] {
-    Array(zip(model.profileNodeTags, model.profileNodes))
+    zip(model.profileNodeTags, model.profileNodes).map { (tag: $0.0, node: $0.1) }
       .filter { row in
         search.isEmpty
           || row.tag.localizedCaseInsensitiveContains(search)
