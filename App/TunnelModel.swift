@@ -165,6 +165,13 @@ final class TunnelModel: ObservableObject {
   @Published var currentProfileID = ""
   @Published var onDemandEnabled = false
   @Published var onDemandSSIDs = ""
+  /// 按需连接 (Stash): keepRunning = always reconnect + no sleep
+  /// disconnect; wifi/cellular gate their interface rules;
+  /// excludedSSIDs disconnect on those Wi-Fi networks.
+  @Published var keepRunning = false
+  @Published var onDemandWiFi = true
+  @Published var onDemandCellular = true
+  @Published var excludedSSIDs: [String] = []
   @Published var externalAccess = false
   /// 网络设置 (Stash): delay method get/tcp, test concurrency,
   /// break existing connections when switching nodes.
@@ -291,6 +298,10 @@ final class TunnelModel: ObservableObject {
     currentProfileID = UserDefaults.standard.string(forKey: "profiles.current") ?? ""
     onDemandEnabled = UserDefaults.standard.bool(forKey: "ondemand.enabled")
     onDemandSSIDs = UserDefaults.standard.string(forKey: "ondemand.ssids") ?? ""
+    keepRunning = UserDefaults.standard.bool(forKey: "ondemand.keepRunning")
+    onDemandWiFi = UserDefaults.standard.object(forKey: "ondemand.wifi") as? Bool ?? true
+    onDemandCellular = UserDefaults.standard.object(forKey: "ondemand.cellular") as? Bool ?? true
+    excludedSSIDs = UserDefaults.standard.stringArray(forKey: "ondemand.excludedSSIDs") ?? []
     externalAccess = UserDefaults.standard.bool(forKey: "external.access")
     delayMethod = UserDefaults.standard.string(forKey: "net.delay.method") ?? "get"
     let savedConcurrency = UserDefaults.standard.integer(forKey: "net.delay.concurrency")
@@ -463,12 +474,16 @@ final class TunnelModel: ObservableObject {
   /// no-op when the sing-box engine is not running (the saved
   /// default applies on the next reconnect either way).
   private func applyLiveSelection(groupTag: String, member: String) async {
-    guard connected, let url = clashURL("/proxies/\(groupTag)") else { return }
-    var request = URLRequest(url: url)
-    request.httpMethod = "PUT"
-    request.httpBody = try? JSONSerialization.data(withJSONObject: ["name": member])
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    _ = try? await URLSession.shared.data(for: request)
+    // Via provider message, not app->127.0.0.1:9090: the app's own
+    // traffic enters the tunnel, so the direct PUT could silently
+    // never land and final kept dialing the old node while the UI
+    // showed the new one selected.
+    guard connected,
+      let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(
+        TunnelRequest(op: "select", tag: groupTag, url: member))
+    else { return }
+    try? session.sendProviderMessage(data) { _ in }
   }
 
   private func clashURL(_ path: String) -> URL? {
@@ -1291,20 +1306,54 @@ final class TunnelModel: ObservableObject {
     Task { await applyOnDemand() }
   }
 
+  func updateOnDemand() {
+    UserDefaults.standard.set(onDemandEnabled, forKey: "ondemand.enabled")
+    UserDefaults.standard.set(keepRunning, forKey: "ondemand.keepRunning")
+    UserDefaults.standard.set(onDemandWiFi, forKey: "ondemand.wifi")
+    UserDefaults.standard.set(onDemandCellular, forKey: "ondemand.cellular")
+    UserDefaults.standard.set(excludedSSIDs, forKey: "ondemand.excludedSSIDs")
+    Task { await applyOnDemand() }
+  }
+
+  /// Real NEOnDemandRules, evaluated top-down by the system:
+  /// excluded SSIDs disconnect first, then Wi-Fi/cellular connect
+  /// per their toggles; keepRunning adds an any-interface connect
+  /// rule (always back on) and clears disconnectOnSleep.
   func applyOnDemand() async {
     guard let manager else { return }
-    manager.isOnDemandEnabled = onDemandEnabled
-    if onDemandEnabled {
-      let ssids = onDemandSSIDs.split(separator: ",")
+    let active = onDemandEnabled || keepRunning
+    manager.isOnDemandEnabled = active
+    if active {
+      var rules: [NEOnDemandRule] = []
+      let excluded = excludedSSIDs
         .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-      let wifi = NEOnDemandRuleConnect()
-      wifi.interfaceTypeMatch = .wiFi
-      if !ssids.isEmpty { wifi.ssidMatch = ssids }
-      let cellular = NEOnDemandRuleConnect()
-      cellular.interfaceTypeMatch = .cellular
-      manager.onDemandRules = ssids.isEmpty ? [wifi, cellular] : [wifi]
+      if onDemandWiFi, !excluded.isEmpty {
+        let disconnect = NEOnDemandRuleDisconnect()
+        disconnect.interfaceTypeMatch = .wiFi
+        disconnect.ssidMatch = excluded
+        rules.append(disconnect)
+      }
+      if onDemandWiFi {
+        let wifi = NEOnDemandRuleConnect()
+        wifi.interfaceTypeMatch = .wiFi
+        rules.append(wifi)
+      }
+      if onDemandCellular {
+        let cellular = NEOnDemandRuleConnect()
+        cellular.interfaceTypeMatch = .cellular
+        rules.append(cellular)
+      }
+      if keepRunning {
+        let always = NEOnDemandRuleConnect()
+        always.interfaceTypeMatch = .any
+        rules.append(always)
+      }
+      manager.onDemandRules = rules
     } else {
       manager.onDemandRules = nil
+    }
+    if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+      proto.disconnectOnSleep = !keepRunning
     }
     try? await manager.saveToPreferences()
   }
@@ -1364,10 +1413,11 @@ final class TunnelModel: ObservableObject {
         Shared.configKey: config,
         Shared.keysKey: keys,
       ]
+      proto.disconnectOnSleep = !keepRunning
       manager.protocolConfiguration = proto
       manager.localizedDescription = "mao"
       manager.isEnabled = true
-      manager.isOnDemandEnabled = onDemandEnabled
+      manager.isOnDemandEnabled = onDemandEnabled || keepRunning
       try await manager.saveToPreferences()
       try await manager.loadFromPreferences()
       self.manager = manager

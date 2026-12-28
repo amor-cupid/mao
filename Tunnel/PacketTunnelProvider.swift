@@ -139,6 +139,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "engine": completionHandler?(self.engine.data(using: .utf8))
       case "delay": self.delayTest(tag: request.tag ?? "", testURL: request.url, completionHandler: completionHandler)
       case "closeConnections": self.closeConnections(completionHandler: completionHandler)
+      case "select": self.selectOutbound(group: request.tag ?? "", member: request.url ?? "", completionHandler: completionHandler)
+      case "selfcheck": self.selfCheck(completionHandler: completionHandler)
       default: completionHandler?(nil)
       }
     }
@@ -160,6 +162,74 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     request.timeoutInterval = 5
     URLSession.shared.dataTask(with: request) { _, _, _ in
       completionHandler?("ok".data(using: .utf8))
+    }.resume()
+  }
+
+  /// Live-switch a selector from inside the extension. The app
+  /// PUTting 127.0.0.1:9090 directly is unreliable (its traffic
+  /// enters the tunnel), so the switch silently never landed and
+  /// final kept dialing the old node.
+  private func selectOutbound(group: String, member: String,
+                              completionHandler: ((Data?) -> Void)?) {
+    let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+    let encoded = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
+    guard engine == "singbox",
+      let url = URL(string: "http://127.0.0.1:9090/proxies/\(encoded)")
+    else { completionHandler?(nil); return }
+    var request = URLRequest(url: url)
+    request.httpMethod = "PUT"
+    request.httpBody = try? JSONSerialization.data(withJSONObject: ["name": member])
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.timeoutInterval = 5
+    URLSession.shared.dataTask(with: request) { [weak self] _, response, _ in
+      let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+      self?.appendLog("select \(group) -> \(member) clash=\(code)")
+      completionHandler?("ok".data(using: .utf8))
+    }.resume()
+  }
+
+  /// Data-plane self-check, run ~2 s after sing-box start and on
+  /// demand: which node each selector actually points at, and a
+  /// real delay dial through the Proxy selection. Results land in
+  /// the tool-page log so "connected but no traffic" shows where
+  /// it breaks (wrong selection vs outbound dial failure).
+  private func selfCheck(completionHandler: ((Data?) -> Void)? = nil) {
+    guard engine == "singbox",
+      let url = URL(string: "http://127.0.0.1:9090/proxies")
+    else { completionHandler?(nil); return }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 5
+    URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+      guard let self else { completionHandler?(nil); return }
+      var lines: [String] = []
+      var proxyNow = ""
+      if let data,
+        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let proxies = doc["proxies"] as? [String: Any]
+      {
+        for (name, value) in proxies.sorted(by: { $0.key < $1.key }) {
+          guard let entry = value as? [String: Any],
+            (entry["type"] as? String) == "Selector",
+            let now = entry["now"] as? String
+          else { continue }
+          lines.append("selfcheck selector \(name) -> \(now)")
+          if name == "Proxy" { proxyNow = now }
+        }
+      }
+      if lines.isEmpty { lines.append("selfcheck: clash API no selectors") }
+      for line in lines { self.appendLog(line) }
+      self.flushLog()
+      guard !proxyNow.isEmpty else {
+        completionHandler?(lines.joined(separator: "\n").data(using: .utf8))
+        return
+      }
+      self.delayTest(tag: proxyNow, testURL: nil) { [weak self] reply in
+        let text = reply.flatMap { String(data: $0, encoding: .utf8) } ?? "no reply"
+        self?.appendLog("selfcheck delay \(proxyNow): \(text)")
+        self?.flushLog()
+        completionHandler?((lines + ["delay \(proxyNow): \(text)"])
+          .joined(separator: "\n").data(using: .utf8))
+      }
     }.resume()
   }
 
@@ -338,6 +408,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       completionHandler(problem("write rule sets: \(error?.localizedDescription ?? "?")"))
       return
     }
+    // Stale cache.db from builds with cache_file enabled: its
+    // stored selector choice overrides the config default at
+    // engine start, so final can dial a node the UI no longer
+    // shows selected. Config now disables cache_file; remove the
+    // file so nothing can resurrect it.
+    for name in ["cache.db", "cache.db-shm", "cache.db-wal"] {
+      try? FileManager.default.removeItem(
+        at: URL(fileURLWithPath: base).appendingPathComponent(name))
+    }
     guard CoreSetupSingBox(base, base, base, &error) else {
       completionHandler(problem(error?.localizedDescription ?? "libbox setup failed"))
       return
@@ -354,6 +433,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         self.appendLog("sing-box started, memory available \(os_proc_available_memory() >> 20) MB")
         self.flushLog()
         self.startMemoryWatch()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+          self.selfCheck()
+        }
         if let file = Shared.lastErrorFile {
           try? FileManager.default.removeItem(at: file)
         }

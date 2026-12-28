@@ -139,6 +139,12 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
       settings.dnsSettings = dns
     }
 
+    // Self-check line: what routes/DNS actually got applied.
+    // "Connected but no traffic" is undiagnosable without it.
+    onLog?("openTun mtu=\(options.getMTU()) autoRoute=\(options.getAutoRoute()) "
+      + "inet4=\(inet4.map { "\($0.address)/\($0.prefix)" }) "
+      + "inet6=\(inet6.map { "\($0.address)/\($0.prefix)" }) "
+      + "dns=\(dnsError == nil ? dnsAddress : "error")")
     var applyError: Error?
     let sem = DispatchSemaphore(value: 0)
     provider.setTunnelNetworkSettings(settings) { error in
@@ -261,8 +267,16 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     // default interface (DNS, expensive flag, gateway). Reporting
     // every one makes libbox rebind outbounds each time; only
     // report actual interface changes.
+    // Never report our own utun as the default interface: outbound
+    // sockets bound to it loop back into the tunnel and nothing
+    // leaves the phone (connected, zero traffic). NWPathMonitor
+    // inside the extension can list the tunnel interface once
+    // settings are applied.
+    let physical = path.availableInterfaces.filter {
+      !$0.name.hasPrefix("utun")
+    }
     guard path.status != .unsatisfied,
-      let iface = path.availableInterfaces.first
+      let iface = physical.first
     else {
       if lastReportedInterface != "none" {
         lastReportedInterface = "none"
@@ -297,16 +311,26 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     guard let monitor else { return EmptyNetworkInterfaceIterator() }
     let path = monitor.currentPath
     if path.status == .unsatisfied { return EmptyNetworkInterfaceIterator() }
-    let items = path.availableInterfaces.map { iface -> CoreNetworkInterface in
-      let out = CoreNetworkInterface()
-      out.index = Int32(iface.index)
-      out.name = iface.name
-      out.mtu = 0
-      out.flags = 0
-      out.type = 0
-      out.metered = path.isExpensive
-      return out
-    }
+    let items = path.availableInterfaces
+      .filter { !$0.name.hasPrefix("utun") }
+      .map { iface -> CoreNetworkInterface in
+        let out = CoreNetworkInterface()
+        out.index = Int32(iface.index)
+        out.name = iface.name
+        out.mtu = 0
+        out.flags = 0
+        // libbox InterfaceType: wifi=0 cellular=1 ethernet=2
+        // other=3 (constant/network.go). Everything was wifi
+        // before, which mislabels cellular in interface choice.
+        switch iface.type {
+        case .wifi: out.type = 0
+        case .cellular: out.type = 1
+        case .wiredEthernet: out.type = 2
+        default: out.type = 3
+        }
+        out.metered = path.isExpensive
+        return out
+      }
     return NetworkInterfaceListIterator(items: items)
   }
 

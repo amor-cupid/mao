@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -19,6 +20,8 @@ struct ContentView: View {
         .tabItem { Label("设置", systemImage: "gearshape.fill") }
     }
     .task { await model.load() }
+    .tint(Color(red: 0.0, green: 0.72, blue: 0.72))
+    // 白天/黑夜/跟随系统, persisted via @AppStorage above.
     .preferredColorScheme(theme == "dark" ? .dark : (theme == "light" ? .light : nil))
   }
 }
@@ -29,8 +32,12 @@ private struct Card<Content: View>: View {
     content
       .padding(16)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Color.secondary.opacity(0.12))
-      .cornerRadius(16)
+      .background(Color.secondary.opacity(0.10))
+      .cornerRadius(18)
+      .overlay(
+        RoundedRectangle(cornerRadius: 18)
+          .stroke(Color.secondary.opacity(0.15), lineWidth: 1))
+      .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
   }
 }
 
@@ -146,9 +153,20 @@ private struct HomeView: View {
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(20)
-      .background(Color.secondary.opacity(0.12))
-      .cornerRadius(16)
+      .background(
+        LinearGradient(
+          colors: model.connected
+            ? [Color(red: 0.0, green: 0.72, blue: 0.72).opacity(0.35),
+               Color.purple.opacity(0.30)]
+            : [Color.secondary.opacity(0.14), Color.secondary.opacity(0.08)],
+          startPoint: .topLeading, endPoint: .bottomTrailing))
+      .cornerRadius(20)
+      .overlay(
+        RoundedRectangle(cornerRadius: 20)
+          .stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+      .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
     }
+    .buttonStyle(.plain)
     .disabled(model.selected == nil || model.connecting)
   }
 
@@ -378,6 +396,9 @@ private struct GroupsView: View {
   @ObservedObject var model: TunnelModel
   @State private var pasted = ""
   @State private var showingPaste = false
+  @State private var scanning = false
+  @State private var photoItem: PhotosPickerItem?
+  @State private var scanMessage = ""
   var body: some View {
     NavigationView {
       List {
@@ -434,11 +455,46 @@ private struct GroupsView: View {
       .sheet(isPresented: $showingPaste) {
         NavigationView {
           VStack {
+            HStack(spacing: 12) {
+              Button {
+                scanning = true
+              } label: {
+                Label("扫码添加", systemImage: "qrcode.viewfinder")
+                  .frame(maxWidth: .infinity)
+              }
+              .buttonStyle(.borderedProminent)
+              PhotosPicker(selection: $photoItem, matching: .images) {
+                Label("相册扫码", systemImage: "photo.on.rectangle")
+                  .frame(maxWidth: .infinity)
+              }
+              .buttonStyle(.bordered)
+            }
+            if !scanMessage.isEmpty {
+              Text(scanMessage).font(.caption).foregroundColor(.red)
+            }
             TextEditor(text: $pasted)
               .font(.system(.footnote, design: .monospaced))
               .border(Color.secondary.opacity(0.3))
-            Text("支持 tsubasa://、hysteria2://、anytls://、vless://（Reality），一行一条")
+            Text("支持 tsubasa://、hysteria2://、anytls://、vless://（Reality），一行一条；扫码/相册二维码同理")
               .font(.caption).foregroundColor(.secondary)
+          }
+          .sheet(isPresented: $scanning) {
+            NavigationView {
+              QRScannerView { code in
+                scanning = false
+                addScanned(code)
+              }
+              .navigationTitle("扫码添加节点")
+              .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                  Button("取消") { scanning = false }
+                }
+              }
+            }
+          }
+          .onChange(of: photoItem) { item in
+            guard let item else { return }
+            Task { await decodePhoto(item) }
           }
           .padding()
           .navigationTitle("添加节点")
@@ -457,6 +513,34 @@ private struct GroupsView: View {
         }
       }
     }
+  }
+
+  private func addScanned(_ code: String) {
+    let link = code.trimmingCharacters(in: .whitespacesAndNewlines)
+    model.addLinks(link)
+    if let error = model.error {
+      scanMessage = error
+    } else {
+      scanMessage = ""
+      showingPaste = false
+    }
+  }
+
+  private func decodePhoto(_ item: PhotosPickerItem) async {
+    defer { photoItem = nil }
+    guard let data = try? await item.loadTransferable(type: Data.self),
+      let image = UIImage(data: data),
+      let ciImage = CIImage(image: image),
+      let detector = CIDetector(
+        ofType: CIDetectorTypeQRCode, context: nil,
+        options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]),
+      let feature = detector.features(in: ciImage).first as? CIQRCodeFeature,
+      let code = feature.messageString, !code.isEmpty
+    else {
+      scanMessage = "相册图片里没找到二维码"
+      return
+    }
+    addScanned(code)
   }
 
   private func nodeRow(_ node: NodeItem, tag: String?) -> some View {
@@ -814,12 +898,67 @@ private struct LogsView: View {
   }
 }
 
+// MARK: 按需连接 (Stash)
+
+private struct OnDemandView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var newSSID = ""
+  var body: some View {
+    List {
+      Section {
+        Toggle("保持运行", isOn: Binding(
+          get: { model.keepRunning },
+          set: { model.keepRunning = $0; model.updateOnDemand() }))
+        Toggle("按需连接", isOn: Binding(
+          get: { model.onDemandEnabled },
+          set: { model.onDemandEnabled = $0; model.updateOnDemand() }))
+      } footer: {
+        Text("保持运行：断开后系统自动重连，休眠不断开。按需连接：按下面网络条件自动连接。")
+      }
+      Section("Wi-Fi") {
+        Toggle("Wi-Fi 启用", isOn: Binding(
+          get: { model.onDemandWiFi },
+          set: { model.onDemandWiFi = $0; model.updateOnDemand() }))
+        ForEach(model.excludedSSIDs, id: \.self) { ssid in
+          HStack {
+            Image(systemName: "wifi.slash").foregroundColor(.secondary)
+            Text(ssid)
+            Spacer()
+            Text("排除").font(.caption).foregroundColor(.secondary)
+          }
+        }
+        .onDelete { offsets in
+          model.excludedSSIDs.remove(atOffsets: offsets)
+          model.updateOnDemand()
+        }
+        HStack {
+          TextField("排除的 SSID", text: $newSSID)
+            .autocapitalization(.none)
+          Button("添加") {
+            let ssid = newSSID.trimmingCharacters(in: .whitespaces)
+            guard !ssid.isEmpty, !model.excludedSSIDs.contains(ssid) else { return }
+            model.excludedSSIDs.append(ssid)
+            newSSID = ""
+            model.updateOnDemand()
+          }
+          .disabled(newSSID.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+      }
+      Section("蜂窝") {
+        Toggle("蜂窝启用", isOn: Binding(
+          get: { model.onDemandCellular },
+          set: { model.onDemandCellular = $0; model.updateOnDemand() }))
+      }
+    }
+    .navigationTitle("按需连接")
+  }
+}
+
 // MARK: 设置
 
 private struct SettingsView: View {
   @ObservedObject var model: TunnelModel
   @AppStorage("appearance.theme") private var theme = "system"
-  @State private var ssidDraft = ""
   var body: some View {
     NavigationView {
       List {
@@ -852,11 +991,12 @@ private struct SettingsView: View {
           }
         }
         Section("外观") {
-          Picker("界面样式", selection: $theme) {
-            Text("跟随系统").tag("system")
-            Text("浅色").tag("light")
-            Text("深色").tag("dark")
+          Picker("主题", selection: $theme) {
+            Label("跟随系统", systemImage: "circle.lefthalf.filled").tag("system")
+            Label("白天", systemImage: "sun.max.fill").tag("light")
+            Label("黑夜", systemImage: "moon.fill").tag("dark")
           }
+          .pickerStyle(.segmented)
         }
         Section("隧道") {
           LabeledContent("连接", value: model.statusText)
@@ -868,15 +1008,15 @@ private struct SettingsView: View {
             Text("全局").tag("global")
             Text("直连").tag("direct")
           }
-          Toggle("按需连接", isOn: Binding(
-            get: { model.onDemandEnabled },
-            set: { model.setOnDemand(enabled: $0, ssids: model.onDemandSSIDs) }))
-          TextField("指定 Wi-Fi SSID（逗号分隔，空=全部网络）", text: $ssidDraft)
-            .autocapitalization(.none)
-            .onSubmit {
-              model.setOnDemand(enabled: model.onDemandEnabled, ssids: ssidDraft)
+          NavigationLink(destination: OnDemandView(model: model)) {
+            HStack {
+              ToolRow(title: "按需连接", icon: "bolt.horizontal.circle.fill", color: .green)
+              Spacer()
+              Text(model.keepRunning ? "保持运行"
+                : (model.onDemandEnabled ? "已启用" : "已关闭"))
+                .font(.caption).foregroundColor(.secondary)
             }
-            .onAppear { ssidDraft = model.onDemandSSIDs }
+          }
         }
         Section("网络") {
           NavigationLink(destination: NetworkSettingsView(model: model)) {

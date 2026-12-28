@@ -48,6 +48,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
         NSCameraUsageDescription: 扫描节点二维码添加代理
+        NSPhotoLibraryUsageDescription: 从相册图片识别节点二维码添加代理
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         LSRequiresIPhoneOS: true

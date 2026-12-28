@@ -850,10 +850,18 @@ func (prof *Profile) compile() (string, error) {
 		"outbounds": outbounds,
 		"route":     route,
 		"experimental": map[string]any{
-			// No store_fakeip: persisting the fake-ip map keeps a
-			// bbolt file mmap'd and growing in the extension for no
-			// benefit here (mappings rebuild per session).
-			"cache_file": map[string]any{"enabled": true, "store_fakeip": false, "store_rdrc": false},
+			// cache_file OFF entirely: with it enabled, sing-box
+			// selector Start() restores the previously stored
+			// selection from cache.db and ignores the config
+			// default (protocol/group/selector.go LoadSelected),
+			// so the app UI shows vless-reality selected while
+			// final actually dials whatever was picked in an
+			// earlier session - connected, no traffic, exit
+			// query fails (真机 2026-12-28). The profile default
+			// is the source of truth here; fake-ip mappings and
+			// rdrc also rebuild per session, and no bbolt mmap
+			// helps the extension memory budget.
+			"cache_file": map[string]any{"enabled": false},
 			// Local-only dashboard API (traffic/connections) for the
 			// app home page; never exposed off-device.
 			"clash_api": clashAPI(prof),
