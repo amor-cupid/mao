@@ -63,7 +63,11 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
                   userInfo: [NSLocalizedDescriptionKey: "openTun fd bridge not implemented yet (ci-spike)"])
   }
 
-  func usePlatformAutoDetectInterfaceControl() -> Bool { false }
+  // Swift importer renames (no NS_SWIFT_NAME in gomobile headers):
+  // usePlatformAutoDetectInterfaceControl -> usePlatformAutoDetectControl,
+  // sendNotification(_:) -> send(_:). Verified by Codemagic log 2026-12-28;
+  // all other protocol methods checked, no further renames reported.
+  func usePlatformAutoDetectControl() -> Bool { false }
   func autoDetectInterfaceControl(_ fd: Int32) throws {}
   func underNetworkExtension() -> Bool { true }
   func includeAllNetworks() -> Bool { false }
@@ -119,7 +123,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   }
   func readWIFIState() -> CoreWIFIState? { nil }
   func systemCertificates() -> CoreStringIteratorProtocol? { nil }
-  func sendNotification(_ notification: CoreNotification?) throws {}
+  func send(_ notification: CoreNotification?) throws {}
 
   // MARK: CommandServerHandler
 
