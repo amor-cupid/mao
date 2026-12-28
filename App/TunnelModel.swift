@@ -60,8 +60,20 @@ struct ProfileDoc: Codable {
   }
 }
 
+struct ProfileEntry: Identifiable, Codable {
+  var id = UUID().uuidString
+  var name: String
+  var text: String
+  var updatedAt: String = ""
+}
+
 @MainActor
 final class TunnelModel: ObservableObject {
+  @Published var profiles: [ProfileEntry] = []
+  @Published var currentProfileID = ""
+  @Published var onDemandEnabled = false
+  @Published var onDemandSSIDs = ""
+  @Published var externalAccess = false
   @Published var nodes: [NodeItem] = []
   @Published var selected: NodeItem?
   @Published var connected = false
@@ -139,6 +151,13 @@ final class TunnelModel: ObservableObject {
       selected = nodes.first { $0.raw == raw }
     }
     profileText = UserDefaults.standard.string(forKey: profileKey) ?? ""
+    if let data = UserDefaults.standard.data(forKey: "profiles.v1"),
+      let saved = try? JSONDecoder().decode([ProfileEntry].self, from: data)
+    { profiles = saved }
+    currentProfileID = UserDefaults.standard.string(forKey: "profiles.current") ?? ""
+    onDemandEnabled = UserDefaults.standard.bool(forKey: "ondemand.enabled")
+    onDemandSSIDs = UserDefaults.standard.string(forKey: "ondemand.ssids") ?? ""
+    externalAccess = UserDefaults.standard.bool(forKey: "external.access")
     subscriptionURL = UserDefaults.standard.string(forKey: subscriptionKey) ?? ""
     ensureProfile()
     // Selected may be a profile node (imported config), which is not
@@ -500,6 +519,186 @@ final class TunnelModel: ObservableObject {
     UserDefaults.standard.set(selected?.raw, forKey: selectedKey)
   }
 
+  // MARK: 多配置 / 导入 / 资源 / 连接
+
+  func persistProfiles() {
+    UserDefaults.standard.set(try? JSONEncoder().encode(profiles), forKey: "profiles.v1")
+    UserDefaults.standard.set(currentProfileID, forKey: "profiles.current")
+  }
+
+  func saveCurrentAsProfile(name: String) {
+    let entry = ProfileEntry(name: name.isEmpty ? (profile?.name ?? "配置") : name,
+                             text: profileText,
+                             updatedAt: ISO8601DateFormatter().string(from: Date()))
+    profiles.append(entry)
+    currentProfileID = entry.id
+    persistProfiles()
+  }
+
+  func switchProfile(_ entry: ProfileEntry) {
+    // Keep the outgoing edits in its entry first.
+    if let i = profiles.firstIndex(where: { $0.id == currentProfileID }) {
+      profiles[i].text = profileText
+    }
+    currentProfileID = entry.id
+    profileText = entry.text
+    UserDefaults.standard.set(profileText, forKey: profileKey)
+    if let first = profileNodes.first { selected = first; persist() }
+    persistProfiles()
+    error = nil
+  }
+
+  func deleteProfile(_ entry: ProfileEntry) {
+    profiles.removeAll { $0.id == entry.id }
+    persistProfiles()
+  }
+
+  /// Import Clash YAML or mao profile JSON (file or pasted text).
+  /// Clash YAML goes through the Go converter; skipped entries are
+  /// reported, not hidden.
+  func importAny(_ text: String, name: String) -> String {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    var profileJSON = trimmed
+    var note = ""
+    if !trimmed.hasPrefix("{") {
+      var err: NSError?
+      let converted = CoreConvertClashYAML(trimmed, &err)
+      if let err { return "Clash YAML 转换失败: \(err.localizedDescription)" }
+      profileJSON = converted
+      if let data = converted.data(using: .utf8),
+        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let skipped = doc["skipped"] as? [String], !skipped.isEmpty
+      {
+        note = "未支持已跳过: " + skipped.joined(separator: ", ")
+      }
+      if let data = converted.data(using: .utf8),
+        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let subs = doc["subscriptions"] as? [String]
+      {
+        for sub in subs {
+          let parts = sub.split(separator: "=", maxSplits: 1).map(String.init)
+          if parts.count == 2,
+            !FeatureStore.shared.resources.contains(where: { $0.url == parts[1] })
+          {
+            FeatureStore.shared.resources.append(
+              ResourceItem(name: parts[0], url: parts[1]))
+          }
+        }
+        FeatureStore.shared.save()
+      }
+    }
+    var err: NSError?
+    _ = CoreBuildProfile(profileJSON, &err)
+    if let err { return "配置校验失败: \(err.localizedDescription)" }
+    profileText = profileJSON
+    UserDefaults.standard.set(profileText, forKey: profileKey)
+    let entry = ProfileEntry(
+      name: name.isEmpty ? (profile?.name ?? "导入配置") : name,
+      text: profileJSON,
+      updatedAt: ISO8601DateFormatter().string(from: Date()))
+    profiles.append(entry)
+    currentProfileID = entry.id
+    persistProfiles()
+    if let first = profileNodes.first { selected = first; persist() }
+    error = nil
+    return note.isEmpty ? "导入成功，重连生效" : "导入成功。\(note)"
+  }
+
+  func updateResource(_ item: ResourceItem) async -> String {
+    guard let url = URL(string: item.url) else { return "地址无效" }
+    do {
+      let (data, response) = try await URLSession.shared.data(from: url)
+      var body = String(data: data, encoding: .utf8) ?? ""
+      var traffic = ""
+      if let http = response as? HTTPURLResponse,
+        let info = http.value(forHTTPHeaderField: "subscription-userinfo")
+      {
+        traffic = info
+      }
+      if !body.contains("://") && !body.contains("proxies:"),
+        let decoded = Data(base64Encoded: body.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let plain = String(data: decoded, encoding: .utf8)
+      { body = plain }
+      var message = ""
+      if body.contains("proxies:") {
+        message = importAny(body, name: item.name)
+      } else {
+        addLinks(body)
+        message = error ?? "节点已合并"
+      }
+      if let i = FeatureStore.shared.resources.firstIndex(where: { $0.id == item.id }) {
+        FeatureStore.shared.resources[i].updatedAt =
+          ISO8601DateFormatter().string(from: Date())
+        FeatureStore.shared.resources[i].traffic = traffic
+        FeatureStore.shared.resources[i].nodeCount =
+          nodes.count + profileNodes.count
+        FeatureStore.shared.save()
+      }
+      return message
+    } catch {
+      return "更新失败: \(error.localizedDescription)"
+    }
+  }
+
+  func fetchConnections() async -> (rows: [String], message: String) {
+    guard connected,
+      let url = URL(string: "http://127.0.0.1:9090/connections"),
+      let (data, _) = try? await URLSession.shared.data(from: url),
+      let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let conns = doc["connections"] as? [[String: Any]]
+    else { return ([], "先连接 sing-box 节点再看连接列表") }
+    let rows = conns.map { conn -> String in
+      let meta = conn["metadata"] as? [String: Any] ?? [:]
+      let host = (meta["host"] as? String) ?? (meta["destinationIP"] as? String) ?? "?"
+      let port = (meta["destinationPort"] as? String) ?? ""
+      let chains = (conn["chains"] as? [String])?.joined(separator: " → ") ?? ""
+      let up = (conn["upload"] as? NSNumber)?.int64Value ?? 0
+      let down = (conn["download"] as? NSNumber)?.int64Value ?? 0
+      return "\(host):\(port)  \(chains)  ↑\(up) ↓\(down)"
+    }
+    return (rows, "共 \(rows.count) 条")
+  }
+
+  func closeAllConnections() async {
+    guard let url = URL(string: "http://127.0.0.1:9090/connections") else { return }
+    var request = URLRequest(url: url)
+    request.httpMethod = "DELETE"
+    _ = try? await URLSession.shared.data(for: request)
+  }
+
+  func setOnDemand(enabled: Bool, ssids: String) {
+    onDemandEnabled = enabled
+    onDemandSSIDs = ssids
+    UserDefaults.standard.set(enabled, forKey: "ondemand.enabled")
+    UserDefaults.standard.set(ssids, forKey: "ondemand.ssids")
+    Task { await applyOnDemand() }
+  }
+
+  func applyOnDemand() async {
+    guard let manager else { return }
+    manager.isOnDemandEnabled = onDemandEnabled
+    if onDemandEnabled {
+      let ssids = onDemandSSIDs.split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+      let wifi = NEOnDemandRuleConnect()
+      wifi.interfaceTypeMatch = .wiFi
+      if !ssids.isEmpty { wifi.ssidMatch = ssids }
+      let cellular = NEOnDemandRuleConnect()
+      cellular.interfaceTypeMatch = .cellular
+      manager.onDemandRules = ssids.isEmpty ? [wifi, cellular] : [wifi]
+    } else {
+      manager.onDemandRules = nil
+    }
+    try? await manager.saveToPreferences()
+  }
+
+  func setExternalAccess(_ on: Bool) {
+    externalAccess = on
+    UserDefaults.standard.set(on, forKey: "external.access")
+    mutateProfile { $0["external_access"] = on }
+  }
+
+
   func start() async {
     guard let selected else { return }
     error = nil
@@ -510,8 +709,15 @@ final class TunnelModel: ObservableObject {
       // Clash-style profile path: groups + rules + DNS.
       ensureProfile()
       if (profile?.nodes ?? []).isEmpty { regenerateProfile() }
+      var effectiveProfile = profileText
+      let overridesJSON = FeatureStore.shared.enabledOverridesJSON
+      if overridesJSON != "[]" {
+        var oErr: NSError?
+        let merged = CoreApplyOverrides(profileText, overridesJSON, &oErr)
+        if oErr == nil, !merged.isEmpty { effectiveProfile = merged }
+      }
       var err: NSError?
-      let json = CoreBuildProfile(profileText, &err)
+      let json = CoreBuildProfile(effectiveProfile, &err)
       if let err { error = err.localizedDescription; return }
       guard let data = json.data(using: .utf8),
         let made = try? JSONDecoder().decode([String: String].self, from: data),
@@ -544,9 +750,11 @@ final class TunnelModel: ObservableObject {
       manager.protocolConfiguration = proto
       manager.localizedDescription = "mao"
       manager.isEnabled = true
+      manager.isOnDemandEnabled = onDemandEnabled
       try await manager.saveToPreferences()
       try await manager.loadFromPreferences()
       self.manager = manager
+      await applyOnDemand()
       if manager.connection.status != .disconnected {
         manager.connection.stopVPNTunnel()
         try await Task.sleep(nanoseconds: 500_000_000)

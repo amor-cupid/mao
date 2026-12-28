@@ -1,11 +1,11 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Stash-style shell: 首页 / 策略组 / 工具 / 设置 (2026-12-28 按
-/// 用户发的 Stash 截图重排)。覆写/改写/MitM/脚本先占位可点，
-/// 功能分阶段补齐，进度见 README 路线清单。
+/// Stash-style shell: 首页 / 策略组 / 工具 / 设置。覆写/改写/
+/// MitM/脚本均为真实功能页 (Features.swift)，不放占位入口。
 struct ContentView: View {
   @StateObject private var model = TunnelModel()
+  @AppStorage("appearance.theme") private var theme = "system"
 
   var body: some View {
     TabView {
@@ -19,6 +19,7 @@ struct ContentView: View {
         .tabItem { Label("设置", systemImage: "gearshape.fill") }
     }
     .task { await model.load() }
+    .preferredColorScheme(theme == "dark" ? .dark : (theme == "light" ? .light : nil))
   }
 }
 
@@ -79,7 +80,21 @@ private struct HomeView: View {
         get: { featureSheet != nil },
         set: { if !$0 { featureSheet = nil } }
       )) {
-        FeaturePlaceholderView(title: featureSheet ?? "")
+        NavigationView {
+          Group {
+            switch featureSheet ?? "" {
+            case "覆写": OverridesView()
+            case "改写": RewritesView()
+            case "MitM": MitMView()
+            default: ScriptsView()
+            }
+          }
+          .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+              Button("关闭") { featureSheet = nil }
+            }
+          }
+        }
       }
       .task {
         while !Task.isCancelled {
@@ -247,8 +262,8 @@ private struct HomeView: View {
 }
 
 /// One of the four Stash home tiles. The switch state persists;
-/// tapping the tile opens the (placeholder) feature page. Real
-/// override/rewrite/MitM/script engines land in later phases.
+/// tapping the tile opens the real feature page.
+/// override/rewrite/MitM/script engines are in Features.swift.
 private struct FeatureTile: View {
   let title: String
   let icon: String
@@ -282,36 +297,6 @@ private struct FeatureTile: View {
     .cornerRadius(16)
     .contentShape(Rectangle())
     .onTapGesture { onTap() }
-  }
-}
-
-private struct FeaturePlaceholderView: View {
-  let title: String
-  @Environment(\.presentationMode) private var presentation
-  private var detail: String {
-    switch title {
-    case "覆写": return "覆写（Override）模块：远程/本地模块合并进配置。规划中，分阶段补齐。"
-    case "改写": return "HTTP 改写：URL 改写、头部改写、正文改写、模拟响应。规划中，需 MitM 先落地。"
-    case "MitM": return "MitM CA 证书：生成、安装、信任、主机名列表。规划中。"
-    case "脚本": return "脚本：脚本集、脚本改写、面板、定时脚本。规划中，需 MitM 先落地。"
-    default: return "规划中，分阶段补齐。"
-    }
-  }
-  var body: some View {
-    NavigationView {
-      VStack(alignment: .leading, spacing: 12) {
-        Text(detail)
-        Text("开关状态已保存，功能上线后直接生效。进度见仓库 README 路线清单。")
-          .font(.caption).foregroundColor(.secondary)
-        Spacer()
-      }
-      .padding()
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .navigationTitle(title)
-      .toolbar {
-        Button("关闭") { presentation.wrappedValue.dismiss() }
-      }
-    }
   }
 }
 
@@ -564,19 +549,31 @@ private struct ToolsView: View {
           NavigationLink(destination: RulesView(model: model)) {
             ToolRow(title: "规则与 DNS", icon: "arrow.triangle.branch", color: .indigo)
           }
+          NavigationLink(destination: ConnectionsView(model: model)) {
+            ToolRow(title: "连接列表 / 请求日志", icon: "camera.viewfinder", color: .red)
+          }
+          NavigationLink(destination: GeoSiteView(model: model)) {
+            ToolRow(title: "GeoSite 浏览器", icon: "magnifyingglass.circle.fill", color: .blue)
+          }
+          NavigationLink(destination: RemoteControllerView()) {
+            ToolRow(title: "远程控制器", icon: "antenna.radiowaves.left.and.right", color: .purple)
+          }
         }
         Section("诊断") {
+          NavigationLink(destination: DiagnosticsView()) {
+            ToolRow(title: "网络诊断", icon: "stethoscope", color: .red)
+          }
+          NavigationLink(destination: TerminalView()) {
+            ToolRow(title: "终端", icon: "terminal.fill", color: .purple)
+          }
           NavigationLink(destination: SystemInfoView(model: model)) {
             ToolRow(title: "系统信息", icon: "info.circle.fill", color: .cyan)
           }
-          ToolRow(title: "HTTP 抓包（规划中）", icon: "camera.viewfinder", color: .red)
-            .foregroundColor(.secondary)
-          ToolRow(title: "终端（规划中）", icon: "terminal.fill", color: .purple)
-            .foregroundColor(.secondary)
-          ToolRow(title: "网络诊断（规划中）", icon: "stethoscope", color: .red)
-            .foregroundColor(.secondary)
-          ToolRow(title: "路由追踪（规划中）", icon: "point.3.connected.trianglepath.dotted", color: .orange)
-            .foregroundColor(.secondary)
+        }
+        Section("脚本") {
+          NavigationLink(destination: ScriptsView()) {
+            ToolRow(title: "脚本 / 面板 / 定时", icon: "function", color: .indigo)
+          }
         }
       }
       .navigationTitle("工具")
@@ -774,7 +771,11 @@ private struct ConfigView: View {
       }
       HStack {
         Button("保存并校验") {
-          if model.saveProfile(draft) {
+          if !draft.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+            message = model.importAny(draft, name: "")
+            draft = model.profileText
+            lastSynced = draft
+          } else if model.saveProfile(draft) {
             lastSynced = draft
             message = "已保存，重连生效"
           } else {
@@ -794,7 +795,7 @@ private struct ConfigView: View {
         }
         .buttonStyle(.bordered)
       }
-      Text("JSON 配置：nodes 节点链接、groups 策略组、dns、rules 分流、mode 模式、final 兜底。")
+      Text("支持 mao JSON 与 Clash YAML 导入（自动转换）；nodes 节点、groups 策略组、dns、rules 分流、mode、final。")
         .font(.caption).foregroundColor(.secondary)
     }
     .padding()
@@ -812,13 +813,14 @@ private struct ConfigView: View {
       }
     }
     .fileImporter(isPresented: $importing,
-                  allowedContentTypes: [.json, .plainText]) { result in
+                  allowedContentTypes: [.json, .plainText, .yaml]) { result in
       if case .success(let url) = result,
         url.startAccessingSecurityScopedResource(),
         let text = try? String(contentsOf: url, encoding: .utf8)
       {
-        draft = text
-        message = "已导入，点保存并校验"
+        message = model.importAny(text, name: url.deletingPathExtension().lastPathComponent)
+        draft = model.profileText
+        lastSynced = draft
         url.stopAccessingSecurityScopedResource()
       }
     }
@@ -847,21 +849,45 @@ private struct LogsView: View {
 
 private struct SettingsView: View {
   @ObservedObject var model: TunnelModel
+  @AppStorage("appearance.theme") private var theme = "system"
+  @State private var ssidDraft = ""
   var body: some View {
     NavigationView {
       List {
         Section("配置文件") {
           NavigationLink(destination: ConfigView(model: model)) {
-            ToolRow(title: "配置文件", icon: "doc.fill", color: .green)
+            ToolRow(title: "配置文件编辑", icon: "doc.fill", color: .green)
           }
-          ToolRow(title: "配置同步（规划中）", icon: "icloud.fill", color: .blue)
-            .foregroundColor(.secondary)
+          NavigationLink(destination: ProfilesView(model: model)) {
+            ToolRow(title: "多配置管理", icon: "doc.on.doc.fill", color: .teal)
+          }
+          NavigationLink(destination: SyncView(model: model)) {
+            ToolRow(title: "配置同步", icon: "icloud.fill", color: .blue)
+          }
+          NavigationLink(destination: ResourcesView(model: model)) {
+            ToolRow(title: "远程资源 / 订阅", icon: "cloud.fill", color: .orange)
+          }
+        }
+        Section("功能") {
+          NavigationLink(destination: OverridesView()) {
+            ToolRow(title: "覆写", icon: "star.fill", color: .purple)
+          }
+          NavigationLink(destination: RewritesView()) {
+            ToolRow(title: "HTTP 改写", icon: "hammer.fill", color: .purple)
+          }
+          NavigationLink(destination: MitMView()) {
+            ToolRow(title: "MitM CA", icon: "lock.fill", color: .blue)
+          }
+          NavigationLink(destination: ScriptsView()) {
+            ToolRow(title: "脚本", icon: "function", color: .blue)
+          }
         }
         Section("外观") {
-          ToolRow(title: "界面样式（跟随系统）", icon: "square.dashed", color: .cyan)
-            .foregroundColor(.secondary)
-          ToolRow(title: "应用图标（规划中）", icon: "app.fill", color: .purple)
-            .foregroundColor(.secondary)
+          Picker("界面样式", selection: $theme) {
+            Text("跟随系统").tag("system")
+            Text("浅色").tag("light")
+            Text("深色").tag("dark")
+          }
         }
         Section("隧道") {
           LabeledContent("连接", value: model.statusText)
@@ -873,8 +899,15 @@ private struct SettingsView: View {
             Text("全局").tag("global")
             Text("直连").tag("direct")
           }
-          ToolRow(title: "按需连接（规划中）", icon: "bolt.fill", color: .green)
-            .foregroundColor(.secondary)
+          Toggle("按需连接", isOn: Binding(
+            get: { model.onDemandEnabled },
+            set: { model.setOnDemand(enabled: $0, ssids: model.onDemandSSIDs) }))
+          TextField("指定 Wi-Fi SSID（逗号分隔，空=全部网络）", text: $ssidDraft)
+            .autocapitalization(.none)
+            .onSubmit {
+              model.setOnDemand(enabled: model.onDemandEnabled, ssids: ssidDraft)
+            }
+            .onAppear { ssidDraft = model.onDemandSSIDs }
         }
         Section("网络") {
           NavigationLink(destination: RulesView(model: model)) {
@@ -887,16 +920,19 @@ private struct SettingsView: View {
             get: { model.profile?.dns?.cn_direct ?? true },
             set: { model.setCNDirect($0) }))
         }
+        Section("外部访问") {
+          Toggle("局域网代理/API（7890/9090）", isOn: Binding(
+            get: { model.externalAccess },
+            set: { model.setExternalAccess($0) }))
+          Text("开启后局域网设备可用本机 IP:7890 做代理，9090 为 clash API。重连生效。")
+            .font(.caption).foregroundColor(.secondary)
+        }
         Section("资源") {
           TextField("订阅链接 https://…", text: $model.subscriptionURL)
             .autocapitalization(.none)
             .font(.footnote)
           Button("更新订阅") { Task { await model.updateSubscription() } }
-          Text("规则集（geosite-cn / geoip-cn）远程下载、每 7 天自动更新，经代理下载。")
-            .font(.caption).foregroundColor(.secondary)
-        }
-        Section("功能路线") {
-          Text("覆写 / HTTP 改写 / MitM CA / 脚本·面板·定时 / 抓包·终端·诊断：分阶段补齐，开关与入口已在首页和工具页占位。")
+          Text("规则集 geosite-cn / geoip-cn 内置本地；远程规则集经代理下载更新。")
             .font(.caption).foregroundColor(.secondary)
         }
         Section("关于") {
@@ -908,5 +944,95 @@ private struct SettingsView: View {
       }
       .navigationTitle("设置")
     }
+  }
+}
+
+// MARK: 多配置 / 同步
+
+private struct ProfilesView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var newName = ""
+  @State private var pasteText = ""
+  @State private var message = ""
+  var body: some View {
+    List {
+      Section("当前配置") {
+        Text(model.profile?.name ?? "mao")
+        TextField("另存为名称", text: $newName)
+        Button("保存当前为新配置") {
+          model.saveCurrentAsProfile(name: newName)
+          newName = ""
+        }
+      }
+      Section("全部配置 (\(model.profiles.count))") {
+        ForEach(model.profiles) { entry in
+          HStack {
+            VStack(alignment: .leading) {
+              Text(entry.name)
+              Text(entry.updatedAt).font(.caption).foregroundColor(.secondary)
+            }
+            Spacer()
+            if entry.id == model.currentProfileID {
+              Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+            }
+          }
+          .contentShape(Rectangle())
+          .onTapGesture { model.switchProfile(entry); message = "已切换到 \(entry.name)，重连生效" }
+        }
+        .onDelete { offsets in
+          for i in offsets { model.deleteProfile(model.profiles[i]) }
+        }
+      }
+      Section("粘贴导入（Clash YAML / JSON）") {
+        TextEditor(text: $pasteText)
+          .font(.system(.footnote, design: .monospaced))
+          .frame(minHeight: 120)
+        Button("导入并切换") {
+          message = model.importAny(pasteText, name: newName)
+          pasteText = ""
+        }
+        .disabled(pasteText.isEmpty)
+      }
+      if !message.isEmpty {
+        Section { Text(message).font(.caption) }
+      }
+    }
+    .navigationTitle("多配置")
+  }
+}
+
+private struct SyncView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var message = ""
+  var body: some View {
+    List {
+      Section("iCloud 同步") {
+        Button("上传当前配置到 iCloud") {
+          let store = NSUbiquitousKeyValueStore.default
+          store.set(model.profileText, forKey: "mao.profile")
+          store.set(model.profile?.name ?? "mao", forKey: "mao.profile.name")
+          message = store.synchronize() ? "已上传" : "上传已排队（iCloud 未就绪时稍后同步）"
+        }
+        Button("从 iCloud 下载配置") {
+          let store = NSUbiquitousKeyValueStore.default
+          store.synchronize()
+          if let text = store.string(forKey: "mao.profile") {
+            message = model.importAny(
+              text, name: store.string(forKey: "mao.profile.name") ?? "iCloud 配置")
+          } else {
+            message = "iCloud 里没有配置"
+          }
+        }
+        Text("走 iCloud 键值存储，同一 Apple ID 设备间同步。")
+          .font(.caption).foregroundColor(.secondary)
+      }
+      Section("文件导出") {
+        ShareLink(item: model.profileText) { Text("导出当前配置") }
+      }
+      if !message.isEmpty {
+        Section { Text(message).font(.caption) }
+      }
+    }
+    .navigationTitle("配置同步")
   }
 }

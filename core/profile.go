@@ -26,6 +26,17 @@ type Profile struct {
 	DNS    ProfileDNS     `json:"dns"`
 	Rules  []ProfileRule  `json:"rules,omitempty"`
 	Final  string         `json:"final,omitempty"`
+	// RuleSetURLs: remote rule-set tag -> download URL (from Clash
+	// rule-providers). Compiled as remote sets via the proxy.
+	RuleSetURLs map[string]string `json:"rule_set_urls,omitempty"`
+	// Subscriptions: "name=url" proxy-providers carried from Clash
+	// YAML so the app can offer them as remote resources.
+	Subscriptions []string `json:"subscriptions,omitempty"`
+	// Skipped: Clash entries the converter could not carry over,
+	// surfaced to the user instead of silently dropped.
+	Skipped []string `json:"skipped,omitempty"`
+	// ExternalAccess exposes clash API + mixed proxy on the LAN.
+	ExternalAccess bool `json:"external_access,omitempty"`
 }
 
 type ProfileGroup struct {
@@ -36,8 +47,8 @@ type ProfileGroup struct {
 	// named "default", a C keyword, and the generated header does
 	// not compile (Codemagic 2026-12-28, Core.objc.h:259).
 	DefaultTag string `json:"default,omitempty"`
-	URL       string   `json:"url,omitempty"`
-	Interval  string   `json:"interval,omitempty"`
+	URL        string `json:"url,omitempty"`
+	Interval   string `json:"interval,omitempty"`
 }
 
 type ProfileDNS struct {
@@ -281,6 +292,9 @@ func (prof *Profile) compile() (string, error) {
 		map[string]any{"ip_is_private": true, "outbound": "direct"},
 	}
 	ruleSets := map[string]string{}
+	for tag, u := range prof.RuleSetURLs {
+		ruleSets[tag] = u
+	}
 	addRuleSet := func(tag, url string) {
 		ruleSets[tag] = url
 	}
@@ -362,14 +376,21 @@ func (prof *Profile) compile() (string, error) {
 		route["rule_set"] = sets
 	}
 
+	inbounds := []any{map[string]any{
+		"type": "tun", "tag": "tun-in",
+		"address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+		"mtu":     1400, "auto_route": true, "strict_route": true, "stack": "gvisor",
+	}}
+	if prof.ExternalAccess {
+		inbounds = append(inbounds, map[string]any{
+			"type": "mixed", "tag": "mixed-in",
+			"listen": "0.0.0.0", "listen_port": 7890,
+		})
+	}
 	cfg := map[string]any{
-		"log": map[string]any{"level": "info", "timestamp": true},
-		"dns": dns,
-		"inbounds": []any{map[string]any{
-			"type": "tun", "tag": "tun-in",
-			"address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
-			"mtu":     1400, "auto_route": true, "strict_route": true, "stack": "gvisor",
-		}},
+		"log":       map[string]any{"level": "info", "timestamp": true},
+		"dns":       dns,
+		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route":     route,
 		"experimental": map[string]any{
@@ -377,11 +398,18 @@ func (prof *Profile) compile() (string, error) {
 			// Local-only dashboard API (traffic/connections) for the
 			// app home page; never exposed off-device.
 			"clash_api": map[string]any{
-				"external_controller": "127.0.0.1:9090",
+				"external_controller": controllerAddr(prof.ExternalAccess),
 				"default_mode":        prof.Mode,
 			},
 		},
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	return string(b), err
+}
+
+func controllerAddr(external bool) string {
+	if external {
+		return "0.0.0.0:9090"
+	}
+	return "127.0.0.1:9090"
 }

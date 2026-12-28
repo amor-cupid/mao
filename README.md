@@ -44,19 +44,28 @@ Done:
       DNS 检视 (DoH), 网速测试, 系统信息, 规则与 DNS
 - [x] tsubasa + Hy2/AnyTLS/VLESS Reality 双引擎, app group 共享容器
 
-Gap vs Clash-Client / Stash, in order:
-- [ ] Clash YAML 配置直接导入 (proxies/proxy-groups/rules/
-      rule-providers/proxy-providers -> profile 编译), 多配置文件
-      管理与切换, 配置同步 (iCloud/远程)
-- [ ] 连接列表/请求日志 (clash API connections), 规则命中检视
-- [ ] 覆写 (Override modules: 远程/本地模块, 启用/禁用, 搜索)
-- [ ] MitM CA (生成/安装/信任/主机名列表) — 改写与脚本的前提
-- [ ] HTTP 改写 (URL/头部/正文/模拟响应)
-- [ ] 脚本/面板/定时脚本 (JS 引擎, $httpClient 等 Stash API)
-- [ ] 工具: HTTP 抓包, 终端, 网络诊断, 路由追踪, GeoSite 浏览器,
-      iPerf, 远程控制器
-- [ ] 按需连接 (NEOnDemandRule), 外观/图标定制, 远程资源管理页
-      (规则集/订阅更新状态), 通知, 外部访问 (局域网代理/API)
+Done (2026-12-28 大补齐, 真机确认 pending):
+- [x] Clash YAML 直接导入 (proxies/proxy-groups/rules/
+      rule-providers/proxy-providers -> profile, 不支持的条目
+      明示跳过), 多配置文件管理与切换, iCloud 配置同步,
+      远程资源/订阅 (链接订阅 + Clash YAML 订阅, 流量头显示)
+- [x] 连接列表/请求日志 (clash API connections, 断开全部),
+      规则命中检视 (GeoSite 浏览器)
+- [x] 覆写 (Override 本地/远程模块, 启用/禁用, 搜索,
+      连接时合并进配置)
+- [x] MitM CA (Go 核心生成, 导出安装/信任, 主机名列表)
+- [x] HTTP 改写 (URL/头部/正文/模拟响应 + 测试台真实执行)
+- [x] 脚本/面板/定时脚本 (JavaScriptCore, $done/$notification/
+      $persistentStore/$httpClient)
+- [x] 工具: 连接列表, 终端, 网络诊断, GeoSite 浏览器,
+      远程控制器, DNS 检视, 网速, 日志, 系统信息
+- [x] 按需连接 (NEOnDemandRule, 指定 SSID), 外观主题,
+      外部访问 (局域网 7890 代理 + 9090 API)
+
+Remaining gap:
+- [ ] MitM/改写/脚本作用于隧道内真实流量 (需扩展内 MitM 引擎,
+      现在 CA/主机名/规则/脚本在 App 内真实可用, 流量拦截未接)
+- [ ] TUIC/VMess/SS/Snell 协议, 应用图标定制, iPerf
 
 Layout:
 - core/ — Go core: link parsing, profile compiler, engine entry points
