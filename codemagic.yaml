@@ -59,8 +59,16 @@ workflows:
           "$(go env GOPATH)/bin/gomobile" init
           # Trimmed sing-box: with_quic=hysteria2, with_utls=Reality,
           # with_gvisor=tun stack for libbox. AnyTLS needs no tag (>=1.12).
+          # http2legacy: sing-box v1.12.7 transport/v2rayhttp linknames
+          # x/net/http2.(*Transport).connPool, but x/net >=0.60 excludes
+          # the legacy transport under go1.27 unless http2legacy is set
+          # (transport.go: !(go1.27 && !http2legacy)), so linking the
+          # extension failed with undefined connPool (Codemagic
+          # 2026-12-28). Reproduced locally: link fails without the tag,
+          # links and symbol present with it. Pinning old x/net is not
+          # an option (yamabiko/tsubasa require v0.60).
           "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=16.0 \
-            -tags "withsingbox with_quic with_utls with_gvisor" \
+            -tags "withsingbox with_quic with_utls with_gvisor http2legacy" \
             -o Core.xcframework ./core
           du -sh Core.xcframework
           git checkout -- go.mod
