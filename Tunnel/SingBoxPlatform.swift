@@ -89,7 +89,11 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     self.listener = nil
   }
 
-  func getInterfaces() throws -> CoreNetworkInterfaceIteratorProtocol? {
+  // _Nullable return + NSError** imports into Swift as throws ->
+  // non-optional (nil is the error case), unlike the no-error
+  // _Nullable returns below (localDNSTransport/readWIFIState/
+  // systemCertificates/getSystemProxyStatus), which stay optional.
+  func getInterfaces() throws -> CoreNetworkInterfaceIteratorProtocol {
     throw NSError(domain: "maovpn", code: 4,
                   userInfo: [NSLocalizedDescriptionKey: "getInterfaces not implemented (MVP)"])
   }
