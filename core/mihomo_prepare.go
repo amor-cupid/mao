@@ -131,6 +131,24 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 			}
 		}
 	}
+	// Global mode goes straight through the PROXY group
+	// (user decision: no arbitrary node picker). Mihomo's own
+	// global mode uses its auto GLOBAL group, so rewrite to
+	// rule mode with a single MATCH rule instead.
+	if strings.EqualFold(scalarString(doc["mode"]), "global") {
+		tag := "PROXY"
+		if groups, ok := doc["proxy-groups"].([]any); ok {
+			for _, raw := range groups {
+				g, ok := raw.(map[string]any)
+				if ok && strings.EqualFold(scalarString(g["name"]), "proxy") {
+					tag = scalarString(g["name"])
+					break
+				}
+			}
+		}
+		doc["mode"] = "rule"
+		doc["rules"] = []any{"MATCH," + tag}
+	}
 	delete(doc, "lgbm-auto-update")
 	delete(doc, "lgbm-update-interval")
 	delete(doc, "lgbm-url")

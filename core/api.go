@@ -96,7 +96,14 @@ func PrimeKeys(keys string) error { return mobile.PrimeKeys(keys) }
 // Called by the extension for whichever engine it starts; both engines
 // share this runtime.
 func SetMemoryLimit(megabytes int) {
+	if megabytes < 16 {
+		megabytes = 16
+	}
+	if megabytes > 30 {
+		megabytes = 30
+	}
 	mobile.SetMemoryLimit(megabytes)
+	debug.SetMemoryLimit(int64(megabytes) << 20)
 	// Collect at half the usual heap growth: the extension jetsam
 	// budget (~50 MB) counts native + Go together, and a lazy GC
 	// lets the heap peak well past the soft limit between cycles.

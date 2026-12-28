@@ -77,3 +77,19 @@ rules:
 		}
 	}
 }
+
+func TestPrepareMihomoGlobalGoesProxy(t *testing.T) {
+	yamlText := "mode: global\nproxies:\n  - {name: a, type: socks5, server: 192.0.2.1, port: 1080}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [a]}\nrules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - MATCH,DIRECT\n"
+	out, err := PrepareMihomo(yamlText, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var made map[string]string
+	if err := json.Unmarshal([]byte(out), &made); err != nil {
+		t.Fatal(err)
+	}
+	y := made["yaml"]
+	if !strings.Contains(y, "MATCH,PROXY") || strings.Contains(y, "example.com") {
+		t.Errorf("global must rewrite to MATCH,PROXY only\n%s", y)
+	}
+}

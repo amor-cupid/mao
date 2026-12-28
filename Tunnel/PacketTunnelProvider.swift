@@ -44,8 +44,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // lines, flush to the app group at most once a second.
     logLock.lock()
     logLines.append("[\(Self.stampFormatter.string(from: Date()))] \(String(line.prefix(512)))")
-    if logLines.count > 100 { logLines.removeFirst(logLines.count - 100) }
-    let due = Date().timeIntervalSince(lastLogFlush) >= 5
+    if logLines.count > 80 { logLines.removeFirst(logLines.count - 80) }
+    let due = Date().timeIntervalSince(lastLogFlush) >= 10
     if due { lastLogFlush = Date() }
     let snapshot = due ? logLines.joined(separator: "\n") : nil
     logLock.unlock()

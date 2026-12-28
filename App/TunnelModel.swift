@@ -397,10 +397,51 @@ final class TunnelModel: ObservableObject {
   /// by name. Under Mihomo this is the only place airport
   /// (proxy-provider) members exist: the kernel fetches the
   /// provider itself, the app profile only has group `use`.
-  struct LiveProxy {
+  struct LiveProxy: Equatable {
     var type: String
     var now: String?
     var all: [String]
+  }
+  // Parse caches keyed by source text. profile/profileNodes used
+  // to re-decode JSON and re-run Go link parsing on EVERY access;
+  // a 65-group list touches them per row, so scrolling re-parsed
+  // the whole config hundreds of times (上一版不顺滑主因).
+  private var profileCacheSource: String?
+  private var profileCache: ProfileDoc?
+  private var nodesCacheSource: String?
+  private var nodesCache: [NodeItem] = []
+  private var tagsCache: [String] = []
+  private var nodeByTagCache: [String: NodeItem] = [:]
+  private var yamlTypeCacheSource: String?
+  private var yamlTypeCache: [String: String] = [:]
+  private var regexCache: [String: NSRegularExpression] = [:]
+  private var yamlIconCacheSource: String?
+  private var yamlIconCache: [String: String] = [:]
+
+  /// Group icon URL from the YAML (icon: https://...), parsed
+  /// once per YAML text for the cached icon view.
+  func groupIconURL(_ tag: String) -> URL? {
+    if yamlIconCacheSource != yamlText {
+      yamlIconCacheSource = yamlText
+      yamlIconCache = [:]
+      for line in yamlText.split(separator: "\n") {
+        let text = String(line)
+        guard let nameRange = text.range(of: "name:"),
+          let iconRange = text.range(of: "icon:")
+        else { continue }
+        let name = text[nameRange.upperBound...]
+          .split(whereSeparator: { ",}".contains($0) }).first?
+          .trimmingCharacters(in: .whitespaces) ?? ""
+        let icon = text[iconRange.upperBound...]
+          .split(whereSeparator: { ",} \"".contains($0) }).first?
+          .trimmingCharacters(in: .whitespaces) ?? ""
+        if !name.isEmpty, icon.hasPrefix("http"),
+          yamlIconCache[name] == nil {
+          yamlIconCache[name] = icon
+        }
+      }
+    }
+    return yamlIconCache[tag].flatMap(URL.init(string:))
   }
   @Published var liveProxies: [String: LiveProxy] = [:]
   private var lastStatsAt: Date?
@@ -432,8 +473,12 @@ final class TunnelModel: ObservableObject {
   private let subscriptionKey = "subscription.v1"
 
   var profile: ProfileDoc? {
-    guard let data = profileText.data(using: .utf8) else { return nil }
-    return try? JSONDecoder().decode(ProfileDoc.self, from: data)
+    if profileCacheSource == profileText { return profileCache }
+    profileCacheSource = profileText
+    profileCache = profileText.data(using: .utf8).flatMap {
+      try? JSONDecoder().decode(ProfileDoc.self, from: $0)
+    }
+    return profileCache
   }
   var mode: String { profile?.mode ?? "rule" }
 
@@ -787,9 +832,11 @@ final class TunnelModel: ObservableObject {
     // While start() is polling, the system status lags (still
     // disconnected right after startVPNTunnel); do not let a
     // refresh flip the button back to 启动 mid-connect.
-    connecting = status == .connecting || status == .reasserting
+    let newConnecting = status == .connecting || status == .reasserting
       || (startInProgress && !connected)
-    statusText = connected ? "已连接" : (connecting ? "连接中…" : "未连接")
+    if connecting != newConnecting { connecting = newConnecting }
+    let newStatus = connected ? "已连接" : (connecting ? "连接中…" : "未连接")
+    if statusText != newStatus { statusText = newStatus }
   }
 
   func addLinks(_ blob: String) {
@@ -834,14 +881,35 @@ final class TunnelModel: ObservableObject {
   /// compiles. Without this the imported nodes were invisible and
   /// only the tsubasa node showed in the list (真机反馈 2026-12-28).
   var profileNodes: [NodeItem] {
+    refreshNodeCache()
+    return nodesCache
+  }
+
+  private func refreshNodeCache() {
+    guard nodesCacheSource != profileText else { return }
+    nodesCacheSource = profileText
     let links = linksInProfileJSON(profileText).joined(separator: "\n")
-    guard !links.isEmpty else { return [] }
-    var parseError: NSError?
-    let json = CoreParseLinks(links, &parseError)
-    guard parseError == nil, let data = json.data(using: .utf8),
-      let parsed = try? JSONDecoder().decode([NodeItem].self, from: data)
-    else { return [] }
-    return parsed
+    var parsed: [NodeItem] = []
+    if !links.isEmpty {
+      var parseError: NSError?
+      let json = CoreParseLinks(links, &parseError)
+      if parseError == nil, let data = json.data(using: .utf8),
+        let nodes = try? JSONDecoder().decode([NodeItem].self, from: data)
+      { parsed = nodes }
+    }
+    nodesCache = parsed
+    var seen: Set<String> = ["direct", "block"]
+    tagsCache = parsed.map { node in
+      var tag = node.name.trimmingCharacters(in: .whitespaces)
+      if tag.isEmpty { tag = "node" }
+      let base = tag
+      var i = 2
+      while seen.contains(tag) { tag = "\(base)-\(i)"; i += 1 }
+      seen.insert(tag)
+      return tag
+    }
+    nodeByTagCache = Dictionary(
+      zip(tagsCache, parsed), uniquingKeysWith: { first, _ in first })
   }
 
   /// Parse links one by one so result order always matches the
@@ -861,16 +929,8 @@ final class TunnelModel: ObservableObject {
 
   /// Outbound tag per profile node, same order as profileNodes.
   var profileNodeTags: [String] {
-    var seen: Set<String> = ["direct", "block"]
-    return profileNodes.map { node in
-      var tag = node.name.trimmingCharacters(in: .whitespaces)
-      if tag.isEmpty { tag = "node" }
-      let base = tag
-      var i = 2
-      while seen.contains(tag) { tag = "\(base)-\(i)"; i += 1 }
-      seen.insert(tag)
-      return tag
-    }
+    refreshNodeCache()
+    return tagsCache
   }
 
   /// sing-box runs whenever the profile has sing-box nodes and
@@ -891,10 +951,9 @@ final class TunnelModel: ObservableObject {
       $0.tag.lowercased() == "proxy" && $0.type == "selector"
     }?.default ?? profile?.final
     var hops = 0
+    refreshNodeCache()
     while let current = tag, hops < 8 {
-      if let idx = profileNodeTags.firstIndex(of: current) {
-        return profileNodes[idx]
-      }
+      if let node = nodeByTagCache[current] { return node }
       tag = groups.first { $0.tag == current }?.default
         ?? groups.first { $0.tag == current }?.outbounds.first
       hops += 1
@@ -967,7 +1026,7 @@ final class TunnelModel: ObservableObject {
         delays[name] = delay
       }
     }
-    if !parsed.isEmpty { liveProxies = parsed }
+    if !parsed.isEmpty, parsed != liveProxies { liveProxies = parsed }
   }
 
   /// Members to show for a group: live kernel list first
@@ -982,12 +1041,14 @@ final class TunnelModel: ObservableObject {
     let expands = group.includeAll == true || !(group.use ?? []).isEmpty
       || !(group.filter ?? "").isEmpty
     if expands {
+      var have = Set(members)
       for (tag, node) in zip(profileNodeTags, profileNodes)
-      where !members.contains(tag) {
+      where !have.contains(tag) {
         if regexMatches(group.excludeFilter, node.name) { continue }
         if let filter = group.filter, !filter.isEmpty,
           !regexMatches(filter, node.name) { continue }
         members.append(tag)
+        have.insert(tag)
       }
     }
     return members
@@ -1013,8 +1074,9 @@ final class TunnelModel: ObservableObject {
         return live.type.uppercased()
       }
     }
-    if let idx = profileNodeTags.firstIndex(of: member) {
-      return profileNodes[idx].protocolName.uppercased()
+    refreshNodeCache()
+    if let node = nodeByTagCache[member] {
+      return node.protocolName.uppercased()
     }
     if (profile?.groups ?? []).contains(where: { $0.tag == member }) {
       return "策略组"
@@ -1030,19 +1092,28 @@ final class TunnelModel: ObservableObject {
   /// (flow style `- {name: x, type: snell, ...}` and block
   /// style), for offline member labels.
   private func yamlProxyType(_ member: String) -> String? {
-    for line in yamlText.split(separator: "\n") {
-      let text = String(line)
-      guard text.contains("name: \(member)") || text.contains("name:\(member)"),
-        text.contains("type:") else { continue }
-      if let range = text.range(of: "type:") {
-        let rest = text[range.upperBound...]
-          .trimmingCharacters(in: .whitespaces)
-        let type = rest.split(whereSeparator: { ",} ".contains($0) })
-          .first.map(String.init) ?? ""
-        if !type.isEmpty { return type }
+    // Parse name->type once per YAML text; the old version
+    // rescanned every line for every member card.
+    if yamlTypeCacheSource != yamlText {
+      yamlTypeCacheSource = yamlText
+      yamlTypeCache = [:]
+      for line in yamlText.split(separator: "\n") {
+        let text = String(line)
+        guard let nameRange = text.range(of: "name:"),
+          let typeRange = text.range(of: "type:")
+        else { continue }
+        let name = text[nameRange.upperBound...]
+          .split(whereSeparator: { ",}".contains($0) }).first?
+          .trimmingCharacters(in: .whitespaces) ?? ""
+        let type = text[typeRange.upperBound...]
+          .split(whereSeparator: { ",} ".contains($0) }).first?
+          .trimmingCharacters(in: .whitespaces) ?? ""
+        if !name.isEmpty, !type.isEmpty, yamlTypeCache[name] == nil {
+          yamlTypeCache[name] = type
+        }
       }
     }
-    return nil
+    return yamlTypeCache[member]
   }
 
   /// Tap a group member (selector only; urltest picks by itself).
@@ -1155,9 +1226,15 @@ final class TunnelModel: ObservableObject {
   // MARK: 节点进组 / 测速目标解析
 
   private func regexMatches(_ pattern: String?, _ text: String) -> Bool {
-    guard let pattern, !pattern.isEmpty,
-      let re = try? NSRegularExpression(pattern: pattern)
-    else { return false }
+    guard let pattern, !pattern.isEmpty else { return false }
+    let re: NSRegularExpression
+    if let cached = regexCache[pattern] {
+      re = cached
+    } else if let compiled = try? NSRegularExpression(pattern: pattern) {
+      if regexCache.count >= 64 { regexCache.removeAll() }
+      regexCache[pattern] = compiled
+      re = compiled
+    } else { return false }
     return re.firstMatch(
       in: text, range: NSRange(text.startIndex..., in: text)) != nil
   }
@@ -1615,24 +1692,28 @@ final class TunnelModel: ObservableObject {
   }
 
   func setMode(_ mode: String) {
+    if mode == "global" { setGlobalProxy(); return }
     mutateProfile { $0["mode"] = mode }
     patchYAML(["mode": mode])
     FeatureStore.shared.recordEvent("出站模式切换为 \(mode)")
   }
-  /// Node/group global mode sends everything through.
-  var globalOutbound: String {
-    profile?.global_outbound ?? profile?.final ?? "Proxy"
+  /// Global mode always sends everything through the PROXY
+  /// group (用户定: 不再点进去选任意节点). The group's own
+  /// manual selection decides the node.
+  var globalOutbound: String { proxyGroupTag }
+  var proxyGroupTag: String {
+    (profile?.groups ?? []).first {
+      $0.tag.lowercased() == "proxy" && $0.type == "selector"
+    }?.tag ?? "PROXY"
   }
-  /// Pick the global-mode node/group: switches mode to global,
-  /// saves the choice, and restarts a live tunnel so it applies
-  /// immediately instead of waiting for a manual reconnect.
-  func setGlobalOutbound(_ tag: String) {
+  func setGlobalProxy() {
+    let tag = proxyGroupTag
     mutateProfile { doc in
       doc["mode"] = "global"
       doc["global_outbound"] = tag
     }
     patchYAML(["mode": "global"])
-    FeatureStore.shared.recordEvent("全局代理节点切换为 \(tag)")
+    FeatureStore.shared.recordEvent("全局代理走 \(tag) 组")
     if connected {
       stop()
       Task {
@@ -2083,7 +2164,7 @@ final class TunnelModel: ObservableObject {
     if let file = Shared.logFile,
       let text = try? String(contentsOf: file, encoding: .utf8), !text.isEmpty
     {
-      logs = text
+      logs = String(text.suffix(64_000))
       if !connected { return }
     }
     guard let session = manager?.connection as? NETunnelProviderSession else {
@@ -2095,7 +2176,7 @@ final class TunnelModel: ObservableObject {
     try? session.sendProviderMessage(data) { [weak self] reply in
       Task { @MainActor in
         if let reply, let text = String(data: reply, encoding: .utf8), !text.isEmpty {
-          self?.logs = text
+          self?.logs = String(text.suffix(64_000))
         } else if self?.logs.isEmpty == true {
           self?.logs = "暂无日志（先连接一次）"
         }
@@ -2127,9 +2208,10 @@ final class TunnelModel: ObservableObject {
       downloadSpeed = Int64(Double(max(down - downloadTotal, 0)) / dt)
     }
     lastStatsAt = now
-    uploadTotal = up
-    downloadTotal = down
-    connectionCount = (doc["connections"] as? [Any])?.count ?? 0
+    if uploadTotal != up { uploadTotal = up }
+    if downloadTotal != down { downloadTotal = down }
+    let count = (doc["connections"] as? [Any])?.count ?? 0
+    if connectionCount != count { connectionCount = count }
   }
 
   /// Airports branch on User-Agent: Clash-like UA gets Clash
@@ -2566,7 +2648,7 @@ final class TunnelModel: ObservableObject {
 
   /// One live connection from the clash API, structured for
   /// capture rows and traffic aggregation.
-  struct ConnItem {
+  struct ConnItem: Sendable {
     var id: String
     var host: String
     var port: String
@@ -2615,11 +2697,16 @@ final class TunnelModel: ObservableObject {
   }
 
   func fetchConnectionItems() async -> [ConnItem] {
-    guard let data = await connectionsData(),
-      let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-      let conns = doc["connections"] as? [[String: Any]]
-    else { return [] }
-    return conns.map { conn in
+    guard let data = await connectionsData() else { return [] }
+    // Parse off the main actor: a busy tunnel returns hundreds
+    // of connections and JSONSerialization on @MainActor was a
+    // visible hitch every poll. Cap keeps memory bounded.
+    return await Task.detached(priority: .utility) {
+      guard let doc = (try? JSONSerialization.jsonObject(with: data))
+          as? [String: Any],
+        let conns = doc["connections"] as? [[String: Any]]
+      else { return [ConnItem]() }
+      return conns.prefix(1000).map { conn in
       let meta = conn["metadata"] as? [String: Any] ?? [:]
       return ConnItem(
         id: (conn["id"] as? String) ?? UUID().uuidString,
@@ -2630,7 +2717,8 @@ final class TunnelModel: ObservableObject {
         network: (meta["network"] as? String) ?? "",
         upload: (conn["upload"] as? NSNumber)?.int64Value ?? 0,
         download: (conn["download"] as? NSNumber)?.int64Value ?? 0)
-    }
+      }
+    }.value
   }
 
   /// Per-node traffic/speed for the long-press card preview:

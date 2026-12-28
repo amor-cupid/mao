@@ -128,7 +128,11 @@ final class FeatureStore: ObservableObject {
     events = d.stringArray(forKey: "feat.events") ?? []
     wifiTimeline = d.stringArray(forKey: "feat.wifiTimeline") ?? []
     captureOn = d.bool(forKey: "feature.capture")
-    capturedRequests = d.stringArray(forKey: "feat.captured") ?? []
+    capturedRequests = Array(
+      (d.stringArray(forKey: "feat.captured") ?? []).suffix(300))
+    events = Array(events.suffix(300))
+    wifiTimeline = Array(wifiTimeline.suffix(200))
+    savedCaptures = Array(savedCaptures.suffix(20))
     let limit = d.integer(forKey: "feat.captureLimit")
     captureLimit = limit > 0 ? limit : 300
   }
@@ -156,10 +160,10 @@ final class FeatureStore: ObservableObject {
     guard captureOn, !rows.isEmpty else { return }
     let stamp = DateFormatter.localizedString(
       from: Date(), dateStyle: .none, timeStyle: .medium)
-    let recent = Array(capturedRequests.suffix(50))
-    let fresh = rows.filter { row in
-      !recent.contains { $0.hasSuffix(row) }
-    }
+    let recent = Set(capturedRequests.suffix(200).map {
+      String($0.drop(while: { $0 != " " }).dropFirst())
+    })
+    let fresh = rows.filter { !recent.contains($0) }
     guard !fresh.isEmpty else { return }
     capturedRequests.append(contentsOf: fresh.map { "\(stamp) \($0)" })
     trimCaptured()
@@ -301,6 +305,7 @@ final class FeatureStore: ObservableObject {
   @Published var trafficAgg: [String: [Int64]] = [:]
   @Published var currentInterface = "未知"
   private var lastConnBytes: [String: (up: Int64, down: Int64)] = [:]
+  private var lastTrafficPersist = Date.distantPast
 
   static func dayKey(_ date: Date) -> String {
     let f = DateFormatter()
@@ -337,8 +342,11 @@ final class FeatureStore: ObservableObject {
     // Forget closed connections; cap the diff table.
     lastConnBytes = lastConnBytes.filter { seen.contains($0.key) }
     pruneTraffic()
-    UserDefaults.standard.set(
-      try? JSONEncoder().encode(trafficAgg), forKey: "feat.trafficAgg")
+    if Date().timeIntervalSince(lastTrafficPersist) >= 60 {
+      lastTrafficPersist = Date()
+      UserDefaults.standard.set(
+        try? JSONEncoder().encode(trafficAgg), forKey: "feat.trafficAgg")
+    }
   }
 
   private func pruneTraffic() {

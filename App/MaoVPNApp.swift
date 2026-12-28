@@ -2,6 +2,13 @@ import SwiftUI
 
 @main
 struct MaoVPNApp: App {
+  init() {
+    // Bounded caches: icons/subscriptions must not grow the
+    // app footprint without limit.
+    URLCache.shared = URLCache(
+      memoryCapacity: 4 * 1024 * 1024,
+      diskCapacity: 16 * 1024 * 1024)
+  }
   var body: some Scene {
     WindowGroup {
       ContentView()

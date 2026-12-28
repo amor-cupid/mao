@@ -52,7 +52,6 @@ private struct Card<Content: View>: View {
       .overlay(
         RoundedRectangle(cornerRadius: 18)
           .stroke(Color.secondary.opacity(0.15), lineWidth: 1))
-      .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
   }
 }
 
@@ -82,6 +81,7 @@ private struct HomeView: View {
   @AppStorage("feature.rewrite") private var rewriteOn = true
   @State private var exitIP = ""
   @State private var fetchingIP = false
+  @Environment(\.scenePhase) private var scenePhase
 
   var body: some View {
     NavigationView {
@@ -109,14 +109,20 @@ private struct HomeView: View {
       }
       .navigationBarHidden(true)
       .task {
+        // Stats every 5 s, full connection list every 10 s, and
+        // nothing while backgrounded.
+        var tick = 0
         while !Task.isCancelled {
-          await model.fetchStats()
-          if model.connected {
-            let items = await model.fetchConnectionItems()
-            store.recordTraffic(items)
-            if store.captureOn {
-              store.recordCaptured(items.map(\.row))
+          if scenePhase == .active {
+            await model.fetchStats()
+            if model.connected, tick % 2 == 0 {
+              let items = await model.fetchConnectionItems()
+              store.recordTraffic(items)
+              if store.captureOn {
+                store.recordCaptured(items.map(\.row))
+              }
             }
+            tick += 1
           }
           try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
@@ -179,7 +185,6 @@ private struct HomeView: View {
       .overlay(
         RoundedRectangle(cornerRadius: 20)
           .stroke(Color.secondary.opacity(0.18), lineWidth: 1))
-    .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
   }
 
   // MARK: Surge-style module cards. Every switch and button lands
@@ -191,7 +196,7 @@ private struct HomeView: View {
                color: .blue, desc: nil, toggle: nil) {
       VStack(alignment: .leading, spacing: 0) {
         modeRow("direct", "直接连接", "所有请求直连，不走代理")
-        NavigationLink(destination: GlobalPickerView(model: model)) {
+        Button { model.setGlobalProxy() } label: {
           HStack(spacing: 12) {
             Image(systemName: "checkmark")
               .font(.headline).foregroundColor(.primary)
@@ -199,12 +204,10 @@ private struct HomeView: View {
               .frame(width: 22)
             VStack(alignment: .leading, spacing: 2) {
               Text("全局代理").font(.title3).foregroundColor(.primary)
-              Text("所有请求走 \(model.globalOutbound)，点开选节点")
+              Text("所有请求走 \(model.globalOutbound) 组")
                 .font(.subheadline).foregroundColor(.secondary)
             }
             Spacer()
-            Image(systemName: "chevron.right")
-              .font(.caption).foregroundColor(.secondary)
           }
           .padding(.vertical, 10)
           .padding(.horizontal, 12)
@@ -474,7 +477,6 @@ private struct ModuleCard<Content: View>: View {
     .overlay(
       RoundedRectangle(cornerRadius: 20)
         .stroke(Color.secondary.opacity(0.15), lineWidth: 1))
-    .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
   }
 }
 
@@ -640,6 +642,57 @@ private func groupIcon(_ tag: String) -> (String, Color) {
   return ("circle.circle.fill", .blue)
 }
 
+
+/// Group icon with a bounded memory cache: NSCache capped at
+/// 64 images / 4 MB, downsampled to 72 px, SF Symbol fallback.
+/// The old rows only drew SF Symbols; config icon URLs (Stash
+/// style) now show without re-downloading on every scroll.
+private struct GroupIconView: View {
+  let model: TunnelModel
+  let tag: String
+  var size: CGFloat = 32
+  @State private var image: UIImage?
+  private static let cache: NSCache<NSString, UIImage> = {
+    let c = NSCache<NSString, UIImage>()
+    c.countLimit = 64
+    c.totalCostLimit = 4 * 1024 * 1024
+    return c
+  }()
+  var body: some View {
+    Group {
+      if let image {
+        Image(uiImage: image).resizable().scaledToFit()
+      } else {
+        let (icon, color) = groupIcon(tag)
+        Image(systemName: icon).foregroundColor(color)
+          .font(.title3)
+      }
+    }
+    .frame(width: size, height: size)
+    .task(id: tag) { await load() }
+  }
+  private func load() async {
+    guard let url = model.groupIconURL(tag) else { return }
+    let key = url.absoluteString as NSString
+    if let hit = Self.cache.object(forKey: key) {
+      image = hit
+      return
+    }
+    guard let (data, _) = try? await URLSession.shared.data(from: url),
+      data.count < 512_000,
+      let raw = UIImage(data: data)
+    else { return }
+    let target = CGSize(width: 72, height: 72)
+    let thumb = await Task.detached(priority: .utility) {
+      UIGraphicsImageRenderer(size: target).image { _ in
+        raw.draw(in: CGRect(origin: .zero, size: target))
+      }
+    }.value
+    Self.cache.setObject(thumb, forKey: key, cost: 72 * 72 * 4)
+    image = thumb
+  }
+}
+
 private struct GroupsView: View {
   @ObservedObject var model: TunnelModel
   @State private var pasted = ""
@@ -655,11 +708,7 @@ private struct GroupsView: View {
             ForEach(groups) { group in
               NavigationLink(destination: GroupDetailView(model: model, groupTag: group.tag)) {
                 HStack(spacing: 12) {
-                  let (icon, color) = groupIcon(group.tag)
-                  Image(systemName: icon)
-                    .foregroundColor(color)
-                    .font(.title3)
-                    .frame(width: 32)
+                  GroupIconView(model: model, tag: group.tag)
                   VStack(alignment: .leading, spacing: 2) {
                     Text(group.tag).font(.headline)
                     Text("\(model.groupCurrent(group) ?? "") · \(model.groupMembers(group).count) 个成员")
@@ -845,12 +894,7 @@ private struct GroupDetailView: View {
         let current = model.groupCurrent(group)
         VStack(alignment: .leading, spacing: 12) {
           HStack(spacing: 10) {
-            let (icon, color) = groupIcon(group.tag)
-            Image(systemName: icon)
-              .foregroundColor(.white)
-              .frame(width: 36, height: 36)
-              .background(color)
-              .cornerRadius(9)
+            GroupIconView(model: model, tag: group.tag, size: 36)
             VStack(alignment: .leading, spacing: 2) {
               Text(group.tag).font(.headline)
               Text(current ?? "")
