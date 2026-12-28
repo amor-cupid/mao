@@ -325,8 +325,18 @@ func ConvertClashYAML(text string) (string, error) {
 					if iv, ok := m["interval"].(int); ok && iv > 0 {
 						interval = iv
 					}
+					filter, _ := m["filter"].(string)
+					exclude, _ := m["exclude-filter"].(string)
+					fingerprint := ""
+					if ov, ok := m["override"].(map[string]any); ok {
+						fingerprint, _ = ov["client-fingerprint"].(string)
+					}
+					enc := func(x string) string {
+						return base64.RawURLEncoding.EncodeToString([]byte(x))
+					}
 					prof.Subscriptions = append(prof.Subscriptions,
-						fmt.Sprintf("%s=%s|%d", name, u, interval))
+						fmt.Sprintf("%s=%s|%d|%s|%s|%s", name, u, interval,
+							enc(filter), enc(exclude), enc(fingerprint)))
 				}
 			}
 		}
@@ -455,10 +465,26 @@ func sanitizeTag(s string) string {
 	return b.String()
 }
 
+func scalarString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	}
+	return ""
+}
+
 func clashProxyLink(p map[string]any) (string, string, error) {
-	name, _ := p["name"].(string)
-	typ, _ := p["type"].(string)
-	server, _ := p["server"].(string)
+	name := scalarString(p["name"])
+	typ := strings.ToLower(scalarString(p["type"]))
+	server := scalarString(p["server"])
 	port := 443
 	switch v := p["port"].(type) {
 	case int:
@@ -565,8 +591,43 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 		} else if tlsOn, _ := p["tls"].(bool); tlsOn {
 			q.Set("security", "tls")
 		}
+		if enc, _ := p["encryption"].(string); enc != "" && enc != "none" {
+			return "", name, fmt.Errorf("vless encryption unsupported")
+		}
 		if netw, _ := p["network"].(string); netw != "" && netw != "tcp" {
-			return "", name, fmt.Errorf("vless transport %s unsupported", netw)
+			switch strings.ToLower(netw) {
+			case "ws", "websocket", "grpc", "httpupgrade":
+				q.Set("type", strings.ToLower(netw))
+				if ws, ok := p["ws-opts"].(map[string]any); ok {
+					if path, _ := ws["path"].(string); path != "" {
+						q.Set("path", path)
+					}
+					if headers, ok := ws["headers"].(map[string]any); ok {
+						for k, v := range headers {
+							if strings.EqualFold(k, "host") {
+								if h := scalarString(v); h != "" {
+									q.Set("host", h)
+								}
+							}
+						}
+					}
+				}
+				if grpc, ok := p["grpc-opts"].(map[string]any); ok {
+					if svc, _ := grpc["grpc-service-name"].(string); svc != "" {
+						q.Set("path", svc)
+					}
+				}
+				if hu, ok := p["httpupgrade-opts"].(map[string]any); ok {
+					if path, _ := hu["path"].(string); path != "" {
+						q.Set("path", path)
+					}
+					if h, _ := hu["host"].(string); h != "" {
+						q.Set("host", h)
+					}
+				}
+			default:
+				return "", name, fmt.Errorf("vless transport %s unsupported", netw)
+			}
 		}
 		return fmt.Sprintf("vless://%s@%s:%d?%s%s", uuid, host, port, q.Encode(), frag), name, nil
 	case "direct":
@@ -975,10 +1036,27 @@ func ProfileToClashYAML(profileJSON string) (string, error) {
 		doc.ProxyProviders = map[string]map[string]string{}
 		for _, sub := range prof.Subscriptions {
 			if name, rest, ok := strings.Cut(sub, "="); ok {
-				u, interval, _ := strings.Cut(rest, "|")
+				fields := strings.Split(rest, "|")
+				u := fields[0]
 				entry := map[string]string{"type": "http", "url": u}
-				if interval != "" {
-					entry["interval"] = interval
+				if len(fields) > 1 && fields[1] != "" {
+					entry["interval"] = fields[1]
+				}
+				dec := func(i int) string {
+					if len(fields) <= i {
+						return ""
+					}
+					b, err := base64.RawURLEncoding.DecodeString(fields[i])
+					if err != nil {
+						return ""
+					}
+					return string(b)
+				}
+				if f := dec(2); f != "" {
+					entry["filter"] = f
+				}
+				if f := dec(3); f != "" {
+					entry["exclude-filter"] = f
 				}
 				doc.ProxyProviders[name] = entry
 			}
@@ -1200,16 +1278,27 @@ func MergeProviderNodes(profileJSON, providerName, body string) (string, error) 
 			trimmed = decoded
 		}
 	}
+	var skipped []string
 	if strings.Contains(trimmed, "proxies:") {
-		converted, err := ConvertClashYAML(trimmed)
-		if err != nil {
-			return "", err
+		// Parse proxies directly: an airport body may carry groups
+		// or rules we do not need, and one unsupported node type
+		// must not reject the whole subscription.
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(trimmed), &doc); err != nil {
+			return "", fmt.Errorf("provider %s: %w", providerName, err)
 		}
-		var sub Profile
-		if err := json.Unmarshal([]byte(converted), &sub); err != nil {
-			return "", err
+		for _, item := range listOf(doc["proxies"]) {
+			proxy, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			link, name, err := clashProxyLink(proxy)
+			if err != nil {
+				skipped = append(skipped, name+" ("+err.Error()+")")
+				continue
+			}
+			links = append(links, link)
 		}
-		links = sub.Nodes
 	} else {
 		for _, line := range strings.Split(trimmed, "\n") {
 			line = strings.TrimSpace(line)
@@ -1219,7 +1308,37 @@ func MergeProviderNodes(profileJSON, providerName, body string) (string, error) 
 		}
 	}
 	if len(links) == 0 {
-		return "", fmt.Errorf("provider %s: no supported nodes in response", providerName)
+		if len(skipped) > 0 {
+			shown := skipped
+			if len(shown) > 3 {
+				shown = shown[:3]
+			}
+			return "", fmt.Errorf("provider %s: no supported nodes; skipped %d: %s",
+				providerName, len(skipped), strings.Join(shown, ", "))
+		}
+		return "", fmt.Errorf("provider %s: no supported nodes in response (%d chars)",
+			providerName, len(trimmed))
+	}
+	// Provider-level filter/exclude-filter/override from the Clash
+	// config (e.g. BaseProvider anchor + override fingerprint).
+	providerFilter, providerExclude, providerFingerprint := "", "", ""
+	for _, sub := range prof.Subscriptions {
+		name, rest, ok := strings.Cut(sub, "=")
+		if !ok || name != providerName {
+			continue
+		}
+		fields := strings.Split(rest, "|")
+		dec := func(i int) string {
+			if len(fields) <= i {
+				return ""
+			}
+			b, err := base64.RawURLEncoding.DecodeString(fields[i])
+			if err != nil {
+				return ""
+			}
+			return string(b)
+		}
+		providerFilter, providerExclude, providerFingerprint = dec(2), dec(3), dec(4)
 	}
 	existing := map[string]string{} // link -> its tag
 	seenTags := map[string]bool{"direct": true, "block": true}
@@ -1234,6 +1353,21 @@ func MergeProviderNodes(profileJSON, providerName, body string) (string, error) 
 		n, err := ParseLink(link)
 		if err != nil {
 			continue
+		}
+		if !matchGroupFilter(providerFilter, providerExclude, n.Name) {
+			continue
+		}
+		if providerFingerprint != "" && n.Protocol == "vless" &&
+			!strings.Contains(link, "fp=") {
+			sep := "&"
+			if !strings.Contains(link, "?") {
+				sep = "?"
+			}
+			if i := strings.Index(link, "#"); i >= 0 {
+				link = link[:i] + sep + "fp=" + url.QueryEscape(providerFingerprint) + link[i:]
+			} else {
+				link += sep + "fp=" + url.QueryEscape(providerFingerprint)
+			}
 		}
 		tag, dup := existing[link]
 		if !dup {

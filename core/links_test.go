@@ -105,7 +105,7 @@ func TestParseLinkErrors(t *testing.T) {
 	for _, link := range []string{
 		"",
 		"vless://@192.0.2.4:443#no-uuid",
-		"vless://00000000-0000-4000-8000-000000000000@192.0.2.4:443?type=ws#ws",
+		"vless://00000000-0000-4000-8000-000000000000@192.0.2.4:443?type=xhttp#xhttp",
 		"unknownproto://fakepass@192.0.2.5:443#x",
 		"hysteria2://fakepass@192.0.2.2:99999#badport",
 	} {

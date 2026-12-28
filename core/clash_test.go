@@ -481,3 +481,44 @@ func TestMergeProviderBase64AndRefetch(t *testing.T) {
 		t.Fatalf("nodes=%d groups=%+v", len(prof.Nodes), prof.Groups)
 	}
 }
+
+func TestMergeProviderVLESSWSAndFilter(t *testing.T) {
+	yamlText := "BaseProvider: &BaseProvider {type: http, interval: 86400, filter: '^(?!.*(官网|流量|到期))', override: {client-fingerprint: chrome}}\n" +
+		"proxy-providers:\n  Airport1:\n    <<: *BaseProvider\n    url: \"https://example.com/sub\"\n" +
+		"proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], use: [Airport1]}\n  - {name: HK, type: url-test, use: [Airport1], filter: \"(?i)香港|HK\", url: \"https://www.gstatic.com/generate_204\", interval: 300}\nrules:\n  - MATCH,PROXY\n"
+	profJSON, err := ConvertClashYAML(yamlText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := "proxies:\n" +
+		"  - {name: 香港01, type: vless, server: 192.0.2.10, port: 443, uuid: 00000000-0000-4000-8000-000000000001, tls: true, servername: example.com, network: ws, ws-opts: {path: /ws, headers: {Host: example.com}}}\n" +
+		"  - {name: 官网通知, type: vless, server: 192.0.2.11, port: 443, uuid: 00000000-0000-4000-8000-000000000002, tls: true, network: ws, ws-opts: {path: /ws}}\n" +
+		"  - {name: 日本01, type: trojan, server: 192.0.2.12, port: 443, password: fakepw, sni: example.com}\n"
+	merged, err := MergeProviderNodes(profJSON, "Airport1", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prof Profile
+	if err := json.Unmarshal([]byte(merged), &prof); err != nil {
+		t.Fatal(err)
+	}
+	if len(prof.Nodes) != 2 {
+		t.Fatalf("nodes=%v", prof.Nodes)
+	}
+	byTag := map[string]ProfileGroup{}
+	for _, g := range prof.Groups {
+		byTag[g.Tag] = g
+	}
+	if len(byTag["PROXY"].Outbounds) != 3 || len(byTag["HK"].Outbounds) != 1 {
+		t.Fatalf("groups=%+v", prof.Groups)
+	}
+	built, err := BuildProfile(merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`\"type\":\"ws\"`, `path`, `utls`} {
+		if !strings.Contains(built, want) {
+			t.Fatalf("built missing %s\n%s", want, built)
+		}
+	}
+}

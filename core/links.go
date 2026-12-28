@@ -160,9 +160,15 @@ func ParseLink(link string) (*Node, error) {
 		if sec := q.Get("security"); sec != "" && sec != "reality" && sec != "tls" && sec != "none" {
 			return nil, fmt.Errorf("unsupported vless security %q (MVP: reality/tls/none)", sec)
 		}
-		if t := q.Get("type"); t != "" && t != "tcp" && t != "raw" {
-			return nil, fmt.Errorf("unsupported vless transport %q (MVP: tcp)", t)
+		n.TLS = q.Get("security") == "tls"
+		n.Transport = first(q, "type", "network")
+		switch strings.ToLower(n.Transport) {
+		case "", "tcp", "raw", "ws", "websocket", "grpc", "httpupgrade":
+		default:
+			return nil, fmt.Errorf("unsupported vless transport %q", n.Transport)
 		}
+		n.Path = q.Get("path")
+		n.HostHeader = q.Get("host")
 	case "direct", "reject":
 		n.Protocol = strings.ToLower(u.Scheme)
 		n.Port = 0
@@ -442,6 +448,12 @@ func (n *Node) outboundTag(tag string) (map[string]any, error) {
 		if n.Flow != "" {
 			base["flow"] = n.Flow
 		}
+		if n.TLS && n.PublicKey == "" {
+			base["tls"] = n.tls(false)
+		}
+		if tr := n.transport(); tr != nil {
+			base["transport"] = tr
+		}
 		if n.PublicKey != "" {
 			tls := n.tls(true)
 			tls["reality"] = map[string]any{
@@ -556,6 +568,15 @@ func (n *Node) transport() map[string]any {
 		}
 		if n.HostHeader != "" {
 			tr["headers"] = map[string]any{"Host": n.HostHeader}
+		}
+		return tr
+	case "httpupgrade":
+		tr := map[string]any{"type": "httpupgrade"}
+		if n.HostHeader != "" {
+			tr["host"] = n.HostHeader
+		}
+		if n.Path != "" {
+			tr["path"] = n.Path
 		}
 		return tr
 	case "grpc":

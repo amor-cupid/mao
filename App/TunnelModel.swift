@@ -2149,8 +2149,12 @@ final class TunnelModel: ObservableObject {
     // Caller fetches and shows the result count/status.
   }
 
+  private var providerFetchInProgress = false
   @discardableResult
   func fetchProviders() async -> String {
+    if providerFetchInProgress { return providerStatus }
+    providerFetchInProgress = true
+    defer { providerFetchInProgress = false }
     guard let subs = profile?.subscriptions, !subs.isEmpty else {
       providerStatus = "还没有机场订阅"
       return providerStatus
@@ -2204,7 +2208,8 @@ final class TunnelModel: ObservableObject {
     // default hourly. App-process timer; iOS may defer in background.
     var interval: TimeInterval = 3600
     for sub in profile?.subscriptions ?? [] {
-      if let tail = sub.split(separator: "|").last, let secs = TimeInterval(tail), secs > 0 {
+      let fields = sub.split(separator: "|").map(String.init)
+      if fields.count > 1, let secs = TimeInterval(fields[1]), secs > 0 {
         interval = min(interval, max(secs, 300))
       }
     }
