@@ -419,7 +419,7 @@ private struct HomeView: View {
               .font(.caption).foregroundColor(.secondary)
           }
         }
-        Text("sing-box 引擎连接后每 2 秒刷新。")
+        Text("Mihomo 引擎连接后每 2 秒刷新。")
           .font(.caption).foregroundColor(.secondary)
       }
     }
@@ -845,7 +845,7 @@ private struct GroupDetailView: View {
           MaoSectionHeader(group.type == "urltest" ? "自动测速，引擎选最快" : "点选成员，重连生效")
         } footer: {
           Text(model.delayStatus.isEmpty
-            ? "未连接时直连测 TCP 握手；连接 sing-box 后测真实延迟。"
+            ? "未连接时直连测 TCP 握手；连接 Mihomo 后测真实延迟。"
             : model.delayStatus)
         }
       } else {
@@ -1371,8 +1371,8 @@ private struct SettingsView: View {
         } header: { MaoSectionHeader("资源") }
         Section {
           LabeledContent("应用", value: "mao")
-          LabeledContent("引擎", value: "tsubasa + sing-box")
-          Text("个人自用。tsubasa/yamabiko 为 PolyForm Noncommercial，sing-box 为 GPL-3.0。")
+          LabeledContent("引擎", value: model.engineDisplay)
+          Text("个人自用。默认 Mihomo 内核，tsubasa 为原生出站类型。tsubasa/yamabiko 为 PolyForm Noncommercial，Mihomo 为 GPL-3.0。")
             .font(.caption).foregroundColor(.secondary)
         } header: { MaoSectionHeader("关于") }
       }

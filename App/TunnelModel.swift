@@ -339,7 +339,27 @@ final class TunnelModel: ObservableObject {
   /// even if home previously showed tsubasa-104 (真机反馈).
   @Published var tsubasaEngine = false
   /// Engine of the live tunnel, for auto-restart on switch.
-  private var connectedEngine = ""
+  @Published var connectedEngine = ""
+  /// Engine shown in About/home: live engine when set, else the
+  /// default for the next start (Mihomo, YAML native).
+  var engineDisplay: String {
+    switch connectedEngine {
+    case "mihomo": return "Mihomo + tsubasa"
+    case "singbox": return "sing-box（回退）"
+    case "tsubasa": return "tsubasa"
+    default: return "Mihomo + tsubasa（默认）"
+    }
+  }
+  /// Default engine is Mihomo whenever a YAML config exists.
+  /// The sing-box profile path is only a fallback for features
+  /// not yet wired into the Mihomo path (enabled overrides,
+  /// live temp rules, MitM-ready) or a missing YAML text.
+  var willUseMihomo: Bool {
+    useSingBoxEngine && !yamlText.isEmpty
+      && !FeatureStore.shared.mitmReady
+      && FeatureStore.shared.enabledOverridesJSON == "[]"
+      && FeatureStore.shared.activeTempRules.isEmpty
+  }
   @Published var connected = false
   @Published var connecting = false
   @Published var error: String?
@@ -2331,11 +2351,11 @@ final class TunnelModel: ObservableObject {
 
   func fetchConnections() async -> (rows: [String], message: String) {
     guard connected else {
-      return ([], "先连接 sing-box 节点再看连接列表")
+      return ([], "先连接节点再看连接列表")
     }
     let items = await fetchConnectionItems()
     if items.isEmpty {
-      return ([], "暂无活动连接（或先连接 sing-box 节点）")
+      return ([], "暂无活动连接（或先连接节点）")
     }
     return (items.map(\.row), "共 \(items.count) 条")
   }
@@ -2421,11 +2441,7 @@ final class TunnelModel: ObservableObject {
     var tsubasaKeys = "{}"
     var tsubasaInitial = ""
     var mitmRuntime = ""
-    if useSingBoxEngine, !yamlText.isEmpty,
-      !FeatureStore.shared.mitmReady,
-      FeatureStore.shared.enabledOverridesJSON == "[]",
-      FeatureStore.shared.activeTempRules.isEmpty
-    {
+    if willUseMihomo {
       // Mihomo kernel, YAML native: proxies (type: tsubasa
       // included), groups, providers and rule-providers go to
       // the kernel untouched. The extension injects tun + fd

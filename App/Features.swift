@@ -1344,7 +1344,7 @@ struct CaptureRequestsView: View {
       Section {
         if store.capturedRequests.isEmpty {
           Text(store.captureOn
-            ? "暂无记录，连接 sing-box 节点后等几秒"
+            ? "暂无记录，连接节点后等几秒"
             : "捕获未开启，打开上面开关后开始记录")
             .font(.caption).foregroundColor(.secondary)
         }

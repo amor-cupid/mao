@@ -203,7 +203,7 @@ struct DNSSettingsView: View {
           TextField("CN", text: $ffCode)
             .multilineTextAlignment(.trailing).autocapitalization(.none)
         }
-        Text("sing-box 不能像 mihomo 双路竞速比 IP，geoip/ipcidr 用 CN 分流近似：CN 域名走 nameserver，其余走 fallback；domain 列表直达 fallback。")
+        Text("Mihomo 原生处理 fallback-filter 双路竞速；domain 列表直达 fallback。")
           .font(.caption).foregroundColor(.secondary)
       } header: { MaoSectionHeader("fallback-filter") }
       StringListEditor(title: "fallback-filter ipcidr",

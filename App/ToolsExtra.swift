@@ -56,7 +56,7 @@ struct RealtimeStatsView: View {
       } header: { MaoSectionHeader("当前") }
       Section {
         if samples.count < 2 {
-          Text("连接 sing-box 节点后开始采样")
+          Text("连接节点后开始采样")
             .font(.caption).foregroundColor(.secondary)
         } else {
           Chart {
@@ -144,7 +144,7 @@ struct TrafficStatsView: View {
       }
       Section {
         if rows.isEmpty {
-          Text("暂无数据。连接 sing-box 节点并打开首页停留几秒开始记录，数据保存在本机约 70 天。")
+          Text("暂无数据。连接节点并打开首页停留几秒开始记录，数据保存在本机约 70 天。")
             .font(.caption).foregroundColor(.secondary)
         }
         ForEach(rows.prefix(100), id: \.name) { row in
@@ -885,7 +885,7 @@ struct PiPView: View {
         if !message.isEmpty {
           Text(message).font(.caption).foregroundColor(.secondary)
         }
-        Text("浮窗每秒刷新速度和连接数，切到其他 App 也在。连接 sing-box 节点时数据才有值。")
+        Text("浮窗每秒刷新速度和连接数，切到其他 App 也在。连接节点时数据才有值。")
           .font(.caption).foregroundColor(.secondary)
       }
     }
