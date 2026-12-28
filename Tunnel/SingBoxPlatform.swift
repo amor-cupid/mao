@@ -10,11 +10,10 @@ import os
 /// this MVP does not use: notifications, Wi-Fi state, connection owner,
 /// shell, bridge, auto-redirect, neighbor monitor).
 ///
-/// TODO(ci-spike): the exact protocol surface depends on the pinned
-/// sing-box version (go.mod: v1.12.7). First macOS CI run will surface
-/// missing/extra requirements as compile errors; fix against the
-/// generated Core.xcframework headers, not from memory. openTun below
-/// follows the 1.12 TunOptions accessor names as documented upstream.
+/// The Core* protocols/structs are the mirror types in core/singbox.go
+/// (libbox v1.12.7 surface), verified against gobind -lang=objc output
+/// (Core.objc.h) on 2026-12-28. If the pinned sing-box version moves,
+/// re-verify against the generated header, not from memory.
 final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   CoreCommandServerHandlerProtocol
 {
@@ -73,7 +72,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     monitor.pathUpdateHandler = { [weak self] path in
       guard let listener = self?.listener else { return }
       // TODO(ci-spike): report interface name/index/flags via
-      // listener.updateDefaultInterface(_:_:_:_:) per generated header.
+      // listener.updateDefaultInterface(_:interfaceIndex:isExpensive:isConstrained:).
       _ = path
       _ = listener
     }
@@ -86,7 +85,7 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     self.listener = nil
   }
 
-  func getInterfaces() throws -> CoreNetworkInterfaceIteratorProtocol {
+  func getInterfaces() throws -> CoreNetworkInterfaceIteratorProtocol? {
     throw NSError(domain: "maovpn", code: 4,
                   userInfo: [NSLocalizedDescriptionKey: "getInterfaces not implemented (MVP)"])
   }
@@ -99,9 +98,9 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
   // features this MVP does not use, answered with empty/no-op values.
   func localDNSTransport() -> CoreLocalDNSTransportProtocol? { nil }
   func useProcFS() -> Bool { false }
-  func findConnectionOwner(_ ipProtocol: Int32, _ sourceAddress: String?,
-                           _ sourcePort: Int32, _ destinationAddress: String?,
-                           _ destinationPort: Int32) throws -> Int32 { -1 }
+  func findConnectionOwner(_ ipProtocol: Int32, sourceAddress: String?,
+                           sourcePort: Int32, destinationAddress: String?,
+                           destinationPort: Int32) throws -> Int32 { -1 }
   func packageNameByUid(_ uid: Int32) throws -> String { "" }
   func uidByPackageName(_ packageName: String?) throws -> Int32 { -1 }
   func readWIFIState() -> CoreWIFIState? { nil }
