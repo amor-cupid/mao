@@ -1,0 +1,74 @@
+# Codemagic equivalent of .github/workflows/build-ipa.yml (ipa job).
+# Same macOS toolchain, same commands, same unsigned IPA output:
+# gomobile binds the single Go core (yamabiko + sing-box libbox, one
+# runtime) into Core.xcframework, XcodeGen + xcodebuild compile app +
+# packet tunnel extension without signing, pack.sh puts TrollStore
+# entitlements in with ldid. No code signing, no Apple ID needed.
+# Manual trigger only (no triggering: section) so pushes do not burn
+# the free macOS minutes; start it from the Codemagic UI.
+
+workflows:
+  maovpn-unsigned-ipa:
+    name: mao unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        GO_VERSION: "1.27.5"
+    scripts:
+      - name: Install Go
+        script: |
+          set -eu
+          curl -fsSL "https://go.dev/dl/go${GO_VERSION}.darwin-arm64.tar.gz" -o /tmp/go.tar.gz
+          mkdir -p "$HOME/go-sdk"
+          tar -C "$HOME/go-sdk" -xzf /tmp/go.tar.gz
+          export PATH="$HOME/go-sdk/go/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH"
+          go version
+          xcodebuild -version
+      - name: Core tests (link parser + config generation)
+        script: |
+          set -eu
+          export PATH="$HOME/go-sdk/go/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH"
+          go get github.com/AFK-in-RL/yamabiko@v0.0.0-20261227140037-fff674cf77cf
+          GOFLAGS=-mod=mod go vet ./core/
+          GOFLAGS=-mod=mod go test ./core/ -v
+          GOFLAGS=-mod=mod GOOS=ios GOARCH=arm64 CGO_ENABLED=0 go build ./core/
+      - name: Bind Go core (yamabiko + sing-box libbox, one runtime)
+        script: |
+          set -eu
+          export PATH="$HOME/go-sdk/go/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH"
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          go get golang.org/x/mobile/bind@latest
+          # Pinned sing-box (AnyTLS since 1.12.0); not in go.mod so local
+          # builds never resolve its graph. See core/singbox.go.
+          go get github.com/sagernet/sing-box@v1.12.7
+          "$(go env GOPATH)/bin/gomobile" init
+          # Trimmed sing-box: with_quic=hysteria2, with_utls=Reality,
+          # with_gvisor=tun stack for libbox. AnyTLS needs no tag (>=1.12).
+          "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=16.0 \
+            -tags "withsingbox with_quic with_utls with_gvisor" \
+            -o Core.xcframework ./core
+          du -sh Core.xcframework
+          git checkout -- go.mod
+          rm -f go.sum
+      - name: Build app + extension, unsigned, pack IPA
+        script: |
+          set -eu
+          export PATH="$HOME/go-sdk/go/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH"
+          brew install xcodegen ldid
+          mkdir -p Frameworks
+          cp -R Core.xcframework Frameworks/
+          xcodegen generate
+          xcodebuild -project MaoVPN.xcodeproj -scheme MaoVPN \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" build
+          sh pack.sh build/Build/Products/Release-iphoneos/MaoVPN.app \
+            maovpn-unsigned.ipa
+          ls -la maovpn-unsigned.ipa
+    artifacts:
+      - maovpn-unsigned.ipa
+      - /tmp/xcodebuild_logs/*.log
