@@ -298,31 +298,39 @@ final class TunnelModel: ObservableObject {
     return URL(string: "http://127.0.0.1:9090/\(encoded)")
   }
 
-  /// Latency test one outbound through the clash API (needs the
-  /// sing-box engine connected; tsubasa mode has no such API).
+  /// Latency test one outbound. Runs inside the extension via a
+  /// provider message: the clash API listens on the extension's
+  /// 127.0.0.1:9090, and asking it from the app while the tsubasa
+  /// engine was running marked every node timeout. When sing-box
+  /// is not the connected engine, say so instead of faking timeouts.
   func testDelay(tag: String) {
-    guard connected else {
-      error = "先连接 sing-box 节点再测速"
+    guard connected, selected?.isSingBox == true else {
+      error = "先选 Hy2/AnyTLS/Reality 节点并连接，再测速（tsubasa 模式没有测速）"
       return
     }
     guard !testingTags.contains(tag),
-      var components = clashURL("/proxies/\(tag)/delay").flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) })
+      let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "delay", tag: tag))
     else { return }
-    components.queryItems = [
-      URLQueryItem(name: "url", value: "https://www.gstatic.com/generate_204"),
-      URLQueryItem(name: "timeout", value: "5000"),
-    ]
-    guard let url = components.url else { return }
     testingTags.insert(tag)
-    Task {
-      defer { testingTags.remove(tag) }
-      if let (data, _) = try? await URLSession.shared.data(from: url),
-        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-        let delay = (doc["delay"] as? NSNumber)?.intValue
-      {
-        delays[tag] = delay
-      } else {
-        delays[tag] = -1
+    try? session.sendProviderMessage(data) { [weak self] reply in
+      Task { @MainActor in
+        guard let self else { return }
+        self.testingTags.remove(tag)
+        if let reply, let text = String(data: reply, encoding: .utf8),
+          text.hasPrefix("engine:")
+        {
+          self.error = "当前是 tsubasa 模式，先切 Hy2/AnyTLS/Reality 节点连接再测速"
+          return
+        }
+        if let reply,
+          let doc = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any],
+          let delay = (doc["delay"] as? NSNumber)?.intValue
+        {
+          self.delays[tag] = delay
+        } else {
+          self.delays[tag] = -1
+        }
       }
     }
   }

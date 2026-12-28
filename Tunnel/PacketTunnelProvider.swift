@@ -78,9 +78,36 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       switch request.op {
       case "logs": completionHandler?((self.logLines.joined(separator: "\n") + "\n" + CoreLogs()).data(using: .utf8))
       case "engine": completionHandler?(self.engine.data(using: .utf8))
+      case "delay": self.delayTest(tag: request.tag ?? "", completionHandler: completionHandler)
       default: completionHandler?(nil)
       }
     }
+  }
+
+  /// Delay-test one outbound via the clash API from inside the
+  /// extension, where 127.0.0.1:9090 actually listens. The app
+  /// process asking the same address directly got connection
+  /// failures (all nodes showed timeout) whenever the sing-box
+  /// engine was not the one running, and loopback reachability
+  /// app->extension is not guaranteed either.
+  private func delayTest(tag: String, completionHandler: ((Data?) -> Void)?) {
+    guard engine == "singbox" else {
+      completionHandler?("engine:\(engine)".data(using: .utf8))
+      return
+    }
+    let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+    let encoded = tag.addingPercentEncoding(withAllowedCharacters: allowed) ?? tag
+    var components = URLComponents(string: "http://127.0.0.1:9090/proxies/\(encoded)/delay")
+    components?.queryItems = [
+      URLQueryItem(name: "url", value: "https://www.gstatic.com/generate_204"),
+      URLQueryItem(name: "timeout", value: "5000"),
+    ]
+    guard let url = components?.url else { completionHandler?(nil); return }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 8
+    URLSession.shared.dataTask(with: request) { data, _, _ in
+      completionHandler?(data)
+    }.resume()
   }
 
   // MARK: tsubasa engine

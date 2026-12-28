@@ -119,7 +119,7 @@ private struct HomeView: View {
           .font(.system(size: 30, weight: .bold))
           .foregroundColor(model.connected ? .green : .primary)
         if let node = model.selected {
-          Text("\(node.name) · \(node.protocolName) · \(node.server):\(node.port)")
+          Text("\(node.name) · \(node.protocolName) · \(node.server):\(String(node.port))")
             .font(.subheadline).foregroundColor(.secondary)
         } else {
           Text("先到「策略组」页添加节点")
@@ -432,7 +432,7 @@ private struct GroupsView: View {
         .foregroundColor(.accentColor)
       VStack(alignment: .leading) {
         Text(node.name).foregroundColor(.primary)
-        Text("\(node.protocolName) · \(node.server):\(node.port)")
+        Text("\(node.protocolName) · \(node.server):\(String(node.port))")
           .font(.caption).foregroundColor(.secondary)
       }
       Spacer()
@@ -519,7 +519,7 @@ private struct GroupDetailView: View {
     if member == "block" { return "拦截" }
     if let idx = model.profileNodeTags.firstIndex(of: member) {
       let node = model.profileNodes[idx]
-      return "\(node.protocolName) · \(node.server):\(node.port)"
+      return "\(node.protocolName) · \(node.server):\(String(node.port))"
     }
     if (model.profile?.groups ?? []).contains(where: { $0.tag == member }) {
       return "策略组"

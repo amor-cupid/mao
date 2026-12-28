@@ -19,4 +19,5 @@ enum Shared {
 
 struct TunnelRequest: Codable {
   var op: String
+  var tag: String?
 }
