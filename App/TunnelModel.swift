@@ -90,6 +90,44 @@ final class TunnelModel: ObservableObject {
   }
   var mode: String { profile?.mode ?? "rule" }
 
+  /// Starter document used before any sing-box node exists. The
+  /// mode picker and DNS toggles edit the profile, so it must never
+  /// be empty: with only tsubasa nodes the old code left profileText
+  /// blank, every mutation silently no-opped, and the controls
+  /// snapped back (真机反馈 2026-12-28). BuildProfile still rejects
+  /// it at start time ("profile has no nodes"), which is correct.
+  private static let starterProfile = """
+    {
+      "dns" : {
+        "cn_direct" : true,
+        "fake_ip" : true,
+        "local" : "223.5.5.5",
+        "remote" : "1.1.1.1"
+      },
+      "final" : "direct",
+      "groups" : [
+        {
+          "default" : "direct",
+          "outbounds" : ["direct"],
+          "tag" : "Proxy",
+          "type" : "selector"
+        }
+      ],
+      "mode" : "rule",
+      "name" : "mao",
+      "nodes" : [],
+      "rules" : []
+    }
+    """
+
+  /// Guarantee profileText holds a parseable document, preserving
+  /// the user's mode/DNS choices when falling back to the starter.
+  private func ensureProfile() {
+    if profile != nil { return }
+    profileText = Self.starterProfile
+    UserDefaults.standard.set(profileText, forKey: profileKey)
+  }
+
   func load() async {
     if let data = UserDefaults.standard.data(forKey: storeKey),
       let saved = try? JSONDecoder().decode([NodeItem].self, from: data)
@@ -99,7 +137,11 @@ final class TunnelModel: ObservableObject {
     }
     profileText = UserDefaults.standard.string(forKey: profileKey) ?? ""
     subscriptionURL = UserDefaults.standard.string(forKey: subscriptionKey) ?? ""
-    if profileText.isEmpty { regenerateProfile() }
+    ensureProfile()
+    // Upgrade path: sing-box nodes saved but profile never built.
+    if (profile?.nodes ?? []).isEmpty, nodes.contains(where: \.isSingBox) {
+      regenerateProfile()
+    }
     let all = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
     manager = all.first {
       ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier
@@ -125,18 +167,25 @@ final class TunnelModel: ObservableObject {
     guard let data = json.data(using: .utf8),
       let parsed = try? JSONDecoder().decode([NodeItem].self, from: data)
     else { error = "链接解析失败"; return }
-    for node in parsed where !nodes.contains(node) { nodes.append(node) }
+    var singBoxChanged = false
+    for node in parsed where !nodes.contains(node) {
+      nodes.append(node)
+      if node.isSingBox { singBoxChanged = true }
+    }
     if selected == nil { selected = nodes.first }
     persist()
-    regenerateProfile()
+    // Only rebuild for sing-box changes, so adding a tsubasa node
+    // does not clobber an imported/hand-edited profile.
+    if singBoxChanged { regenerateProfile() }
     error = nil
   }
 
   func delete(at offsets: IndexSet) {
+    let singBoxChanged = offsets.contains { nodes[$0].isSingBox }
     nodes.remove(atOffsets: offsets)
     if let selected, !nodes.contains(selected) { self.selected = nodes.first }
     persist()
-    regenerateProfile()
+    if singBoxChanged { regenerateProfile() }
   }
 
   func select(_ node: NodeItem) {
@@ -148,14 +197,36 @@ final class TunnelModel: ObservableObject {
   /// called when nodes change or the user taps reset, so hand edits
   /// survive until then.
   func regenerateProfile() {
+    let old = profile
     let links = nodes.filter(\.isSingBox).map(\.raw).joined(separator: "\n")
-    guard !links.isEmpty else { return }
-    var err: NSError?
-    let text = CoreDefaultProfile(links, &err)
-    if err == nil, !text.isEmpty {
-      profileText = text
-      UserDefaults.standard.set(text, forKey: profileKey)
+    var text = Self.starterProfile
+    if !links.isEmpty {
+      var err: NSError?
+      let made = CoreDefaultProfile(links, &err)
+      if err == nil, !made.isEmpty { text = made }
     }
+    // Keep the user's mode/DNS choices across rebuilds; resetting
+    // them on every node change looks like the controls don't stick.
+    if let old,
+      let data = text.data(using: .utf8),
+      var doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    {
+      if let mode = old.mode { doc["mode"] = mode }
+      if let dns = old.dns {
+        var dnsDoc = doc["dns"] as? [String: Any] ?? [:]
+        if let v = dns.fake_ip { dnsDoc["fake_ip"] = v }
+        if let v = dns.cn_direct { dnsDoc["cn_direct"] = v }
+        if let v = dns.remote { dnsDoc["remote"] = v }
+        if let v = dns.local { dnsDoc["local"] = v }
+        doc["dns"] = dnsDoc
+      }
+      if let out = try? JSONSerialization.data(
+        withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]),
+        let merged = String(data: out, encoding: .utf8)
+      { text = merged }
+    }
+    profileText = text
+    UserDefaults.standard.set(text, forKey: profileKey)
   }
 
   func saveProfile(_ text: String) -> Bool {
@@ -185,13 +256,22 @@ final class TunnelModel: ObservableObject {
   }
 
   private func mutateProfile(_ change: (inout [String: Any]) -> Void) {
+    ensureProfile()
     guard let data = profileText.data(using: .utf8),
       var doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     else { return }
     change(&doc)
-    if let out = try? JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]),
+    guard let out = try? JSONSerialization.data(
+        withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]),
       let text = String(data: out, encoding: .utf8)
-    { _ = saveProfile(text) }
+    else { return }
+    // Persist directly, without the BuildProfile gate saveProfile
+    // uses: mode/DNS choices must stick even before any sing-box
+    // node exists (the starter profile does not compile yet).
+    // Compile validation still runs on config save and on start.
+    profileText = text
+    UserDefaults.standard.set(text, forKey: profileKey)
+    error = nil
   }
 
   func fetchLogs() {
@@ -270,7 +350,8 @@ final class TunnelModel: ObservableObject {
     var keys = ""
     if selected.isSingBox {
       // Clash-style profile path: groups + rules + DNS.
-      if profileText.isEmpty { regenerateProfile() }
+      ensureProfile()
+      if (profile?.nodes ?? []).isEmpty { regenerateProfile() }
       var err: NSError?
       let json = CoreBuildProfile(profileText, &err)
       if let err { error = err.localizedDescription; return }

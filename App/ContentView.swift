@@ -281,6 +281,7 @@ private struct RulesView: View {
 private struct ConfigView: View {
   @ObservedObject var model: TunnelModel
   @State private var draft = ""
+  @State private var lastSynced = ""
   @State private var importing = false
   @State private var message: String?
   var body: some View {
@@ -297,7 +298,12 @@ private struct ConfigView: View {
         }
         HStack {
           Button("保存并校验") {
-            message = model.saveProfile(draft) ? "已保存，重连生效" : nil
+            if model.saveProfile(draft) {
+              lastSynced = draft
+              message = "已保存，重连生效"
+            } else {
+              message = nil
+            }
           }
           .buttonStyle(.borderedProminent)
           Button("导入") { importing = true }
@@ -307,6 +313,7 @@ private struct ConfigView: View {
           Button("重置默认") {
             model.regenerateProfile()
             draft = model.profileText
+            lastSynced = draft
             message = "已按当前节点重置"
           }
           .buttonStyle(.bordered)
@@ -316,7 +323,21 @@ private struct ConfigView: View {
       }
       .padding()
       .navigationTitle("配置")
-      .onAppear { if draft.isEmpty { draft = model.profileText } }
+      .onAppear {
+        // Refresh unless the user has unsaved edits, so mode/DNS
+        // changes made on other tabs show up here instead of a
+        // stale (or blank) draft overwriting them on save.
+        if draft.isEmpty || draft == lastSynced {
+          draft = model.profileText
+          lastSynced = draft
+        }
+      }
+      .onChange(of: model.profileText) { text in
+        if draft == lastSynced {
+          draft = text
+          lastSynced = text
+        }
+      }
       .fileImporter(isPresented: $importing,
                     allowedContentTypes: [.json, .plainText]) { result in
         if case .success(let url) = result,

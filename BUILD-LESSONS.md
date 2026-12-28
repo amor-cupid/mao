@@ -40,3 +40,4 @@
 - openTun fd 桥：libbox 给的地址/路由/排除路由/DNS/MTU 应用到系统隧道，再把 packetFlow 的 socket fd 交回 libbox gVisor 栈，参考 sing-box-for-apple。
 - 配置生成与密钥派生在 App 进程；sing-box 配置用真 sing-box 二进制 check 验证后再交付。
 - 编译能过不等于真机能用：三协议连通、分流效果、扩展内存都要用户真机测，不要提前声称可用。
+- UI 开关点了没反应（2026-12-28 真机）：只有 tsubasa 节点时 profileText 为空（regenerateProfile 无 sing-box 节点直接 return），模式 Picker 和 Fake-IP/CN 直连 Toggle 的 mutateProfile 解析空串失败静默 no-op，控件弹回；配置页也一片空白。修法：profile 永远有 starter 底稿（ensureProfile），mutate 直接持久化不走 BuildProfile 编译校验（底稿无节点编译不过，校验留给保存/启动），regenerate 保留 mode/DNS 且只在 sing-box 节点变化时重建。教训：控件绑定的状态文档不能是空的，写入失败不能静默。
