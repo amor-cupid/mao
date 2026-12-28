@@ -105,6 +105,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     case "tsubasa":
       startTsubasa(config: config, keys: conf[Shared.keysKey] as? String,
                    completionHandler: completionHandler)
+    case "mihomo":
+      tsubasaKeys = Self.decodeMap(conf[Shared.tsubasaKeysKey] as? String)
+      startMihomo(yaml: config, completionHandler: completionHandler)
     case "singbox":
       tsubasaConfigs = Self.decodeMap(conf[Shared.tsubasaKey] as? String)
       tsubasaKeys = Self.decodeMap(conf[Shared.tsubasaKeysKey] as? String)
@@ -132,6 +135,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     DispatchQueue.global(qos: .userInitiated).async {
       switch self.engine {
       case "tsubasa": CoreStopTsubasa()
+      case "mihomo": CoreStopMihomo()
       case "singbox": CoreStopMitM(); CoreStopTsubasaProxy(); CoreStopSingBox()
       default: break
       }
@@ -146,7 +150,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     DispatchQueue.global(qos: .userInitiated).async {
       switch request.op {
-      case "logs": completionHandler?((self.logLines.joined(separator: "\n") + "\n" + CoreLogs()).data(using: .utf8))
+      case "logs": completionHandler?((self.logLines.joined(separator: "\n") + "\n" + CoreLogs() + CoreMihomoLogs()).data(using: .utf8))
       case "engine": completionHandler?(self.engine.data(using: .utf8))
       case "delay": self.delayTest(tag: request.tag ?? "", testURL: request.url, completionHandler: completionHandler)
       case "closeConnections": self.closeConnections(completionHandler: completionHandler)
@@ -186,7 +190,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   /// The app asking 127.0.0.1:9090 itself is unreliable (its
   /// traffic enters the tunnel), same lesson as delay/select.
   private func listConnections(completionHandler: ((Data?) -> Void)?) {
-    guard engine == "singbox",
+    guard engine == "singbox" || engine == "mihomo",
       let url = URL(string: "http://127.0.0.1:9090/connections")
     else { completionHandler?(nil); return }
     var request = URLRequest(url: url)
@@ -207,7 +211,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
     let encoded = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
-    guard engine == "singbox",
+    guard engine == "singbox" || engine == "mihomo",
       let url = URL(string: "http://127.0.0.1:9090/proxies/\(encoded)")
     else { completionHandler?(nil); return }
     var request = URLRequest(url: url)
@@ -228,7 +232,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   /// the tool-page log so "connected but no traffic" shows where
   /// it breaks (wrong selection vs outbound dial failure).
   private func selfCheck(completionHandler: ((Data?) -> Void)? = nil) {
-    guard engine == "singbox",
+    guard engine == "singbox" || engine == "mihomo",
       let url = URL(string: "http://127.0.0.1:9090/proxies")
     else { completionHandler?(nil); return }
     var request = URLRequest(url: url)
@@ -304,7 +308,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       }
       return
     }
-    guard engine == "singbox" else {
+    guard engine == "singbox" || engine == "mihomo" else {
       completionHandler?("engine:\(engine)".data(using: .utf8))
       return
     }
@@ -438,6 +442,112 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return nil
     }
     return NEIPv4Route(destinationAddress: String(parts[0]), subnetMask: mask(prefix))
+  }
+
+  // MARK: mihomo engine
+
+  /// Mihomo kernel, YAML native: NE settings own routing
+  /// (198.18.0.1/30, DNS 198.18.0.2 hijacked by mihomo), the
+  /// packetFlow fd goes into tun.file-descriptor, and
+  /// type: tsubasa nodes are native outbounds in the kernel.
+  private func startMihomo(yaml: String,
+                           completionHandler: @escaping (Error?) -> Void) {
+    if !tsubasaKeys.isEmpty,
+      let data = try? JSONEncoder().encode(tsubasaKeys),
+      let json = String(data: data, encoding: .utf8)
+    {
+      var keyError: NSError?
+      if !CoreSetTsubasaKeys(json, &keyError) {
+        appendLog("tsubasa keys rejected: \(keyError?.localizedDescription ?? "?")")
+      }
+    }
+    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.18.0.1")
+    let v4 = NEIPv4Settings(addresses: ["198.18.0.1"],
+                            subnetMasks: ["255.255.255.252"])
+    v4.includedRoutes = [NEIPv4Route.default()]
+    settings.ipv4Settings = v4
+    let dns = NEDNSSettings(servers: ["198.18.0.2"])
+    dns.matchDomains = [""]
+    settings.dnsSettings = dns
+    settings.mtu = NSNumber(value: 1500)
+    setTunnelNetworkSettings(settings) { [weak self] error in
+      guard let self else { return }
+      if let error {
+        completionHandler(self.problem("mihomo settings: \(error.localizedDescription)"))
+        return
+      }
+      let fd = self.tunnelFileDescriptor()
+      guard fd >= 0 else {
+        completionHandler(self.problem("mihomo: packet flow has no socket fd"))
+        return
+      }
+      self.appendLog("mihomo tun fd \(fd), memory available \(os_proc_available_memory() >> 20) MB")
+      DispatchQueue.global(qos: .userInitiated).async {
+        var prepError: NSError?
+        let prepared = CorePrepareMihomo(yaml, Int(fd), &prepError)
+        if let prepError {
+          completionHandler(self.problem("mihomo prepare: \(prepError.localizedDescription)"))
+          return
+        }
+        var runtimeYAML = yaml
+        if let data = prepared.data(using: .utf8),
+          let made = try? JSONDecoder().decode([String: String].self, from: data),
+          let y = made["yaml"]
+        {
+          runtimeYAML = y
+        }
+        var startError: NSError?
+        if CoreStartMihomo(runtimeYAML, self.stateDirectory(), &startError) {
+          self.appendLog("mihomo started, memory available \(os_proc_available_memory() >> 20) MB")
+          self.flushLog()
+          self.startMemoryWatch()
+          DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+            self.selfCheck()
+          }
+          if let file = Shared.lastErrorFile {
+            try? FileManager.default.removeItem(at: file)
+          }
+          completionHandler(nil)
+        } else {
+          completionHandler(self.problem(
+            "mihomo start failed: \(startError?.localizedDescription ?? "?")"))
+        }
+      }
+    }
+  }
+
+  /// utun fd behind packetFlow: KVC NSNumber first, then the
+  /// fd scan (same two layers as SingBoxPlatform.openTun).
+  private func tunnelFileDescriptor() -> Int32 {
+    if let num = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? NSNumber,
+      num.int32Value >= 0
+    {
+      return num.int32Value
+    }
+    appendLog("mihomo tun fd: KVC empty, scanning fds")
+    var info = MihomoCtlInfo()
+    "com.apple.net.utun_control".withCString { src in
+      withUnsafeMutablePointer(to: &info.ctl_name) { dst in
+        dst.withMemoryRebound(to: CChar.self, capacity: 96) {
+          _ = strncpy($0, src, 96)
+        }
+      }
+    }
+    for fd in Int32(0)...Int32(1024) {
+      var addr = MihomoSockaddrCtl()
+      var len = socklen_t(MemoryLayout<MihomoSockaddrCtl>.size)
+      let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          getpeername(fd, $0, &len)
+        }
+      }
+      guard rc == 0, addr.sc_family == 32, addr.ss_sysaddr == 2 else { continue }
+      if info.ctl_id == 0 {
+        _ = ioctl(fd, UInt(0xc0644e03), &info)
+      }
+      if info.ctl_id != 0, addr.sc_id == info.ctl_id { return fd }
+    }
+    return -1
   }
 
   // MARK: sing-box engine
@@ -613,4 +723,37 @@ private final class Adapter: NSObject, CorePacketFlowProtocol {
     let family = (copy[copy.startIndex] >> 4) == 6 ? AF_INET6 : AF_INET
     flow.writePackets([copy], withProtocols: [NSNumber(value: family)])
   }
+}
+
+/// ctl_info / sockaddr_ctl layouts (Darwin sys/kern_control.h,
+/// not imported into Swift; same definitions as SingBoxPlatform).
+private struct MihomoCtlInfo {
+  var ctl_id: UInt32 = 0
+  var ctl_name: (CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
+                 CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar)
+    = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+private struct MihomoSockaddrCtl {
+  var sc_len: UInt8 = 0
+  var sc_family: UInt8 = 0
+  var ss_sysaddr: UInt16 = 0
+  var sc_id: UInt32 = 0
+  var sc_unit: UInt32 = 0
+  var sc_reserved: (UInt32, UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0, 0)
 }

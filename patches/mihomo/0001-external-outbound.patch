@@ -1,0 +1,55 @@
+diff --git a/adapter/parser.go b/adapter/parser.go
+index 56febe2..87df22a 100644
+--- a/adapter/parser.go
++++ b/adapter/parser.go
+@@ -8,6 +8,18 @@ import (
+ 	C "github.com/metacubex/mihomo/constant"
+ )
+ 
++// ExternalOutboundFactory builds an outbound for a proxy type
++// upstream does not know. mao registers "tsubasa" here so YAML
++// nodes of that type behave like any built-in protocol.
++type ExternalOutboundFactory func(mapping map[string]any) (outbound.ProxyAdapter, error)
++
++var externalOutboundFactories = map[string]ExternalOutboundFactory{}
++
++// RegisterExternalOutbound adds a factory for a custom proxy type.
++func RegisterExternalOutbound(proxyType string, factory ExternalOutboundFactory) {
++	externalOutboundFactories[proxyType] = factory
++}
++
+ func ParseProxy(mapping map[string]any) (C.Proxy, error) {
+ 	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
+ 	proxyType, existType := mapping["type"].(string)
+@@ -153,6 +165,10 @@ func ParseProxy(mapping map[string]any) (C.Proxy, error) {
+ 		}
+ 		proxy, err = outbound.NewAnyTLS(*anytlsOption)
+ 	default:
++		if factory, ok := externalOutboundFactories[proxyType]; ok {
++			proxy, err = factory(mapping)
++			break
++		}
+ 		return nil, fmt.Errorf("unsupport proxy type: %s", proxyType)
+ 	}
+ 
+diff --git a/constant/adapters.go b/constant/adapters.go
+index ab48c47..636e21e 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -44,6 +44,7 @@ const (
+ 	Ssh
+ 	Mieru
+ 	AnyTLS
++	Tsubasa
+ )
+ 
+ const (
+@@ -233,6 +234,8 @@ func (at AdapterType) String() string {
+ 		return "Mieru"
+ 	case AnyTLS:
+ 		return "AnyTLS"
++	case Tsubasa:
++		return "Tsubasa"
+ 	case Relay:
+ 		return "Relay"
+ 	case Selector:

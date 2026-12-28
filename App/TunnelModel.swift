@@ -2421,7 +2421,42 @@ final class TunnelModel: ObservableObject {
     var tsubasaKeys = "{}"
     var tsubasaInitial = ""
     var mitmRuntime = ""
-    if useSingBoxEngine {
+    if useSingBoxEngine, !yamlText.isEmpty,
+      !FeatureStore.shared.mitmReady,
+      FeatureStore.shared.enabledOverridesJSON == "[]",
+      FeatureStore.shared.activeTempRules.isEmpty
+    {
+      // Mihomo kernel, YAML native: proxies (type: tsubasa
+      // included), groups, providers and rule-providers go to
+      // the kernel untouched. The extension injects tun + fd
+      // via CorePrepareMihomo; here we only derive tsubasa keys
+      // (64 MiB derivation belongs in the app process).
+      var prepError: NSError?
+      let prepared = CorePrepareMihomo(yamlText, 0, &prepError)
+      if let prepError {
+        error = prepError.localizedDescription
+        return
+      }
+      engine = "mihomo"
+      config = yamlText
+      if let data = prepared.data(using: .utf8),
+        let made = try? JSONDecoder().decode([String: String].self, from: data),
+        let tomlJSON = made["tsubasa"],
+        let tomlData = tomlJSON.data(using: .utf8),
+        let map = try? JSONDecoder().decode([String: String].self, from: tomlData),
+        !map.isEmpty
+      {
+        var derived: [String: String] = [:]
+        for (name, toml) in map {
+          var kErr: NSError?
+          let k = CoreDeriveKeys(toml, &kErr)
+          if kErr == nil { derived[name] = k }
+        }
+        if let kd = try? JSONEncoder().encode(derived),
+          let ks = String(data: kd, encoding: .utf8)
+        { tsubasaKeys = ks }
+      }
+    } else if useSingBoxEngine {
       // Clash-style profile path: groups + rules + DNS. Engine
       // follows explicit choice, not a stale tsubasa selection.
       ensureProfile()

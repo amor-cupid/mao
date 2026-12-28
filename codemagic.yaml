@@ -50,6 +50,15 @@ workflows:
           # Pinned sing-box (AnyTLS since 1.12.0); not in go.mod so local
           # builds never resolve its graph. See core/singbox.go.
           go get github.com/sagernet/sing-box@v1.12.7
+          # Mihomo kernel (pinned) + mao's external-outbound patch:
+          # type: tsubasa becomes a native outbound via a factory
+          # hook in adapter.ParseProxy. Replace points at the
+          # patched clone; go.mod is restored after bind below.
+          rm -rf /tmp/mihomo
+          git clone --depth 1 --branch v1.19.13 https://github.com/MetaCubeX/mihomo.git /tmp/mihomo
+          git -C /tmp/mihomo apply "$PWD/patches/mihomo/0001-external-outbound.patch"
+          go mod edit -replace github.com/metacubex/mihomo=/tmp/mihomo
+          GOFLAGS=-mod=mod go get github.com/metacubex/mihomo@v1.19.13
           # go get only adds the direct requirement; gomobile bind with
           # the withsingbox tags needs the full transitive graph in
           # go.mod/go.sum or it fails with "updates to go.mod needed".
@@ -68,7 +77,7 @@ workflows:
           # links and symbol present with it. Pinning old x/net is not
           # an option (yamabiko/tsubasa require v0.60).
           "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=16.0 \
-            -tags "withsingbox with_quic with_utls with_gvisor with_clash_api http2legacy" \
+            -tags "withsingbox withmihomo with_quic with_utls with_gvisor with_clash_api http2legacy" \
             -o Core.xcframework ./core
           du -sh Core.xcframework
           git checkout -- go.mod
