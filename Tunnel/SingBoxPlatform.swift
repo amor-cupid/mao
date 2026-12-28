@@ -110,12 +110,54 @@ final class SingBoxPlatform: NSObject, CorePlatformInterfaceProtocol,
     sem.wait()
     if let applyError { throw applyError }
 
-    guard let fd = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32,
-          fd >= 0 else {
+    let fd = tunnelFileDescriptor(provider)
+    guard fd >= 0 else {
       throw NSError(domain: "maovpn", code: 3,
                     userInfo: [NSLocalizedDescriptionKey: "packet flow has no socket fd"])
     }
+    onLog?("tun fd \(fd)")
     ret0_?.pointee = fd
+  }
+
+  /// The utun fd behind packetFlow. KVC first (sing-box-for-apple's
+  /// openTun0), read as NSNumber: the value crosses KVC boxed, and a
+  /// direct `as? Int32` cast missed it on device (2026-12-28:
+  /// "packet flow has no socket fd" with settings applied fine).
+  /// Fallback is the same utun scan sing-box-for-apple falls back to
+  /// (getTunnelFileDescriptor): walk open fds, find the one whose
+  /// peer is the com.apple.net.utun_control kernel control.
+  private func tunnelFileDescriptor(_ provider: PacketTunnelProvider) -> Int32 {
+    if let num = provider.packetFlow.value(forKeyPath: "socket.fileDescriptor") as? NSNumber,
+       num.int32Value >= 0 {
+      return num.int32Value
+    }
+    onLog?("tun fd: KVC empty, scanning fds")
+    var info = ctl_info()
+    "com.apple.net.utun_control".withCString { src in
+      withUnsafeMutablePointer(to: &info.ctl_name) { dst in
+        dst.withMemoryRebound(to: CChar.self, capacity: 96) {
+          _ = strncpy($0, src, 96)
+        }
+      }
+    }
+    for fd in Int32(0)...Int32(1024) {
+      var addr = sockaddr_ctl()
+      var len = socklen_t(MemoryLayout<sockaddr_ctl>.size)
+      let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          getpeername(fd, $0, &len)
+        }
+      }
+      // AF_SYSTEM=32, AF_SYS_CONTROL=2 (numeric: the constants are
+      // not reliably imported into Swift).
+      guard rc == 0, addr.sc_family == 32, addr.ss_sysaddr == 2 else { continue }
+      if info.ctl_id == 0 {
+        // CTLIOCGINFO = _IOWR('N', 3, ctl_info)
+        _ = ioctl(fd, UInt(0xc0644e03), &info)
+      }
+      if info.ctl_id != 0, addr.sc_id == info.ctl_id { return fd }
+    }
+    return -1
   }
 
   private func drain(_ it: CoreRoutePrefixIteratorProtocol?) -> [CoreRoutePrefix] {
