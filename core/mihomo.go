@@ -75,14 +75,25 @@ func ensureTsubasaInstance(name, toml string) error {
 	}
 	if TsubasaProxyRunning() {
 		StopTsubasaProxy()
+		// Allow loopback port 18081 to release before re-binding.
+		time.Sleep(150 * time.Millisecond)
 	}
 	if keys := tsubasaKeysByName[name]; keys != "" {
 		if err := PrimeKeys(keys); err != nil {
+			mlog.Warnln("[tsubasa] %s prime keys failed: %v", name, err)
 			return fmt.Errorf("tsubasa %s prime keys: %w", name, err)
 		}
+	} else {
+		mlog.Warnln("[tsubasa] %s has no primed keys", name)
 	}
 	if err := StartTsubasaProxy(toml); err != nil {
 		tsubasaCurrent = ""
+		last := TsubasaLastError()
+		if last != "" {
+			mlog.Warnln("[tsubasa] %s start failed: %v (last=%s)", name, err, last)
+			return fmt.Errorf("tsubasa %s start: %w (last=%s)", name, err, last)
+		}
+		mlog.Warnln("[tsubasa] %s start failed: %v", name, err)
 		return fmt.Errorf("tsubasa %s start: %w", name, err)
 	}
 	tsubasaCurrent = name
@@ -125,11 +136,13 @@ func (t *tsubasaOutbound) socksAddr() string {
 
 func (t *tsubasaOutbound) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	if err := ensureTsubasaInstance(t.name, t.toml); err != nil {
+		mlog.Warnln("[tsubasa] %s ensure failed: %v", t.name, err)
 		return nil, err
 	}
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "tcp", t.socksAddr())
 	if err != nil {
+		mlog.Warnln("[tsubasa] %s socks dial %s failed: %v (last=%s)", t.name, t.socksAddr(), err, TsubasaLastError())
 		return nil, err
 	}
 	if deadline, ok := ctx.Deadline(); ok {
@@ -137,6 +150,7 @@ func (t *tsubasaOutbound) DialContext(ctx context.Context, metadata *C.Metadata)
 	}
 	addr := socks5.ParseAddr(metadata.RemoteAddress())
 	if _, err := socks5.ClientHandshake(c, addr, socks5.CmdConnect, nil); err != nil {
+		mlog.Warnln("[tsubasa] %s socks5 handshake %s failed: %v (last=%s)", t.name, metadata.RemoteAddress(), err, TsubasaLastError())
 		c.Close()
 		return nil, err
 	}
@@ -146,17 +160,20 @@ func (t *tsubasaOutbound) DialContext(ctx context.Context, metadata *C.Metadata)
 
 func (t *tsubasaOutbound) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	if err := ensureTsubasaInstance(t.name, t.toml); err != nil {
+		mlog.Warnln("[tsubasa] %s udp ensure failed: %v", t.name, err)
 		return nil, err
 	}
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "tcp", t.socksAddr())
 	if err != nil {
+		mlog.Warnln("[tsubasa] %s udp socks dial %s failed: %v (last=%s)", t.name, t.socksAddr(), err, TsubasaLastError())
 		return nil, err
 	}
 	bind, err := socks5.ClientHandshake(c,
 		socks5.AddrFromStdAddrPort(netip.AddrPortFrom(netip.IPv4Unspecified(), 0)),
 		socks5.CmdUDPAssociate, nil)
 	if err != nil {
+		mlog.Warnln("[tsubasa] %s udp associate handshake failed: %v (last=%s)", t.name, err, TsubasaLastError())
 		c.Close()
 		return nil, err
 	}

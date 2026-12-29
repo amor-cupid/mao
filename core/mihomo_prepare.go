@@ -68,7 +68,7 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 	// Normalize type aliases the kernel does not know
 	// (hy2/shadowsocks/socks/https), degrade snell v1/v2 UDP
 	// off, and drop nodes the pinned kernel cannot parse at
-	// all (snell version outside 1-3, unknown type), removing
+	// all (snell version outside 1-6, unknown type), removing
 	// them from groups, rules and dialer-proxy references.
 	// The user's YAML is untouched; dropped names are reported
 	// back so the app can say which nodes will not work.
@@ -270,7 +270,9 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 	delete(doc, "secret")
 	doc["allow-lan"] = false
 	doc["log-level"] = "warning"
-	doc["geo-auto-update"] = false
+	if _, explicit := doc["geo-auto-update"]; !explicit {
+		doc["geo-auto-update"] = false
+	}
 	profile, _ := doc["profile"].(map[string]any)
 	if profile == nil {
 		profile = map[string]any{}
@@ -419,7 +421,7 @@ func snellSupported(p map[string]any) bool {
 	if v == 0 {
 		return true // kernel default version
 	}
-	if v < 1 || v > 3 {
+	if v < 1 || v > 6 {
 		return false
 	}
 	if v < 3 {
@@ -1005,4 +1007,37 @@ func intFromAny(v any, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+// ApplyMihomoGeoIP configures a custom GeoIP MMDB URL and optional weekly
+// auto-update on the runtime Mihomo YAML without enabling geodata-mode.
+func ApplyMihomoGeoIP(yamlText, customURL string, autoUpdate bool) (string, error) {
+	trimmedURL := strings.TrimSpace(customURL)
+	if trimmedURL == "" && !autoUpdate {
+		return yamlText, nil
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+		return "", fmt.Errorf("yaml: %w", err)
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	if trimmedURL != "" {
+		geox, _ := doc["geox-url"].(map[string]any)
+		if geox == nil {
+			geox = map[string]any{}
+		}
+		geox["mmdb"] = trimmedURL
+		doc["geox-url"] = geox
+	}
+	if autoUpdate {
+		doc["geo-auto-update"] = true
+		doc["geo-update-interval"] = 168
+	}
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
 }

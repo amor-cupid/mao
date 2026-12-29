@@ -50,7 +50,10 @@ rules:
 func TestPrepareMihomoProviderUAAndSnell(t *testing.T) {
 	yamlText := `
 proxies:
-  - {name: sn-1, type: snell, server: 192.0.2.3, port: 443, psk: abc, version: 4, udp: true}
+  - {name: sn-4, type: snell, server: 192.0.2.3, port: 443, psk: abc, version: 4, udp: true}
+  - {name: sn-5, type: snell, server: 192.0.2.4, port: 443, psk: abc, version: 5, udp: true}
+  - {name: sn-6, type: snell, server: 192.0.2.5, port: 443, psk: abc, version: 6, udp: true}
+  - {name: sn-7, type: snell, server: 192.0.2.6, port: 443, psk: abc, version: 7, udp: true}
 proxy-providers:
   Airport1:
     type: http
@@ -58,7 +61,7 @@ proxy-providers:
     path: ./providers/airport1.yaml
     proxy: DIRECT
 proxy-groups:
-  - {name: PROXY, type: select, proxies: [sn-1], use: [Airport1]}
+  - {name: PROXY, type: select, proxies: [sn-4, sn-5, sn-6, sn-7], use: [Airport1]}
 rules:
   - MATCH,PROXY
 `
@@ -71,34 +74,33 @@ rules:
 		t.Fatal(err)
 	}
 	y := made["yaml"]
-	for _, want := range []string{"User-Agent", "clash-verge"} {
+	for _, want := range []string{"User-Agent", "clash-verge", "sn-4", "sn-5", "sn-6"} {
 		if !strings.Contains(y, want) {
 			t.Errorf("prepared yaml missing %q\n%s", want, y)
 		}
 	}
-	// Snell v4 cannot be built by the pinned kernel and used
-	// to fail the whole startup; it is dropped and reported.
-	if strings.Contains(y, "sn-1") {
-		t.Errorf("snell v4 node not dropped:\n%s", y)
+	// Mihomo v1.19.36 supports Snell v1-v6; v7+ is still dropped.
+	if strings.Contains(y, "sn-7") {
+		t.Errorf("snell v7 node not dropped:\n%s", y)
 	}
-	if made["dropped"] != "sn-1" {
-		t.Errorf("dropped = %q, want sn-1", made["dropped"])
+	if made["dropped"] != "sn-7" {
+		t.Errorf("dropped = %q, want sn-7", made["dropped"])
 	}
 }
 
 func TestPrepareMihomoDropsUnsupported(t *testing.T) {
 	yamlText := `
 proxies:
-  - {name: sn4, type: snell, server: 192.0.2.1, port: 443, psk: abc, version: 4, udp: true}
+  - {name: sn7, type: snell, server: 192.0.2.1, port: 443, psk: abc, version: 7, udp: true}
   - {name: sn2, type: snell, server: 192.0.2.2, port: 443, psk: abc, version: 2, udp: true}
   - {name: hy-a, type: hy2, server: 192.0.2.3, port: 443, password: abc}
   - {name: weird, type: nosuchproto, server: 192.0.2.4, port: 443}
-  - {name: chained, type: socks5, server: 192.0.2.5, port: 1080, dialer-proxy: sn4}
+  - {name: chained, type: socks5, server: 192.0.2.5, port: 1080, dialer-proxy: sn7}
 proxy-groups:
-  - {name: PROXY, type: select, proxies: [sn4, sn2, hy-a, weird, chained]}
-  - {name: OnlyBad, type: select, proxies: [sn4]}
+  - {name: PROXY, type: select, proxies: [sn7, sn2, hy-a, weird, chained]}
+  - {name: OnlyBad, type: select, proxies: [sn7]}
 rules:
-  - DOMAIN-SUFFIX,example.com,sn4,no-resolve
+  - DOMAIN-SUFFIX,example.com,sn7,no-resolve
   - MATCH,PROXY
 `
 	out, err := PrepareMihomo(yamlText, 0)
@@ -110,7 +112,7 @@ rules:
 		t.Fatal(err)
 	}
 	y := made["yaml"]
-	for _, gone := range []string{"sn4", "weird", "nosuchproto", "dialer-proxy"} {
+	for _, gone := range []string{"sn7", "weird", "nosuchproto", "dialer-proxy"} {
 		if strings.Contains(y, gone) {
 			t.Errorf("prepared yaml still contains %q:\n%s", gone, y)
 		}
@@ -121,7 +123,7 @@ rules:
 			t.Errorf("prepared yaml missing %q:\n%s", want, y)
 		}
 	}
-	if made["dropped"] != "sn4, weird" {
+	if made["dropped"] != "sn7, weird" {
 		t.Errorf("dropped = %q", made["dropped"])
 	}
 }
