@@ -1850,11 +1850,19 @@ struct ResourcesView: View {
       Section {
         TextField("名称", text: $name)
         TextField("https://…", text: $url).autocapitalization(.none)
-        Button("添加") {
-          guard !url.isEmpty else { return }
-          store.resources.append(ResourceItem(
-            name: name.isEmpty ? (URL(string: url)?.host ?? "资源") : name, url: url))
+        Button("添加并拉取") {
+          let link = url.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard let parsed = URL(string: link),
+            parsed.scheme?.hasPrefix("http") == true else {
+            message = "订阅链接无效，要以 http:// 或 https:// 开头"
+            return
+          }
+          let item = ResourceItem(
+            name: name.isEmpty ? (parsed.host ?? "订阅") : name, url: link)
+          store.resources.append(item)
           store.save(); name = ""; url = ""
+          message = "正在拉取…"
+          Task { message = await model.updateResource(item) }
         }
       } header: { MaoSectionHeader("添加订阅/远程资源") }
       Section {
@@ -1866,21 +1874,21 @@ struct ResourcesView: View {
               Text("更新 \(item.updatedAt) · 节点 \(item.nodeCount) \(item.traffic)")
                 .font(.footnote).foregroundColor(.secondary)
             }
-            Button("更新") { Task { message = await model.updateResource(item) } }
-              .font(.caption).buttonStyle(.bordered)
+            Button("更新") { Task { message = "正在拉取…"; message = await model.updateResource(item) } }
+              .font(.footnote).buttonStyle(.bordered)
           }
         }
         .onDelete { store.resources.remove(atOffsets: $0); store.save() }
-      } header: { MaoSectionHeader("资源") }
+      } header: { MaoSectionHeader("已添加的订阅（左滑删除）") }
       if !message.isEmpty {
-        Section { Text(message).font(.caption) }
+        Section { Text(message).font(.footnote) }
       }
       Section {
         Text("支持节点链接订阅（base64）和 Clash YAML 订阅（自动转换）。规则集 geosite-cn/geoip-cn 内置本地，不依赖下载。")
           .font(.footnote).foregroundColor(.secondary)
       }
     }
-    .navigationTitle("远程资源")
+    .navigationTitle("订阅")
   }
 }
 

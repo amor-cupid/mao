@@ -369,23 +369,41 @@ private struct HomeView: View {
   }
 
   private var subscriptionCard: some View {
-    ModuleCard(icon: "bell.badge.fill", title: "订阅", color: .red,
-               desc: model.subscriptionURL.isEmpty
-                 ? "未配置，到「设置」页填订阅链接远程更新节点"
-                 : "已配置 · \(URL(string: model.subscriptionURL)?.host ?? "订阅")",
-               toggle: nil) {
-      if !model.subscriptionURL.isEmpty {
-        HStack {
-          Text("本次流量 \(formatBytes(model.uploadTotal + model.downloadTotal))")
-          Spacer()
-          Text("节点 \(model.nodes.count + model.profileNodes.count)")
-        }
-        .font(.subheadline).foregroundColor(.secondary)
-        ProgressView(value: min(Double(model.uploadTotal + model.downloadTotal), 1),
-                     total: 1)
-          .tint(.red)
-      }
+    // Whole card is the NavigationLink label (same fix as
+    // exitCard): tapping anywhere opens the subscription
+    // page to add/update/delete links. No hidden EmptyView
+    // link — that has a zero-size hit area in a ScrollView
+    // (真机 2026-12-29: 首页的订阅那里应该也是，点击应该
+    // 可以进去添加链接才对).
+    let resourceCount = store.resources.count
+    let desc: String
+    if resourceCount > 0 {
+      desc = "已添加 \(resourceCount) 个订阅，点这里添加、更新或删除"
+    } else if !model.subscriptionURL.isEmpty {
+      desc = "已配置 · \(URL(string: model.subscriptionURL)?.host ?? "订阅")，点这里添加或更新"
+    } else {
+      desc = "未配置，点这里添加订阅链接远程更新节点"
     }
+    return NavigationLink(destination: ResourcesView(model: model)) {
+      ModuleCard(icon: "bell.badge.fill", title: "订阅", color: .red,
+                 desc: desc,
+                 toggle: nil) {
+        if !model.subscriptionURL.isEmpty || resourceCount > 0 {
+          HStack {
+            Text("本次流量 \(formatBytes(model.uploadTotal + model.downloadTotal))")
+            Spacer()
+            Text("节点 \(model.nodes.count + model.profileNodes.count)")
+            Image(systemName: "chevron.right").font(.subheadline)
+          }
+          .font(.subheadline).foregroundColor(.secondary)
+          ProgressView(value: min(Double(model.uploadTotal + model.downloadTotal), 1),
+                       total: 1)
+            .tint(.red)
+        }
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
   }
 
   // Stash-style proxy card: exit city + ISP up top, tap the
