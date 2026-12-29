@@ -382,7 +382,11 @@ final class TunnelModel: ObservableObject {
   @Published var uploadSpeed: Int64 = 0
   @Published var downloadSpeed: Int64 = 0
   @Published var connectionCount = 0
-  @Published var subscriptionURL = ""
+  @Published var subscriptionURL = "" {
+    didSet {
+      UserDefaults.standard.set(subscriptionURL, forKey: subscriptionKey)
+    }
+  }
   /// Last airport/provider fetch result, shown in the proxy page
   /// so a failed import is visible instead of silent 0 members.
   @Published var providerStatus = ""
@@ -884,6 +888,14 @@ final class TunnelModel: ObservableObject {
     if !removed.isEmpty { regenerateProfile(excluding: removed) }
   }
 
+  func removeManualNode(_ node: NodeItem) {
+    nodes.removeAll { $0.raw == node.raw }
+    if let selected, !nodes.contains(selected) {
+      self.selected = nodes.first
+    }
+    persist(allowEmpty: true)
+    regenerateProfile(excluding: [node.raw])
+  }
   func select(_ node: NodeItem) {
     selected = node
     tsubasaEngine = !node.isSingBox
@@ -1037,6 +1049,9 @@ final class TunnelModel: ObservableObject {
       })
     {
       setGroupDefault(main.tag, member: tag)
+      if connected {
+        selectGroupMember(groupTag: main.tag, member: tag)
+      }
     }
   }
 
@@ -1806,6 +1821,13 @@ final class TunnelModel: ObservableObject {
     mutateProfile { $0["mode"] = mode }
     patchYAML(["mode": mode])
     FeatureStore.shared.recordEvent("出站模式切换为 \(mode)")
+    if connected {
+      stop()
+      Task {
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        await start()
+      }
+    }
   }
   /// Global mode always sends everything through the PROXY
   /// group (用户定: 不再点进去选任意节点). The group's own
@@ -1909,6 +1931,19 @@ final class TunnelModel: ObservableObject {
     }
     if let v = dns["nameserver_policy"] {
       clashDNS["nameserver-policy"] = v
+    } else {
+      clashDNS["nameserver-policy"] = NSNull()
+    }
+    for key in ["default-nameserver", "nameserver", "fallback",
+                "proxy-server-nameserver", "direct-nameserver",
+                "fake-ip-filter"] {
+      if clashDNS[key] == nil { clashDNS[key] = NSNull() }
+    }
+    if let ff = dns["fallback_filter"] as? [String: Any] {
+      var out: [String: Any] = [:]
+      if let v = ff["ipcidr"] { out["ipcidr"] = v }
+      if let v = ff["domain"] { out["domain"] = v }
+      clashDNS["fallback-filter"] = out
     }
     patchYAML(["dns": clashDNS])
   }
@@ -1959,6 +1994,7 @@ final class TunnelModel: ObservableObject {
         doc["hosts"] = hosts
       }
     }
+    patchYAML(["hosts": hosts.mapValues { $0.count == 1 ? $0[0] as Any : $0 as Any }])
   }
 
   // MARK: 规则增删改 (write back to YAML via profile regen)
@@ -1988,6 +2024,24 @@ final class TunnelModel: ObservableObject {
     }
     return rule
   }
+  /// Mirror profile rules into authoritative YAML as Clash rule
+  /// lines + MATCH final. Without this, rule edits only lived
+  /// in internal JSON and Mihomo never saw them (审计 2026-12-29).
+  func syncRulesToYAML() {
+    guard yamlAuthoritative else { return }
+    var lines: [String] = []
+    for rule in profile?.rules ?? [] {
+      let target = rule.outbound == "direct" ? "DIRECT"
+        : (rule.outbound == "block" ? "REJECT" : rule.outbound)
+      for value in rule.value.split(separator: ",") {
+        let v = value.trimmingCharacters(in: .whitespaces)
+        if !v.isEmpty { lines.append("\(rule.kind),\(v),\(target)") }
+      }
+    }
+    let final = profile?.final ?? "PROXY"
+    lines.append("MATCH,\(final == "direct" ? "DIRECT" : final)")
+    patchYAML(["rules": lines])
+  }
   func addRule(kind: String, value: String, outbound: String, atTop: Bool = false) {
     guard let rule = Self.ruleDict(kind: kind, value: value, outbound: outbound)
     else { error = "规则内容为空"; return }
@@ -1996,6 +2050,7 @@ final class TunnelModel: ObservableObject {
       if atTop { rules.insert(rule, at: 0) } else { rules.append(rule) }
       doc["rules"] = rules
     }
+    syncRulesToYAML()
   }
   func updateRule(at index: Int, kind: String, value: String, outbound: String) {
     guard let rule = Self.ruleDict(kind: kind, value: value, outbound: outbound)
@@ -2006,6 +2061,7 @@ final class TunnelModel: ObservableObject {
       rules[index] = rule
       doc["rules"] = rules
     }
+    syncRulesToYAML()
   }
   func deleteRules(at offsets: IndexSet) {
     mutateProfile { doc in
@@ -2013,6 +2069,7 @@ final class TunnelModel: ObservableObject {
       rules.remove(atOffsets: offsets)
       doc["rules"] = rules
     }
+    syncRulesToYAML()
   }
   func moveRules(from source: IndexSet, to destination: Int) {
     mutateProfile { doc in
@@ -2020,6 +2077,7 @@ final class TunnelModel: ObservableObject {
       rules.move(fromOffsets: source, toOffset: destination)
       doc["rules"] = rules
     }
+    syncRulesToYAML()
   }
   /// Outbound choices for rule/group editors.
   var outboundChoices: [String] {
@@ -2120,6 +2178,7 @@ final class TunnelModel: ObservableObject {
       }
       doc["rules"] = rules
     }
+    syncRulesToYAML()
   }
 
   // MARK: 节点增删改 (manual form / QR scan, write back to YAML)
@@ -2182,15 +2241,22 @@ final class TunnelModel: ObservableObject {
         if let ip = query["ip"], !ip.isEmpty { proxy["ip"] = ip }
       }
     }
-    if node.protocolName != "tsubasa" {
-      // Other protocols: keep the share link as url where the
-      // kernel cannot, so fall back to profile regen only when
-      // there is no user YAML; with user YAML the form fields
-      // are written by AddProxyView via addProxyYAML.
-      proxy["url"] = link
-    }
     if node.protocolName == "tsubasa" {
       patchYAML(["addProxy": proxy])
+    } else {
+      // Convert the share link to a real Clash proxy mapping
+      // and write it into YAML; profile-only nodes never
+      // reach Mihomo (审计 2026-12-29).
+      var convError: NSError?
+      let proxyJSON = CoreLinkToProxyJSON(link, &convError)
+      if convError == nil,
+        let data = proxyJSON.data(using: .utf8),
+        let mapping = try? JSONSerialization.jsonObject(with: data)
+          as? [String: Any] {
+        patchYAML(["addProxy": mapping])
+      } else if let convError {
+        error = "节点已存入内部配置，但写 YAML 失败：\(convError.localizedDescription)"
+      }
     }
     selected = profileNodes.first { $0.raw == link } ?? node
     persist()
@@ -2272,9 +2338,19 @@ final class TunnelModel: ObservableObject {
       doc["groups"] = groups
     }
     patchYAML(["groupType": ["group": groupTag, "type": type]])
+    var types = UserDefaults.standard.dictionary(
+      forKey: "groupTypes.v1") as? [String: String] ?? [:]
+    types[groupTag] = type
+    UserDefaults.standard.set(types, forKey: "groupTypes.v1")
     delayStatus = "\(groupTag) 已切换为 \(type)，重连生效"
   }
 
+  func yamlGroupType(_ group: Group) -> String {
+    let types = UserDefaults.standard.dictionary(
+      forKey: "groupTypes.v1") as? [String: String] ?? [:]
+    if let t = types[group.tag] { return t }
+    return group.type == "urltest" ? "url-test" : "select"
+  }
   func mutateProfile(_ change: (inout [String: Any]) -> Void) {
     ensureProfile()
     guard let data = profileText.data(using: .utf8),
@@ -2479,7 +2555,11 @@ final class TunnelModel: ObservableObject {
   }
 
   func deleteProfile(_ entry: ProfileEntry) {
+    let wasCurrent = entry.id == currentProfileID
     profiles.removeAll { $0.id == entry.id }
+    if wasCurrent, let next = profiles.first {
+      switchProfile(next)
+    }
     if profiles.isEmpty {
       UserDefaults.standard.removeObject(forKey: "profiles.v1")
       UserDefaults.standard.removeObject(forKey: "backup.profiles.v1")
@@ -2687,6 +2767,16 @@ final class TunnelModel: ObservableObject {
       }
       doc["groups"] = groups
     }
+    // Also declare it in authoritative YAML so Mihomo itself
+    // pulls the airport (profile-only providers never reach
+    // the kernel).
+    patchYAML(["proxyProviders": [provider: [
+      "type": "http", "url": url, "interval": 3600,
+      "path": "./providers/\(provider).yaml",
+      "health-check": ["enable": true,
+                       "url": "https://www.gstatic.com/generate_204",
+                       "interval": 300],
+    ]]])
     startProviderSchedule()
     // Caller fetches and shows the result count/status.
   }
@@ -2913,6 +3003,7 @@ final class TunnelModel: ObservableObject {
     mutateProfile { doc in
       guard var groups = doc["groups"] as? [[String: Any]] else { return }
       for i in groups.indices {
+        if (groups[i]["type"] as? String) != "selector" { continue }
         let tag = groups[i]["tag"] as? String ?? ""
         var members = groups[i]["outbounds"] as? [String] ?? []
         if groupTags.contains(tag) {

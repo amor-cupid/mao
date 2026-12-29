@@ -1473,3 +1473,26 @@ func noteProcessRule(prof *Profile) {
 	}
 	prof.Skipped = append(prof.Skipped, note)
 }
+
+// LinkToProxyJSON converts one share link to a Clash proxy
+// mapping JSON, so paste/QR-added nodes can be written into
+// the authoritative YAML (profile-only nodes never reach
+// Mihomo).
+func LinkToProxyJSON(link string) (string, error) {
+	prof, _ := json.Marshal(map[string]any{"nodes": []string{link}})
+	yamlText, err := ProfileToClashYAML(string(prof))
+	if err != nil {
+		return "", err
+	}
+	var doc struct {
+		Proxies []map[string]any `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+		return "", err
+	}
+	if len(doc.Proxies) == 0 {
+		return "", fmt.Errorf("link did not produce a proxy")
+	}
+	out, err := json.Marshal(doc.Proxies[0])
+	return string(out), err
+}

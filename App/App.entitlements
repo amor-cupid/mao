@@ -12,5 +12,7 @@
 	<array>
 		<string>group.com.amorcupid.mao</string>
 	</array>
+	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
+	<string>$(TeamIdentifierPrefix)com.amorcupid.mao</string>
 </dict>
 </plist>

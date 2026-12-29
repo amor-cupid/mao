@@ -863,7 +863,14 @@ struct OverridesView: View {
           .contentShape(Rectangle())
           .onTapGesture { editing = module }
         }
-        .onDelete { store.overrides.remove(atOffsets: $0); store.save() }
+        .onDelete { offsets in
+          let shown = store.overrides.filter {
+            search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
+          }
+          let ids = offsets.map { shown[$0].id }
+          store.overrides.removeAll { ids.contains($0.id) }
+          store.save()
+        }
       } header: { MaoSectionHeader("已启用 (\(store.overrides.filter(\.enabled).count)) / 共 \(store.overrides.count)（左滑删除，点行编辑）") }
     }
     .searchable(text: $search, prompt: "搜索模块")

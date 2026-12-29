@@ -124,7 +124,6 @@ struct DNSSettingsView: View {
   var body: some View {
     Form {
       Section {
-        Toggle("启用 DNS", isOn: $enable)
         Picker("增强模式 enhanced-mode", selection: $enhancedMode) {
           Text("Fake-IP").tag("fake-ip")
           Text("Redir-Host").tag("redir-host")
@@ -146,7 +145,7 @@ struct DNSSettingsView: View {
             .multilineTextAlignment(.trailing)
             .autocapitalization(.none)
         }
-        Text("遵守规则时 nameserver 连接走代理出站；proxy-server-nameserver 负责解析节点服务器域名防环路。listen 在 iOS 上由隧道劫持 DNS 代替，写入 YAML 供其他客户端用。")
+        Text("DNS 在隧道内恒启用。遵守规则时 nameserver 连接走代理出站；proxy-server-nameserver 负责解析节点服务器域名防环路。listen 仅写入 YAML 供其他客户端用，iOS 上由隧道劫持 DNS 代替。fake-ip-range 运行时固定 198.18.0.1/16，此处填的值只供导出。")
           .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("基本") }
       Section {
@@ -195,14 +194,7 @@ struct DNSSettingsView: View {
                          valuePlaceholder: "192.168.1.1",
                          pairs: $hosts)
       Section {
-        Toggle("geoip", isOn: $ffGeoIP)
-        HStack {
-          Text("geoip-code")
-          Spacer()
-          TextField("CN", text: $ffCode)
-            .multilineTextAlignment(.trailing).autocapitalization(.none)
-        }
-        Text("Mihomo 原生处理 fallback-filter 双路竞速；domain 列表直达 fallback。")
+        Text("geoip 双路判定因扩展内存固定关闭；ipcidr/domain 列表真生效，domain 直达 fallback。")
           .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("fallback-filter") }
       StringListEditor(title: "fallback-filter ipcidr",
@@ -929,6 +921,11 @@ struct ProxyListView: View {
       }
     }
     .swipeActions(edge: .trailing) {
+      if !inProfile {
+        Button("删除", role: .destructive) {
+          model.removeManualNode(node)
+        }
+      }
       if inProfile {
         Button("删除", role: .destructive) {
           model.deleteProfileNode(tag: tag)
@@ -1778,6 +1775,8 @@ struct ConfigListView: View {
   @ObservedObject var model: TunnelModel
   @State private var message = ""
   @State private var newName = ""
+  @State private var renaming: ProfileEntry?
+  @State private var renameText = ""
   @State private var importURL = ""
   @State private var pasteText = ""
   @State private var importingFile = false
@@ -1818,7 +1817,9 @@ struct ConfigListView: View {
           .contentShape(Rectangle())
           .onTapGesture {
             model.switchProfile(entry)
-            message = "已切换到 \(entry.name)，重连生效"
+            message = model.currentProfileID == entry.id
+              ? "已切换到 \(entry.name)，重连生效"
+              : (model.error ?? "切换失败，配置未通过校验")
           }
           .swipeActions(edge: .trailing) {
             Button("删除", role: .destructive) {
@@ -1826,6 +1827,10 @@ struct ConfigListView: View {
             }
             Button("复制") { model.duplicateProfile(entry) }
               .tint(.blue)
+            Button("重命名") {
+              renaming = entry
+              renameText = entry.name
+            }.tint(.orange)
           }
           .contextMenu {
             Button {
@@ -1899,6 +1904,17 @@ struct ConfigListView: View {
       }
     }
     .navigationTitle("配置文件")
+    .alert("重命名配置", isPresented: Binding(
+      get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+      TextField("名称", text: $renameText)
+      Button("保存") {
+        if let renaming {
+          model.renameProfile(renaming, name: renameText)
+        }
+        renaming = nil
+      }
+      Button("取消", role: .cancel) { renaming = nil }
+    }
     .fileImporter(isPresented: $importingFile,
                   allowedContentTypes: [.json, .plainText, .yaml]) { result in
       if case .success(let url) = result,
@@ -2000,6 +2016,7 @@ struct VisualEditorView: View {
           get: { model.profile?.final ?? "Proxy" },
           set: { value in
             model.mutateProfile { $0["final"] = value }
+            model.syncRulesToYAML()
           }
         )) {
           ForEach(model.outboundChoices, id: \.self) { Text($0).tag($0) }
@@ -2068,7 +2085,7 @@ struct NetworkSettingsView: View {
         Stepper("并发数 \(model.delayConcurrency)", value: Binding(
           get: { model.delayConcurrency },
           set: { model.setDelayConcurrency($0) }
-        ), in: 1...20)
+        ), in: 1...5)
         Button("测试全部节点延迟") { model.testAllDelays() }
           .disabled(!model.connected)
         if !model.connected {

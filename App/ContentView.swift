@@ -1048,11 +1048,17 @@ private struct GroupDetailView: View {
                   model.setGroupType(
                     groupTag: group.tag, type: option.0)
                 } label: {
-                  Label(option.1, systemImage: "checkmark")
+                  if model.yamlGroupType(group) == option.0 {
+                    Label(option.1, systemImage: "checkmark")
+                  } else {
+                    Text(option.1)
+                  }
                 }
               }
             } label: {
-              Text(group.type == "urltest" ? "自动" : "手动")
+              Text(["select": "手动", "url-test": "自动",
+                    "fallback": "故障转移", "load-balance": "负载均衡",
+                    "smart": "Smart"][model.yamlGroupType(group)] ?? "手动")
                 .font(.caption)
             }
             .buttonStyle(.bordered)
@@ -1882,6 +1888,10 @@ private struct SettingsView: View {
             .autocapitalization(.none)
             .font(.footnote)
           Button("更新订阅") { Task { await model.updateSubscription() } }
+          if !model.providerStatus.isEmpty {
+            Text(model.providerStatus)
+              .font(.footnote).foregroundColor(.secondary)
+          }
           Text("规则集 geosite-cn / geoip-cn 内置本地；远程规则集经代理下载更新。")
             .font(.footnote).foregroundColor(.secondary)
         } header: { MaoSectionHeader("资源") }

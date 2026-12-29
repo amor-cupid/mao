@@ -131,3 +131,31 @@ func TestPatchClashYAMLPrependRules(t *testing.T) {
 		t.Errorf("temp rule not at rules head\n%s", patched)
 	}
 }
+
+func TestPatchRulesHostsProviders(t *testing.T) {
+	out, err := PatchClashYAML("mode: rule\nrules:\n  - MATCH,DIRECT\n",
+		`{"rules":["DOMAIN-SUFFIX,example.com,PROXY","MATCH,PROXY"],`+
+			`"hosts":{"router.lan":"192.168.1.1"},`+
+			`"proxyProviders":{"Airport1":{"type":"http","url":"https://example.com/sub","interval":3600}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"DOMAIN-SUFFIX,example.com,PROXY",
+		"router.lan", "192.168.1.1", "Airport1", "proxy-providers"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestLinkToProxyJSON(t *testing.T) {
+	out, err := LinkToProxyJSON(
+		"anytls://secret@203.0.113.7:8443?sni=example.com#node1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `"type":"anytls"`) ||
+		!strings.Contains(out, "203.0.113.7") {
+		t.Fatalf("unexpected proxy JSON: %s", out)
+	}
+}

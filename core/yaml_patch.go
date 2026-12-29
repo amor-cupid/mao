@@ -73,6 +73,32 @@ func PatchClashYAML(yamlText, patchJSON string) (string, error) {
 		}
 		seq.Content = append(head, seq.Content...)
 	}
+	if rules, ok := patch["rules"].([]any); ok {
+		seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+		for _, r := range rules {
+			if str, ok := r.(string); ok && str != "" {
+				seq.Content = append(seq.Content, scalarNode(str))
+			}
+		}
+		setMapValue(root, "rules", seq)
+	}
+	if hosts, ok := patch["hosts"].(map[string]any); ok {
+		if len(hosts) == 0 {
+			removeMapKey(root, "hosts")
+		} else {
+			setMapValue(root, "hosts", anyNode(hosts))
+		}
+	}
+	if providers, ok := patch["proxyProviders"].(map[string]any); ok {
+		node := mapValue(root, "proxy-providers")
+		if node == nil || node.Kind != yaml.MappingNode {
+			node = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			setMapValue(root, "proxy-providers", node)
+		}
+		for name, cfg := range providers {
+			setMapValue(node, name, anyNode(cfg))
+		}
+	}
 	if dns, ok := patch["dns"].(map[string]any); ok {
 		node := mapValue(root, "dns")
 		if node == nil || node.Kind != yaml.MappingNode {
@@ -136,6 +162,12 @@ func PatchClashYAML(yamlText, patchJSON string) (string, error) {
 		}
 		if member != "" {
 			forEachGroup(root, func(group *yaml.Node) {
+				// Only selector groups are edited here; auto
+				// groups (url-test/fallback/region) keep
+				// their members (审计 2026-12-29 误删).
+				if scalarOf(mapValue(group, "type")) != "select" {
+					return
+				}
 				tag := scalarOf(mapValue(group, "name"))
 				if want[tag] {
 					addGroupMember(group, member)
