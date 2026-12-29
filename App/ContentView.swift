@@ -1,5 +1,6 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// 分组标题: small, regular weight, never uppercased. The system
@@ -15,6 +16,13 @@ struct MaoSectionHeader: View {
       .foregroundColor(.secondary)
       .textCase(nil)
   }
+}
+
+/// SF Symbol fallback: a name newer than the running iOS renders as
+/// a blank (dot.scope on iOS 16.6, 2026-12-29真机). Validate at
+/// runtime so no icon slot can ever show an empty block again.
+func maoSymbol(_ name: String) -> String {
+  UIImage(systemName: name) != nil ? name : "circle.fill"
 }
 
 /// Stash-style shell: 首页 / 策略组 / 工具 / 设置。覆写/改写/
@@ -281,7 +289,7 @@ private struct HomeView: View {
   }
 
   private var captureCard: some View {
-    ModuleCard(icon: "dot.scope", title: "捕获流量", color: .orange,
+    ModuleCard(icon: "scope", title: "捕获流量", color: .orange,
                desc: "记录活动连接的主机、策略链与字节数并保存，也可查看全部 TCP 和 UDP 会话。已记录 \(store.capturedRequests.count) 条",
                toggle: Binding(get: { store.captureOn },
                                set: { store.setCapture($0) })) {
@@ -543,7 +551,7 @@ private struct ModuleCard<Content: View>: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 10) {
-        Image(systemName: icon)
+        Image(systemName: maoSymbol(icon))
           .font(.title2).foregroundColor(color)
         Text(title)
           .font(.title3).fontWeight(.semibold).foregroundColor(color)
@@ -751,7 +759,7 @@ private struct GroupIconView: View {
         Image(uiImage: image).resizable().scaledToFit()
       } else {
         let (icon, color) = groupIcon(tag)
-        Image(systemName: icon).foregroundColor(color)
+        Image(systemName: maoSymbol(icon)).foregroundColor(color)
           .font(.title3)
       }
     }
@@ -1011,7 +1019,7 @@ private struct GroupDetailView: View {
             Button {
               model.testDelays(tags: members)
             } label: {
-              Image(systemName: "gauge.with.dots.needle.50percent")
+              Image(systemName: "gauge")
             }
             .buttonStyle(.bordered)
             .accessibilityLabel("全部测速")
@@ -1281,7 +1289,7 @@ private struct ToolRow: View {
   let color: Color
   var body: some View {
     HStack(spacing: 12) {
-      Image(systemName: icon)
+      Image(systemName: maoSymbol(icon))
         .foregroundColor(.white)
         .frame(width: 30, height: 30)
         .background(color)
@@ -1310,7 +1318,7 @@ private struct ToolsView: View {
                     color: .red)
           }
           NavigationLink(destination: CaptureSettingsView()) {
-            ToolRow(title: "捕获设置", icon: "dot.scope", color: .gray)
+            ToolRow(title: "捕获设置", icon: "scope", color: .gray)
           }
         } header: { MaoSectionHeader("捕获") }
         Section {

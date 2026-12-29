@@ -2032,7 +2032,7 @@ final class TunnelModel: ObservableObject {
                  domains: ["douyin.com", "douyinvod.com", "amemv.com", "snssdk.com", "bytecdn.cn", "zijieapi.com"]),
     ServiceRoute(name: "BiliBili", icon: "play.tv.fill", geosite: "bilibili", domains: []),
     ServiceRoute(name: "Netflix", icon: "film.fill", geosite: "netflix", domains: []),
-    ServiceRoute(name: "Disney+", icon: "sparkles.tv.fill", geosite: "disney", domains: []),
+    ServiceRoute(name: "Disney+", icon: "play.tv.fill", geosite: "disney", domains: []),
     ServiceRoute(name: "Spotify", icon: "headphones", geosite: "spotify", domains: []),
     ServiceRoute(name: "GitHub", icon: "chevron.left.forwardslash.chevron.right", geosite: "github", domains: []),
     ServiceRoute(name: "Google", icon: "magnifyingglass", geosite: "google", domains: []),

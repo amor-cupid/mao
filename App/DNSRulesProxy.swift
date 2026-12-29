@@ -460,7 +460,7 @@ struct ServiceSplitView: View {
           NavigationLink(destination: ServiceRoutePickerView(
             model: model, service: service)) {
             HStack(spacing: 12) {
-              Image(systemName: service.icon)
+              Image(systemName: maoSymbol(service.icon))
                 .foregroundColor(.blue).frame(width: 26)
               VStack(alignment: .leading, spacing: 2) {
                 Text(service.name)
