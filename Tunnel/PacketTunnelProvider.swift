@@ -770,9 +770,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // listed hostnames to 127.0.0.1:18083, so if it cannot
     // bind, starting sing-box would black-hole those hosts.
     // Fail the tunnel start with the reason instead.
+    var mitmStarted = false
     if !mitm.isEmpty {
       var mitmError: NSError?
       if CoreStartMitM(mitm, &mitmError) {
+        mitmStarted = true
         appendLog("mitm up 127.0.0.1:18083")
       } else {
         completionHandler(problem(
@@ -789,6 +791,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // aborts start the way sing-box remote sets did.
     let summary = CoreWriteRuleSets(base, config, manifest, &error)
     if let error {
+      if mitmStarted { CoreStopMitM() }
       completionHandler(problem("write rule sets: \(error.localizedDescription)"))
       return
     }
@@ -803,6 +806,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         at: URL(fileURLWithPath: base).appendingPathComponent(name))
     }
     guard CoreSetupSingBox(base, base, base, &error) else {
+      if mitmStarted { CoreStopMitM() }
       completionHandler(problem(error?.localizedDescription ?? "libbox setup failed"))
       return
     }
@@ -829,6 +833,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         completionHandler(nil)
       } else {
+        if mitmStarted { CoreStopMitM() }
         completionHandler(self.problem(error?.localizedDescription ?? "sing-box start failed"))
       }
     }
