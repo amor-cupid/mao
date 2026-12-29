@@ -1,0 +1,174 @@
+diff --git a/tunnel/statistic/history.go b/tunnel/statistic/history.go
+new file mode 100644
+index 0000000..0139a79
+--- /dev/null
++++ b/tunnel/statistic/history.go
+@@ -0,0 +1,151 @@
++package statistic
++
++// mao patch: recent-request history for the app page.
++// Join records every tracked connection (seq number, host,
++// policy chain, rule), Leave stamps it completed (or blocked
++// when the chain ends in REJECT). Bounded ring of 500; speeds
++// are derived on read from total deltas between reads.
++
++import (
++	"sort"
++	"strings"
++	"sync"
++	"time"
++)
++
++type HistoryEntry struct {
++	Seq         int64    `json:"seq"`
++	ID          string   `json:"id"`
++	Host        string   `json:"host"`
++	Port        int      `json:"port"`
++	Network     string   `json:"network"`
++	Type        string   `json:"type"`
++	Chains      []string `json:"chains"`
++	Rule        string   `json:"rule"`
++	RulePayload string   `json:"rulePayload"`
++	Country     string   `json:"country"`
++	SrcIP       string   `json:"srcIP"`
++	DstIP       string   `json:"dstIP"`
++	Upload      int64    `json:"upload"`
++	Download    int64    `json:"download"`
++	UpSpeed     int64    `json:"upSpeed"`
++	DownSpeed   int64    `json:"downSpeed"`
++	Status      string   `json:"status"` // active | completed | blocked
++	Start       int64    `json:"start"`
++	End         int64    `json:"end"`
++}
++
++type historyState struct {
++	entry    *HistoryEntry
++	info     *TrackerInfo
++	lastUp   int64
++	lastDown int64
++	lastRead time.Time
++}
++
++var (
++	historyMu      sync.Mutex
++	historySeq     int64
++	historyEntries []*historyState
++)
++
++const historyCap = 500
++
++func historyJoin(c Tracker) {
++	info := c.Info()
++	if info == nil || info.Metadata == nil {
++		return
++	}
++	md := info.Metadata
++	host := md.Host
++	if host == "" && md.DstIP.IsValid() {
++		host = md.DstIP.String()
++	}
++	country := ""
++	if len(md.DstGeoIP) > 0 {
++		country = md.DstGeoIP[0]
++	}
++	dstIP := ""
++	if md.DstIP.IsValid() {
++		dstIP = md.DstIP.String()
++	}
++	srcIP := ""
++	if md.SrcIP.IsValid() {
++		srcIP = md.SrcIP.String()
++	}
++	historyMu.Lock()
++	defer historyMu.Unlock()
++	historySeq++
++	e := &HistoryEntry{
++		Seq: historySeq, ID: c.ID(), Host: host,
++		Port: int(md.DstPort), Network: md.NetWork.String(),
++		Type: md.Type.String(), Chains: append([]string{}, info.Chain...),
++		Rule: info.Rule, RulePayload: info.RulePayload,
++		Country: country, SrcIP: srcIP, DstIP: dstIP,
++		Status: "active", Start: info.Start.Unix(),
++	}
++	historyEntries = append(historyEntries, &historyState{
++		entry: e, info: info, lastRead: time.Now()})
++	if len(historyEntries) > historyCap {
++		historyEntries = historyEntries[len(historyEntries)-historyCap:]
++	}
++}
++
++func historyLeave(c Tracker) {
++	historyMu.Lock()
++	defer historyMu.Unlock()
++	for _, st := range historyEntries {
++		if st.entry.ID != c.ID() || st.entry.Status != "active" {
++			continue
++		}
++		st.entry.Upload = st.info.UploadTotal.Load()
++		st.entry.Download = st.info.DownloadTotal.Load()
++		st.entry.End = time.Now().Unix()
++		st.entry.UpSpeed, st.entry.DownSpeed = 0, 0
++		st.entry.Status = "completed"
++		for _, ch := range st.entry.Chains {
++			if strings.HasPrefix(ch, "REJECT") {
++				st.entry.Status = "blocked"
++			}
++		}
++		return
++	}
++}
++
++// History returns recent requests, newest first, refreshing
++// totals and per-connection speeds for active entries.
++func History() []HistoryEntry {
++	historyMu.Lock()
++	defer historyMu.Unlock()
++	now := time.Now()
++	out := make([]HistoryEntry, 0, len(historyEntries))
++	for _, st := range historyEntries {
++		if st.entry.Status == "active" {
++			up := st.info.UploadTotal.Load()
++			down := st.info.DownloadTotal.Load()
++			if dt := now.Sub(st.lastRead).Seconds(); dt >= 0.5 {
++				if up >= st.lastUp {
++					st.entry.UpSpeed = int64(float64(up-st.lastUp) / dt)
++				}
++				if down >= st.lastDown {
++					st.entry.DownSpeed = int64(float64(down-st.lastDown) / dt)
++				}
++				st.lastUp, st.lastDown, st.lastRead = up, down, now
++			}
++			st.entry.Upload, st.entry.Download = up, down
++			if len(st.info.Metadata.DstGeoIP) > 0 {
++				st.entry.Country = st.info.Metadata.DstGeoIP[0]
++			}
++		}
++		out = append(out, *st.entry)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].Seq > out[j].Seq })
++	return out
++}
++
++// ClearHistory drops recorded recent requests.
++func ClearHistory() {
++	historyMu.Lock()
++	defer historyMu.Unlock()
++	historyEntries = nil
++}
+diff --git a/tunnel/statistic/manager.go b/tunnel/statistic/manager.go
+index 90a34b6..91369fe 100644
+--- a/tunnel/statistic/manager.go
++++ b/tunnel/statistic/manager.go
+@@ -40,10 +40,12 @@ type Manager struct {
+ 
+ func (m *Manager) Join(c Tracker) {
+ 	m.connections.Store(c.ID(), c)
++	historyJoin(c)
+ }
+ 
+ func (m *Manager) Leave(c Tracker) {
+ 	m.connections.Delete(c.ID())
++	historyLeave(c)
+ }
+ 
+ func (m *Manager) Get(id string) (c Tracker) {

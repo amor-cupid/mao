@@ -73,6 +73,35 @@ struct SavedCapture: Identifiable, Codable {
   var name: String
   var createdAt: String
   var rows: [String]
+  var favorite: Bool = false
+  var createdUnix: Double = 0
+
+  enum CodingKeys: String, CodingKey {
+    case id, name, createdAt, rows, favorite, createdUnix
+  }
+
+  init(id: String = UUID().uuidString, name: String,
+       createdAt: String, rows: [String],
+       favorite: Bool = false, createdUnix: Double = 0) {
+    self.id = id
+    self.name = name
+    self.createdAt = createdAt
+    self.rows = rows
+    self.favorite = favorite
+    self.createdUnix = createdUnix
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decodeIfPresent(String.self, forKey: .id)
+      ?? UUID().uuidString
+    name = try c.decode(String.self, forKey: .name)
+    createdAt = try c.decode(String.self, forKey: .createdAt)
+    rows = try c.decode([String].self, forKey: .rows)
+    favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+    createdUnix = try c.decodeIfPresent(Double.self,
+      forKey: .createdUnix) ?? 0
+  }
 }
 
 @MainActor
@@ -100,6 +129,8 @@ final class FeatureStore: ObservableObject {
   @Published var captureLimit = 300
   @Published var tempRules: [TempRule] = []
   @Published var savedCaptures: [SavedCapture] = []
+  @Published var captureBackupOn = false
+  @Published var captureAutoDelete7 = true
   @Published var events: [String] = []
   @Published var wifiTimeline: [String] = []
   private var cronTimer: Timer?
@@ -127,12 +158,17 @@ final class FeatureStore: ObservableObject {
     trafficAgg = decode(d.data(forKey: "feat.trafficAgg")) ?? [:]
     events = d.stringArray(forKey: "feat.events") ?? []
     wifiTimeline = d.stringArray(forKey: "feat.wifiTimeline") ?? []
-    captureOn = d.bool(forKey: "feature.capture")
+    captureOn = d.object(forKey: "feature.capture") == nil
+      || d.bool(forKey: "feature.capture")
     capturedRequests = Array(
       (d.stringArray(forKey: "feat.captured") ?? []).suffix(300))
     events = Array(events.suffix(300))
     wifiTimeline = Array(wifiTimeline.suffix(200))
     savedCaptures = Array(savedCaptures.suffix(20))
+    captureBackupOn = d.bool(forKey: "feat.captureBackup")
+    captureAutoDelete7 = d.object(forKey: "feat.captureAutoDelete7") == nil
+      || d.bool(forKey: "feat.captureAutoDelete7")
+    pruneOldCaptures()
     let limit = d.integer(forKey: "feat.captureLimit")
     captureLimit = limit > 0 ? limit : 300
   }
@@ -233,12 +269,64 @@ final class FeatureStore: ObservableObject {
       from: Date(), dateStyle: .short, timeStyle: .short)
     savedCaptures.insert(
       SavedCapture(name: "捕获 \(stamp)", createdAt: stamp,
-                   rows: capturedRequests), at: 0)
+                   rows: capturedRequests,
+                   createdUnix: Date().timeIntervalSince1970), at: 0)
     if savedCaptures.count > 20 {
       savedCaptures.removeLast(savedCaptures.count - 20)
     }
     save()
     recordEvent("保存捕获快照 \(capturedRequests.count) 条")
+  }
+
+  func toggleCaptureFavorite(_ id: String) {
+    if let i = savedCaptures.firstIndex(where: { $0.id == id }) {
+      savedCaptures[i].favorite.toggle()
+      save()
+      backupCaptures()
+    }
+  }
+
+  func deleteAllCaptures() {
+    savedCaptures = []
+    save()
+    backupCaptures()
+  }
+
+  func setCaptureBackup(_ on: Bool) {
+    captureBackupOn = on
+    UserDefaults.standard.set(on, forKey: "feat.captureBackup")
+    backupCaptures()
+  }
+
+  func setCaptureAutoDelete7(_ on: Bool) {
+    captureAutoDelete7 = on
+    UserDefaults.standard.set(on, forKey: "feat.captureAutoDelete7")
+    pruneOldCaptures()
+  }
+
+  /// 7 天自动删: non-favorite sessions older than 7 days go.
+  func pruneOldCaptures() {
+    guard captureAutoDelete7 else { return }
+    let cutoff = Date().timeIntervalSince1970 - 7 * 86400
+    let kept = savedCaptures.filter {
+      $0.favorite || $0.createdUnix == 0 || $0.createdUnix > cutoff
+    }
+    if kept.count != savedCaptures.count {
+      savedCaptures = kept
+      save()
+    }
+  }
+
+  /// 备份开关: mirror saved captures to iCloud KV when on.
+  func backupCaptures() {
+    let kv = NSUbiquitousKeyValueStore.default
+    if captureBackupOn,
+      let data = try? JSONEncoder().encode(savedCaptures) {
+      kv.set(data, forKey: "mao.savedCaptures")
+    } else if !captureBackupOn {
+      kv.removeObject(forKey: "mao.savedCaptures")
+    }
+    kv.synchronize()
   }
 
   /// WiFi/网络时间轴: one NWPathMonitor for the app lifetime,
@@ -1339,40 +1427,182 @@ struct ConnectionsView: View {
 // MARK: 捕获流量 (connection metadata capture, not pcap)
 
 struct CaptureRequestsView: View {
+  @ObservedObject var model: TunnelModel
   @ObservedObject var store = FeatureStore.shared
+  @State private var items: [TunnelModel.RequestItem] = []
+  @State private var message = ""
+  @State private var search = ""
+
+  private var filtered: [TunnelModel.RequestItem] {
+    let key = search.trimmingCharacters(in: .whitespaces).lowercased()
+    guard !key.isEmpty else { return items }
+    return items.filter {
+      $0.host.lowercased().contains(key)
+        || $0.policy.lowercased().contains(key)
+        || $0.chains.joined(separator: " ").lowercased().contains(key)
+    }
+  }
+
+  var body: some View {
+    List {
+      if !message.isEmpty {
+        Section {
+          Text(message).font(.caption).foregroundColor(.secondary)
+        }
+      }
+      Section {
+        ForEach(filtered) { item in
+          NavigationLink(destination: RequestDetailView(item: item)) {
+            VStack(alignment: .leading, spacing: 3) {
+              HStack(spacing: 6) {
+                if item.status == "active" {
+                  Text("↓\(speedText(item.downSpeed)) ↑\(speedText(item.upSpeed))")
+                    .font(.caption2).foregroundColor(.secondary)
+                }
+                Text(flag(item)).font(.caption2)
+                Text("P \(item.policy)")
+                  .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+              }
+              Text("\(item.host):\(String(item.port))")
+                .font(.body).lineLimit(2)
+              HStack(spacing: 6) {
+                statusBadge(item.status)
+                Text("#\(String(item.seq)) \(item.protoLabel) \(timeText(item.start))")
+                  .font(.caption).foregroundColor(.secondary)
+              }
+            }
+            .padding(.vertical, 2)
+          }
+        }
+      }
+    }
+    .navigationTitle("最近请求")
+    .searchable(text: $search, prompt: "搜索 URL")
+    .toolbar {
+      ToolbarItem(placement: .navigationBarTrailing) {
+        Menu {
+          Toggle("记录请求", isOn: Binding(
+            get: { store.captureOn },
+            set: { store.setCapture($0) }))
+          Button("刷新") { Task { await reload() } }
+          Button("保存快照") { store.saveCaptureSnapshot() }
+          Button("清空记录", role: .destructive) {
+            model.clearRequestHistory()
+            store.clearCaptured()
+            items = []
+            message = "已清空"
+          }
+        } label: {
+          Image(systemName: "ellipsis.circle")
+        }
+      }
+    }
+    .task {
+      while !Task.isCancelled {
+        await reload()
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+      }
+    }
+    .refreshable { await reload() }
+  }
+
+  private func reload() async {
+    let fetched = await model.fetchRequestHistory()
+    items = fetched.items
+    message = fetched.message
+  }
+
+  private func statusBadge(_ status: String) -> some View {
+    let (label, color): (String, Color) = status == "active"
+      ? ("↔ 活跃", .green)
+      : status == "blocked" ? ("✋ 阻止", .gray) : ("✓ 已完成", .blue)
+    return Text(label)
+      .font(.caption2).bold().foregroundColor(.white)
+      .padding(.horizontal, 6).padding(.vertical, 2)
+      .background(color).cornerRadius(4)
+  }
+
+  private func speedText(_ value: Int64) -> String {
+    if value < 1024 { return "\(value) B/s" }
+    if value < 1024 * 1024 {
+      return String(format: "%.1f KB/s", Double(value) / 1024)
+    }
+    return String(format: "%.1f MB/s", Double(value) / 1048576)
+  }
+
+  private func timeText(_ unix: Int64) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm:ss"
+    return f.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
+  }
+
+  private func flag(_ item: TunnelModel.RequestItem) -> String {
+    let code = item.country.uppercased()
+    if code.count == 2,
+      code.allSatisfy({ $0.isLetter }) {
+      return code.unicodeScalars.compactMap {
+        UnicodeScalar(127397 + $0.value)
+      }.map(String.init).joined()
+    }
+    for scalar in item.policy.unicodeScalars
+    where (0x1F1E6...0x1F1FF).contains(scalar.value) {
+      return String(item.policy.prefix(2))
+    }
+    return ""
+  }
+}
+
+private struct RequestDetailView: View {
+  let item: TunnelModel.RequestItem
   var body: some View {
     List {
       Section {
-        Toggle("捕获流量", isOn: Binding(
-          get: { store.captureOn },
-          set: { store.setCapture($0) }))
-        Text("开启后首页每 5 秒记录活动连接（主机、链路、上下行字节），长连接只记一次。")
-          .font(.caption).foregroundColor(.secondary)
+        row("主机", "\(item.host):\(String(item.port))")
+        row("状态", item.status == "active" ? "活跃"
+          : item.status == "blocked" ? "阻止" : "已完成")
+        row("编号", "#\(String(item.seq))")
+        row("协议", "\(item.protoLabel)（\(item.network.uppercased())）")
+        row("类型", item.type)
       }
       Section {
-        if store.capturedRequests.isEmpty {
-          Text(store.captureOn
-            ? "暂无记录，连接节点后等几秒"
-            : "捕获未开启，打开上面开关后开始记录")
-            .font(.caption).foregroundColor(.secondary)
+        row("策略", item.policy)
+        row("链路", item.chains.joined(separator: " → "))
+        if !item.rule.isEmpty {
+          row("规则", item.rulePayload.isEmpty
+            ? item.rule : "\(item.rule),\(item.rulePayload)")
         }
-        ForEach(Array(store.capturedRequests.reversed().enumerated()),
-                id: \.offset) { _, row in
-          Text(row).font(.system(.caption, design: .monospaced))
-            .textSelection(.enabled)
+        if !item.country.isEmpty { row("国家/地区", item.country) }
+      } header: { MaoSectionHeader("出站") }
+      Section {
+        row("上传", "\(item.upload) B")
+        row("下载", "\(item.download) B")
+        if item.status == "active" {
+          row("当前速度", "↓\(item.downSpeed) B/s ↑\(item.upSpeed) B/s")
         }
-      } header: { MaoSectionHeader("最近请求 (\(store.capturedRequests.count))") }
+        row("开始", fullTime(item.start))
+        if item.end > 0 { row("结束", fullTime(item.end)) }
+        if !item.srcIP.isEmpty { row("来源 IP", item.srcIP) }
+        if !item.dstIP.isEmpty { row("目标 IP", item.dstIP) }
+      } header: { MaoSectionHeader("流量") }
     }
-    .navigationTitle("最近请求")
-    .toolbar {
-      if !store.capturedRequests.isEmpty {
-        Button("保存快照") { store.saveCaptureSnapshot() }
-        ShareLink(item: store.capturedRequests.joined(separator: "\n")) {
-          Image(systemName: "square.and.arrow.up")
-        }
-        Button("清空", role: .destructive) { store.clearCaptured() }
-      }
+    .navigationTitle(item.host)
+    .navigationBarTitleDisplayMode(.inline)
+  }
+
+  private func row(_ label: String, _ value: String) -> some View {
+    HStack(alignment: .top) {
+      Text(label).foregroundColor(.secondary)
+      Spacer()
+      Text(value).multilineTextAlignment(.trailing)
+        .textSelection(.enabled)
     }
+    .font(.subheadline)
+  }
+
+  private func fullTime(_ unix: Int64) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    return f.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
   }
 }
 

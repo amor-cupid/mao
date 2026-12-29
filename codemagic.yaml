@@ -58,6 +58,7 @@ workflows:
           git clone --depth 1 --branch v1.19.13 https://github.com/MetaCubeX/mihomo.git /tmp/mihomo
           git -C /tmp/mihomo apply "$PWD/patches/mihomo/0001-external-outbound.patch"
           git -C /tmp/mihomo apply "$PWD/patches/mihomo/0002-dns-records.patch"
+          git -C /tmp/mihomo apply "$PWD/patches/mihomo/0003-request-history.patch"
           go mod edit -replace github.com/metacubex/mihomo=/tmp/mihomo
           GOFLAGS=-mod=mod go get github.com/metacubex/mihomo@v1.19.13
           # go get only adds the direct requirement; gomobile bind with

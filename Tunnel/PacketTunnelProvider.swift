@@ -200,6 +200,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "dnsRecords":
         completionHandler?((self.engine == "mihomo"
           ? CoreMihomoDNSRecords() : "[]").data(using: .utf8))
+      case "requestHistory":
+        completionHandler?((self.engine == "mihomo"
+          ? CoreMihomoRequestHistory() : "[]").data(using: .utf8))
+      case "requestClear":
+        if self.engine == "mihomo" { CoreMihomoClearRequestHistory() }
+        completionHandler?("ok".data(using: .utf8))
       case "dnsClear":
         if self.engine == "mihomo" { CoreMihomoClearDNSRecords() }
         completionHandler?("ok".data(using: .utf8))

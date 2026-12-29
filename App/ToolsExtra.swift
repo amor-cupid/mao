@@ -315,29 +315,95 @@ struct TempRulesView: View {
 
 struct SavedCapturesView: View {
   @ObservedObject var store = FeatureStore.shared
+  @State private var confirmDeleteAll = false
+
+  private var favorites: [SavedCapture] {
+    store.savedCaptures.filter(\.favorite)
+  }
+  private var sessions: [SavedCapture] {
+    store.savedCaptures.filter { !$0.favorite }
+  }
+
   var body: some View {
     List {
+      Section {
+        Toggle("备份到 iCloud", isOn: Binding(
+          get: { store.captureBackupOn },
+          set: { store.setCaptureBackup($0) }))
+        Toggle("7 天后自动删除", isOn: Binding(
+          get: { store.captureAutoDelete7 },
+          set: { store.setCaptureAutoDelete7($0) }))
+        Text("收藏的会话不自动删除。备份开启后已保存捕获同步到 iCloud。")
+          .font(.caption).foregroundColor(.secondary)
+      }
       if store.savedCaptures.isEmpty {
         Section {
-          Text("暂无快照。在「最近请求」页点保存快照，把当前捕获存下来。")
+          Text("暂无会话。在「最近请求」页点保存快照，把当前捕获存下来。")
             .font(.caption).foregroundColor(.secondary)
         }
       }
-      ForEach(store.savedCaptures) { capture in
-        NavigationLink(destination: SavedCaptureDetail(capture: capture)) {
-          VStack(alignment: .leading, spacing: 2) {
-            Text(capture.name)
-            Text("\(capture.rows.count) 条 · \(capture.createdAt)")
-              .font(.caption).foregroundColor(.secondary)
-          }
-        }
+      if !favorites.isEmpty {
+        Section {
+          ForEach(favorites) { capture in row(capture) }
+            .onDelete { delete(favorites, $0) }
+        } header: { MaoSectionHeader("收藏") }
       }
-      .onDelete { offsets in
-        store.savedCaptures.remove(atOffsets: offsets)
-        store.save()
+      if !sessions.isEmpty {
+        Section {
+          ForEach(sessions) { capture in row(capture) }
+            .onDelete { delete(sessions, $0) }
+        } header: { MaoSectionHeader("会话") }
       }
     }
     .navigationTitle("已保存捕获")
+    .toolbar {
+      ToolbarItem(placement: .navigationBarTrailing) {
+        Menu {
+          Button("删除全部", role: .destructive) {
+            confirmDeleteAll = true
+          }
+          .disabled(store.savedCaptures.isEmpty)
+        } label: {
+          Image(systemName: "ellipsis.circle")
+        }
+      }
+    }
+    .confirmationDialog("删除全部已保存捕获？",
+                        isPresented: $confirmDeleteAll,
+                        titleVisibility: .visible) {
+      Button("删除全部", role: .destructive) {
+        store.deleteAllCaptures()
+      }
+      Button("取消", role: .cancel) {}
+    }
+    .onAppear { store.pruneOldCaptures() }
+  }
+
+  private func row(_ capture: SavedCapture) -> some View {
+    NavigationLink(destination: SavedCaptureDetail(capture: capture)) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text(capture.name)
+          Text("\(capture.rows.count) 条 · \(capture.createdAt)")
+            .font(.caption).foregroundColor(.secondary)
+        }
+        Spacer()
+        Button {
+          store.toggleCaptureFavorite(capture.id)
+        } label: {
+          Image(systemName: capture.favorite ? "star.fill" : "star")
+            .foregroundColor(capture.favorite ? .yellow : .secondary)
+        }
+        .buttonStyle(.plain)
+      }
+    }
+  }
+
+  private func delete(_ list: [SavedCapture], _ offsets: IndexSet) {
+    let ids = Set(offsets.map { list[$0].id })
+    store.savedCaptures.removeAll { ids.contains($0.id) }
+    store.save()
+    store.backupCaptures()
   }
 }
 

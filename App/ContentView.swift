@@ -294,7 +294,7 @@ private struct HomeView: View {
                toggle: Binding(get: { store.captureOn },
                                set: { store.setCapture($0) })) {
       ModuleButtons {
-        ModuleLink("最近请求") { CaptureRequestsView() }
+        ModuleLink("最近请求") { CaptureRequestsView(model: model) }
         ModuleLink("设置") { CaptureSettingsView() }
       }
     }
@@ -1305,7 +1305,7 @@ private struct ToolsView: View {
     NavigationView {
       List {
         Section {
-          NavigationLink(destination: CaptureRequestsView()) {
+          NavigationLink(destination: CaptureRequestsView(model: model)) {
             ToolRow(title: "最近请求", icon: "clock.arrow.circlepath",
                     color: .orange)
           }

@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	mdns "github.com/metacubex/mihomo/dns"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -331,6 +332,24 @@ func MihomoDNSRecords() string {
 // MihomoClearDNSRecords drops recorded DNS results.
 func MihomoClearDNSRecords() {
 	mdns.ClearRecords()
+}
+
+// MihomoRequestHistory returns recent connection history as
+// JSON, newest first: seq, host, port, network, chains, rule,
+// country, totals, speeds, status active/completed/blocked,
+// start/end. Recorded by the 0003-request-history patch in
+// statistic.Join/Leave; empty array when nothing yet.
+func MihomoRequestHistory() string {
+	data, err := json.Marshal(statistic.History())
+	if err != nil {
+		return "[]"
+	}
+	return string(data)
+}
+
+// MihomoClearRequestHistory drops recorded recent requests.
+func MihomoClearRequestHistory() {
+	statistic.ClearHistory()
 }
 
 // StopMihomo stops listeners and the tsubasa instance.

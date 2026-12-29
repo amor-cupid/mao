@@ -2948,6 +2948,70 @@ final class TunnelModel: ObservableObject {
     try? session.sendProviderMessage(data) { _ in }
   }
 
+  /// One recent request from the mihomo kernel history
+  /// (0003-request-history patch): recorded at Join, stamped
+  /// completed/blocked at Leave, speeds from total deltas.
+  struct RequestItem: Identifiable, Decodable {
+    var seq: Int64
+    var id: String
+    var host: String
+    var port: Int
+    var network: String
+    var type: String
+    var chains: [String]
+    var rule: String
+    var rulePayload: String
+    var country: String
+    var srcIP: String
+    var dstIP: String
+    var upload: Int64
+    var download: Int64
+    var upSpeed: Int64
+    var downSpeed: Int64
+    var status: String
+    var start: Int64
+    var end: Int64
+    var policy: String { chains.last ?? "DIRECT" }
+    var protoLabel: String {
+      if network.lowercased() == "udp" {
+        return port == 443 ? "QUIC" : "UDP"
+      }
+      if port == 443 { return "HTTPS" }
+      if port == 80 { return "HTTP" }
+      return "TCP"
+    }
+  }
+
+  func fetchRequestHistory() async -> (items: [RequestItem], message: String) {
+    guard connected else {
+      return ([], "未连接：连接后这里自动记录最近请求")
+    }
+    guard let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "requestHistory"))
+    else { return ([], "隧道会话不可用") }
+    let reply: Data? = await withCheckedContinuation { cont in
+      do {
+        try session.sendProviderMessage(data) { cont.resume(returning: $0) }
+      } catch {
+        cont.resume(returning: nil)
+      }
+    }
+    guard let reply,
+      let items = try? JSONDecoder().decode([RequestItem].self, from: reply)
+    else { return ([], "扩展没有返回请求记录（旧版扩展？重连后再看）") }
+    if items.isEmpty {
+      return ([], "暂无记录：打开几个网页/App 产生流量后再看")
+    }
+    return (items, "")
+  }
+
+  func clearRequestHistory() {
+    guard let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "requestClear"))
+    else { return }
+    try? session.sendProviderMessage(data) { _ in }
+  }
+
   func fetchConnections() async -> (rows: [String], message: String) {
     guard connected else {
       return ([], "先连接节点再看连接列表")
