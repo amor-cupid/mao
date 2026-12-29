@@ -278,23 +278,27 @@ func ConvertClashYAML(text string) (string, error) {
 			}
 		}
 		includeAll, _ := g["include-all"].(bool)
+		includeAllProxies, _ := g["include-all-proxies"].(bool)
+		includeAllProviders, _ := g["include-all-providers"].(bool)
 		use := stringList(g["use"])
 		filter, _ := g["filter"].(string)
 		excludeFilter, _ := g["exclude-filter"].(string)
-		if includeAll || len(members) == 0 && len(use) == 0 {
+		if includeAll || includeAllProxies || (len(members) == 0 && len(use) == 0 && !includeAllProviders) {
 			for _, t := range nodeTags {
 				if matchGroupFilter(filter, excludeFilter, t) {
 					add(t)
 				}
 			}
 		}
-		if len(members) == 0 && len(use) == 0 {
+		keepForProviders := includeAll || includeAllProviders || (hasProviders && filter != "")
+		if len(members) == 0 && len(use) == 0 && !keepForProviders {
 			delete(known, name)
 			prof.Skipped = append(prof.Skipped, "group "+name+" (no members)")
 			continue
 		}
 		grp := ProfileGroup{Tag: name, Type: gtype, Outbounds: members, Use: use,
-			Filter: filter, ExcludeFilter: excludeFilter, IncludeAll: includeAll}
+			Filter: filter, ExcludeFilter: excludeFilter,
+			IncludeAll: includeAll || includeAllProxies || includeAllProviders}
 		if gtype == "selector" && len(members) > 0 {
 			grp.DefaultTag = members[0]
 		} else {
