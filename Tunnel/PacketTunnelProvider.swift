@@ -47,6 +47,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private let logLock = NSLock()
   private var lastLogFlush = Date.distantPast
   private var memoryTimer: DispatchSourceTimer?
+  private var providerRetryWork: DispatchWorkItem?
+  private var providerRetryActive = false
+  private var providerRetryInFlight = false
+  private let providerRetryDelays: [TimeInterval] = [5, 20, 60]
   private var minAvailableMB = Int.max
   private var startAvailableMB = 0
   private static let stampFormatter = ISO8601DateFormatter()
@@ -167,6 +171,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     reading = false
     memoryTimer?.cancel()
     memoryTimer = nil
+    providerRetryActive = false
+    providerRetryWork?.cancel()
+    providerRetryWork = nil
     // Record why we stopped: user stop vs system kill look identical
     // from the app otherwise. reason 2 = userInitiated, 7 =
     // connectionFailed, 8 = configurationDisabled, etc.
@@ -325,6 +332,102 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       if lines.isEmpty { lines.append("provider check: no providers in clash API") }
       for line in lines { self.appendLog(line) }
       self.flushLog()
+    }.resume()
+  }
+
+  private static let providerNameAllowed: CharacterSet = {
+    var cs = CharacterSet.urlPathAllowed
+    cs.remove(charactersIn: "/?#")
+    return cs
+  }()
+
+  private func scheduleProviderRetries() {
+    providerRetryWork?.cancel()
+    providerRetryWork = nil
+    providerRetryActive = true
+    providerRetryInFlight = false
+    scheduleProviderRetryStep(attempt: 0)
+  }
+
+  private func scheduleProviderRetryStep(attempt: Int) {
+    guard providerRetryActive, attempt < providerRetryDelays.count else { return }
+    let delay = providerRetryDelays[attempt]
+    let work = DispatchWorkItem { [weak self] in
+      self?.runProviderRetry(attempt: attempt)
+    }
+    providerRetryWork = work
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
+  }
+
+  private func runProviderRetry(attempt: Int) {
+    guard providerRetryActive, engine == "mihomo", !providerRetryInFlight,
+      let url = URL(string: "http://127.0.0.1:9090/providers/proxies")
+    else { return }
+    providerRetryInFlight = true
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 5
+    URLSession.shared.dataTask(with: request) { [weak self] data, _, err in
+      guard let self, self.providerRetryActive else {
+        self?.providerRetryInFlight = false
+        return
+      }
+      var staleHTTP: [String] = []
+      if let err {
+        self.appendLog("provider retry[\(attempt + 1)] check error: \(err.localizedDescription)")
+      } else if let data,
+        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let providers = doc["providers"] as? [String: Any]
+      {
+        for (name, value) in providers.sorted(by: { $0.key < $1.key }) {
+          guard let entry = value as? [String: Any] else { continue }
+          let count = (entry["proxies"] as? [Any])?.count ?? 0
+          let updated = entry["updatedAt"] as? String ?? ""
+          let vehicle = (entry["vehicleType"] as? String ?? "").uppercased()
+          self.appendLog("provider \(name): \(count) nodes updatedAt=\(updated)")
+          if vehicle == "HTTP" && (count == 0 || updated.isEmpty || updated.hasPrefix("0001-")) {
+            staleHTTP.append(name)
+          }
+        }
+      }
+      if staleHTTP.isEmpty {
+        if attempt > 0 {
+          self.appendLog("provider retry: all HTTP providers ready")
+        }
+        self.flushLog()
+        self.providerRetryInFlight = false
+        self.providerRetryActive = false
+        return
+      }
+      let group = DispatchGroup()
+      for name in staleHTTP {
+        guard let encoded = name.addingPercentEncoding(withAllowedCharacters: Self.providerNameAllowed),
+          let putURL = URL(string: "http://127.0.0.1:9090/providers/proxies/\(encoded)")
+        else { continue }
+        var putReq = URLRequest(url: putURL)
+        putReq.httpMethod = "PUT"
+        putReq.timeoutInterval = 20
+        group.enter()
+        URLSession.shared.dataTask(with: putReq) { [weak self] _, response, putErr in
+          defer { group.leave() }
+          guard let self else { return }
+          if let putErr {
+            self.appendLog("provider retry[\(attempt + 1)] \(name) err=\(putErr.localizedDescription)")
+          } else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            self.appendLog("provider retry[\(attempt + 1)] \(name) -> HTTP \(code)")
+          }
+        }.resume()
+      }
+      group.notify(queue: .global(qos: .utility)) { [weak self] in
+        guard let self else { return }
+        self.flushLog()
+        self.providerRetryInFlight = false
+        if self.providerRetryActive && attempt + 1 < self.providerRetryDelays.count {
+          self.scheduleProviderRetryStep(attempt: attempt + 1)
+        } else {
+          self.providerRetryActive = false
+        }
+      }
     }.resume()
   }
 
@@ -699,14 +802,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.selfCheck()
           }
           // Airport providers fetch asynchronously inside the
-          // kernel; log member counts so "机场没节点" shows
-          // whether the fetch landed (count>0) or not.
-          DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6) {
-            self.providerCheck()
-          }
-          DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 25) {
-            self.providerCheck()
-          }
+          // kernel; check with backoff (5s/20s/60s) and PUT-retry
+          // any HTTP provider that is still empty or un-updated.
+          self.scheduleProviderRetries()
           if let file = Shared.lastErrorFile {
             try? FileManager.default.removeItem(at: file)
           }
