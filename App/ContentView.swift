@@ -135,14 +135,13 @@ private struct HomeView: View {
   var body: some View {
     NavigationView {
       ScrollView {
-        LazyVStack(spacing: 14) {
+        LazyVStack(spacing: 10) {
           header
           connectCard
           outboundModeCard
           dnsCard
           modulesCard
           captureCard
-          scriptCard
           mitmCard
           rewriteCard
           adBlockCard
@@ -155,8 +154,10 @@ private struct HomeView: View {
               .frame(maxWidth: .infinity, alignment: .leading)
           }
         }
-        .padding()
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
       }
+      .background(Color(uiColor: .systemGroupedBackground))
       .navigationBarHidden(true)
     }
   }
@@ -206,18 +207,18 @@ private struct HomeView: View {
         }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(20)
+      .padding(16)
       .background(
         LinearGradient(
           colors: model.connected
-            ? [Color(red: 0.0, green: 0.72, blue: 0.72).opacity(0.35),
-               Color.purple.opacity(0.30)]
-            : [Color.secondary.opacity(0.14), Color.secondary.opacity(0.08)],
+            ? [Color.teal.opacity(0.28), Color.indigo.opacity(0.22)]
+            : [Color(uiColor: .secondarySystemGroupedBackground),
+               Color(uiColor: .secondarySystemGroupedBackground)],
           startPoint: .topLeading, endPoint: .bottomTrailing))
-      .cornerRadius(20)
+      .cornerRadius(14)
       .overlay(
-        RoundedRectangle(cornerRadius: 20)
-          .stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+        RoundedRectangle(cornerRadius: 14)
+          .stroke(Color.primary.opacity(0.06), lineWidth: 0.5))
   }
 
   // MARK: Surge-style module cards. Every switch and button lands
@@ -335,8 +336,8 @@ private struct HomeView: View {
     ModuleCard(icon: "lock.shield.fill", title: "MitM",
                color: .teal,
                desc: store.mitmReady
-                 ? "已就绪，主机名 \(store.mitmHosts.count) 个。连接时自动走 sing-box 回退执行本地 HTTPS 解密"
-                 : "本地 CA 证书与 HTTPS 解密配置，配合 HTTP 重写调试流量",
+                 ? "已就绪，主机名 \(store.effectiveMitMHosts.count) 个。Mihomo + tsubasa 原生运行本地 HTTPS 解密"
+                 : "本地 CA 证书、HTTPS 解密与抓包详情，配合 HTTP 重写调试流量",
                toggle: Binding(get: { store.mitmMasterOn },
                                set: { store.setMitM($0) })) {
       ModuleButtons {
@@ -522,16 +523,16 @@ private struct HomeView: View {
       HStack {
         VStack(alignment: .leading, spacing: 2) {
           Text("↓ \(formatBytes(model.downloadSpeed))/s")
-            .font(.title3).fontWeight(.semibold)
+            .font(.headline.monospacedDigit())
           Text("下载 \(formatBytes(model.downloadTotal))")
-            .font(.subheadline).foregroundColor(.secondary)
+            .font(.caption.monospacedDigit()).foregroundColor(.secondary)
         }
         Spacer()
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .trailing, spacing: 2) {
           Text("↑ \(formatBytes(model.uploadSpeed))/s")
-            .font(.title3).fontWeight(.semibold)
+            .font(.headline.monospacedDigit())
           Text("上传 \(formatBytes(model.uploadTotal))")
-            .font(.subheadline).foregroundColor(.secondary)
+            .font(.caption.monospacedDigit()).foregroundColor(.secondary)
         }
       }
     }
@@ -617,29 +618,34 @@ private struct ModuleCard<Content: View>: View {
   let toggle: Binding<Bool>?
   @ViewBuilder var content: Content
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
+    VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 10) {
         Image(systemName: maoSymbol(icon))
-          .font(.title2).foregroundColor(color)
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundColor(.white)
+          .frame(width: 28, height: 28)
+          .background(color)
+          .cornerRadius(7)
         Text(title)
-          .font(.title3).fontWeight(.semibold).foregroundColor(color)
+          .font(.headline).foregroundColor(.primary)
         Spacer()
         if let toggle {
           Toggle("", isOn: toggle).labelsHidden()
         }
       }
       if let desc {
-        Text(desc).font(.subheadline).foregroundColor(.secondary)
+        Text(desc).font(.footnote).foregroundColor(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
       content
     }
-    .padding(18)
+    .padding(14)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.10))
-    .cornerRadius(20)
+    .background(Color(uiColor: .secondarySystemGroupedBackground))
+    .cornerRadius(14)
     .overlay(
-      RoundedRectangle(cornerRadius: 20)
-        .stroke(Color.secondary.opacity(0.15), lineWidth: 1))
+      RoundedRectangle(cornerRadius: 14)
+        .stroke(Color.primary.opacity(0.06), lineWidth: 0.5))
   }
 }
 
@@ -663,11 +669,11 @@ private struct ModuleLink<Destination: View>: View {
   var body: some View {
     NavigationLink(destination: destination) {
       Text(title)
-        .font(.body).fontWeight(.medium)
+        .font(.subheadline.weight(.medium))
         .foregroundColor(.primary)
-        .padding(.horizontal, 20).padding(.vertical, 10)
-        .background(Color.primary.opacity(0.08))
-        .cornerRadius(12)
+        .padding(.horizontal, 14).padding(.vertical, 7)
+        .background(Color(uiColor: .tertiarySystemFill))
+        .cornerRadius(10)
     }
     .buttonStyle(.plain)
   }
@@ -1364,8 +1370,9 @@ private struct ToolRow: View {
   var body: some View {
     HStack(spacing: 12) {
       Image(systemName: maoSymbol(icon))
+        .font(.system(size: 14, weight: .semibold))
         .foregroundColor(.white)
-        .frame(width: 30, height: 30)
+        .frame(width: 28, height: 28)
         .background(color)
         .cornerRadius(7)
       Text(title)
@@ -1383,13 +1390,13 @@ private struct ToolsView: View {
             ToolRow(title: "最近请求", icon: "clock.arrow.circlepath",
                     color: .orange)
           }
+          NavigationLink(destination: MitMCaptureListView(model: model)) {
+            ToolRow(title: "明文抓包记录", icon: "lock.open.fill",
+                    color: .teal)
+          }
           NavigationLink(destination: SavedCapturesView()) {
             ToolRow(title: "已保存捕获", icon: "archivebox.fill",
                     color: .brown)
-          }
-          NavigationLink(destination: ConnectionsView(model: model)) {
-            ToolRow(title: "连接列表", icon: "camera.viewfinder",
-                    color: .red)
           }
           NavigationLink(destination: CaptureSettingsView()) {
             ToolRow(title: "捕获设置", icon: "scope", color: .gray)
@@ -1403,9 +1410,6 @@ private struct ToolsView: View {
           NavigationLink(destination: TrafficStatsView(model: model)) {
             ToolRow(title: "流量统计", icon: "chart.bar.fill",
                     color: .blue)
-          }
-          NavigationLink(destination: PiPView(model: model)) {
-            ToolRow(title: "实时浮窗", icon: "pip.fill", color: .indigo)
           }
           NavigationLink(destination: SpeedTestFullView(model: model)) {
             ToolRow(title: "网速测试", icon: "gauge", color: .teal)
@@ -1422,12 +1426,6 @@ private struct ToolsView: View {
           }
           NavigationLink(destination: DiagnosticsView()) {
             ToolRow(title: "网络诊断", icon: "stethoscope", color: .red)
-          }
-          NavigationLink(destination: EventsView(model: model)) {
-            ToolRow(title: "事件", icon: "bell.badge.fill", color: .pink)
-          }
-          NavigationLink(destination: WiFiTimelineView()) {
-            ToolRow(title: "WiFi 时间轴", icon: "wifi", color: .cyan)
           }
           NavigationLink(destination: RouteTableView(model: model)) {
             ToolRow(title: "路由概览", icon: "tablecells", color: .indigo)
@@ -1451,26 +1449,32 @@ private struct ToolsView: View {
           }
         } header: { MaoSectionHeader("规则") }
         Section {
+          NavigationLink(destination: ScriptsView()) {
+            ToolRow(title: "脚本（仅前台）", icon: "function", color: .indigo)
+          }
+          NavigationLink(destination: PiPView(model: model)) {
+            ToolRow(title: "实时浮窗（PiP）", icon: "pip.fill", color: .indigo)
+          }
           NavigationLink(destination: RemoteControllerView()) {
-            ToolRow(title: "远程控制器",
+            ToolRow(title: "远程控制器（局域网）",
                     icon: "antenna.radiowaves.left.and.right",
                     color: .purple)
           }
           NavigationLink(destination: CloudNotifyView()) {
-            ToolRow(title: "云通知", icon: "icloud.and.arrow.up.fill",
+            ToolRow(title: "云通知（iCloud）", icon: "icloud.and.arrow.up.fill",
                     color: .sky)
           }
-          NavigationLink(destination: ScriptsView()) {
-            ToolRow(title: "脚本编辑器", icon: "function", color: .indigo)
+          NavigationLink(destination: EventsView(model: model)) {
+            ToolRow(title: "事件", icon: "bell.badge.fill", color: .pink)
           }
-          NavigationLink(destination: TerminalView()) {
-            ToolRow(title: "终端", icon: "terminal.fill", color: .purple)
+          NavigationLink(destination: WiFiTimelineView()) {
+            ToolRow(title: "WiFi 时间轴", icon: "wifi", color: .cyan)
           }
           NavigationLink(destination: SystemInfoView(model: model)) {
             ToolRow(title: "系统信息", icon: "info.circle.fill",
                     color: .cyan)
           }
-        } header: { MaoSectionHeader("其他") }
+        } header: { MaoSectionHeader("高级 / 实验") }
       }
       .navigationTitle("工具")
     }
@@ -1862,9 +1866,6 @@ private struct SettingsView: View {
           NavigationLink(destination: AdBlockView(model: model)) {
             ToolRow(title: "拦截广告", icon: "hand.raised.fill", color: .red)
           }
-          NavigationLink(destination: ScriptsView()) {
-            ToolRow(title: "脚本", icon: "function", color: .blue)
-          }
           NavigationLink(destination: RewriteView()) {
             ToolRow(title: "HTTP 改写", icon: "hammer.fill", color: .purple)
           }
@@ -1903,9 +1904,6 @@ private struct SettingsView: View {
         Section {
           NavigationLink(destination: NetworkSettingsView(model: model)) {
             ToolRow(title: "网络设置", icon: "antenna.radiowaves.left.and.right", color: .indigo)
-          }
-          NavigationLink(destination: RulesView(model: model)) {
-            ToolRow(title: "规则与 DNS", icon: "globe", color: .green)
           }
           NavigationLink(destination: DNSSettingsView(model: model)) {
             ToolRow(title: "DNS 设置", icon: "network", color: .teal)

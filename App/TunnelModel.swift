@@ -356,8 +356,6 @@ final class TunnelModel: ObservableObject {
   /// live temp rules, MitM-ready) or a missing YAML text.
   var willUseMihomo: Bool {
     useSingBoxEngine && !yamlText.isEmpty
-      && !FeatureStore.shared.mitmReady
-      && FeatureStore.shared.enabledOverridesJSON == "[]"
   }
   @Published var connected = false
   @Published var connecting = false
@@ -2410,23 +2408,30 @@ final class TunnelModel: ObservableObject {
   /// Dashboard numbers from the local clash API the generated config
   /// exposes on 127.0.0.1:9090 (sing-box engine only).
   func fetchStats() async {
-    guard connected,
-      let data = await connectionsData(),
-      let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    else { return }
-    let up = (doc["uploadTotal"] as? NSNumber)?.int64Value ?? 0
-    let down = (doc["downloadTotal"] as? NSNumber)?.int64Value ?? 0
+    guard connected, let data = await connectionsData() else { return }
+    // Parse large /connections JSON off the main thread to avoid UI jank.
+    let parsed: (up: Int64, down: Int64, count: Int)? = await Task.detached(priority: .utility) {
+      guard let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        return nil
+      }
+      let up = (doc["uploadTotal"] as? NSNumber)?.int64Value ?? 0
+      let down = (doc["downloadTotal"] as? NSNumber)?.int64Value ?? 0
+      let count = (doc["connections"] as? [Any])?.count ?? 0
+      return (up, down, count)
+    }.value
+    guard let parsed else { return }
     let now = Date()
     if let last = lastStatsAt {
       let dt = max(now.timeIntervalSince(last), 0.1)
-      uploadSpeed = Int64(Double(max(up - uploadTotal, 0)) / dt)
-      downloadSpeed = Int64(Double(max(down - downloadTotal, 0)) / dt)
+      let newUp = Int64(Double(max(parsed.up - uploadTotal, 0)) / dt)
+      let newDown = Int64(Double(max(parsed.down - downloadTotal, 0)) / dt)
+      if uploadSpeed != newUp { uploadSpeed = newUp }
+      if downloadSpeed != newDown { downloadSpeed = newDown }
     }
     lastStatsAt = now
-    if uploadTotal != up { uploadTotal = up }
-    if downloadTotal != down { downloadTotal = down }
-    let count = (doc["connections"] as? [Any])?.count ?? 0
-    if connectionCount != count { connectionCount = count }
+    if uploadTotal != parsed.up { uploadTotal = parsed.up }
+    if downloadTotal != parsed.down { downloadTotal = parsed.down }
+    if connectionCount != parsed.count { connectionCount = parsed.count }
   }
 
   /// Airports branch on User-Agent: Clash-like UA gets Clash
@@ -3150,6 +3155,38 @@ final class TunnelModel: ObservableObject {
     }
   }
 
+  /// Local decrypted MitM HTTP/HTTPS capture records (op=mitmCaptures).
+  func fetchMitMCaptures() async -> [[String: Any]] {
+    guard let session = manager?.connection as? NETunnelProviderSession,
+      connected,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "mitmCaptures"))
+    else { return [] }
+    return await withCheckedContinuation { cont in
+      do {
+        try session.sendProviderMessage(data) { reply in
+          guard let reply,
+            let list = try? JSONSerialization.jsonObject(with: reply)
+              as? [[String: Any]]
+          else {
+            cont.resume(returning: [])
+            return
+          }
+          cont.resume(returning: list)
+        }
+      } catch {
+        cont.resume(returning: [])
+      }
+    }
+  }
+
+  /// Clear local in-memory MitM capture records (op=clearMitmCaptures).
+  func clearMitMCaptures() {
+    guard let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "clearMitmCaptures"))
+    else { return }
+    try? session.sendProviderMessage(data) { _ in }
+  }
+
   func clearRequestHistory() {
     guard let session = manager?.connection as? NETunnelProviderSession,
       let data = try? JSONEncoder().encode(TunnelRequest(op: "requestClear"))
@@ -3262,6 +3299,16 @@ final class TunnelModel: ObservableObject {
       // 临时规则 inject into the runtime YAML copy only (never
       // persisted): prepended so they win, engine stays Mihomo.
       var effectiveYAML = yamlText
+      let overridesJSON = FeatureStore.shared.enabledOverridesJSON
+      if overridesJSON != "[]" {
+        var ovErr: NSError?
+        let merged = CoreApplyMihomoOverrides(effectiveYAML, overridesJSON, &ovErr)
+        if let ovErr {
+          error = "覆写合并失败: \(ovErr.localizedDescription)"
+          return
+        }
+        if !merged.isEmpty { effectiveYAML = merged }
+      }
       // Prepend order: temp rules > ad whitelist > ad block >
       // module rules > user rules. Runtime copy only.
       var lines: [String] = []
@@ -3293,7 +3340,7 @@ final class TunnelModel: ObservableObject {
              withJSONObject: ["prependRules": lines]),
           let json = String(data: data, encoding: .utf8) {
           var patchErr: NSError?
-          let patched = CorePatchClashYAML(yamlText, json, &patchErr)
+          let patched = CorePatchClashYAML(effectiveYAML, json, &patchErr)
           if patchErr == nil, !patched.isEmpty { effectiveYAML = patched }
         }
       }
@@ -3314,7 +3361,25 @@ final class TunnelModel: ObservableObject {
         let made = try? JSONDecoder().decode([String: String].self, from: data)
       {
         if let runtime = made["yaml"], !runtime.isEmpty {
-          config = "# mao-prepared\n" + runtime
+          var finalRuntime = runtime
+          if FeatureStore.shared.mitmReady {
+            let section = FeatureStore.shared.mitmProfileSection
+            if let sd = try? JSONSerialization.data(withJSONObject: section),
+              let sj = String(data: sd, encoding: .utf8)
+            {
+              var mitmErr: NSError?
+              let patched = CoreApplyMihomoMitM(runtime, sj, &mitmErr)
+              if let mitmErr {
+                error = "MitM 规则注入失败: \(mitmErr.localizedDescription)"
+                return
+              }
+              if !patched.isEmpty {
+                finalRuntime = patched
+                mitmRuntime = FeatureStore.shared.mitmRuntimeJSON(upstreamPort: 18082)
+              }
+            }
+          }
+          config = "# mao-prepared\n" + finalRuntime
         }
         // Nodes the kernel cannot parse (e.g. Snell v4) are
         // dropped by Prepare so one bad node cannot fail the

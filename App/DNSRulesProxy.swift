@@ -2064,7 +2064,7 @@ struct NetworkSettingsView: View {
             .frame(width: 90)
             .onSubmit { saveMixedPort() }
         }
-        Text("混合端口写回配置；扩展内不开放局域网监听（Mihomo 路径只听本机）。重连生效。")
+        Text("混合端口仅监听本机 127.0.0.1（不开放局域网），自动避开保留端口 9090 / 18081–18083。重连生效。")
           .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("混合端口") }
       Section {

@@ -559,6 +559,56 @@ final class FeatureStore: ObservableObject {
     overrides.filter(\.enabled).flatMap { parseModule($0.body).rules }
   }
 
+  /// Enabled module [MITM] hostnames, deduplicated in module order.
+  var enabledModuleMitMHosts: [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for module in overrides where module.enabled {
+      let json = CoreModuleRules(module.body)
+      guard let data = json.data(using: .utf8),
+        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let hosts = doc["mitm_hostnames"] as? [String]
+      else { continue }
+      for h in hosts {
+        let key = h.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty && !seen.contains(key.lowercased()) {
+          seen.insert(key.lowercased())
+          out.append(key)
+        }
+      }
+    }
+    return out
+  }
+
+  /// Enabled module rewrite rules ([URL Rewrite], [Header Rewrite],
+  /// [Body Rewrite], [Map Local]) as raw dictionaries for mitmRuntimeJSON.
+  var enabledModuleRewriteDicts: [[String: Any]] {
+    var out: [[String: Any]] = []
+    for module in overrides where module.enabled {
+      let json = CoreModuleRules(module.body)
+      guard let data = json.data(using: .utf8),
+        let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let rws = doc["rewrites"] as? [[String: Any]]
+      else { continue }
+      out.append(contentsOf: rws)
+    }
+    return out
+  }
+
+  /// Merged MitM hostnames: user list + enabled .sgmodule [MITM] entries.
+  var effectiveMitMHosts: [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for h in (mitmHosts + enabledModuleMitMHosts) {
+      let trimmed = h.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty && !seen.contains(trimmed.lowercased()) {
+        seen.insert(trimmed.lowercased())
+        out.append(trimmed)
+      }
+    }
+    return out
+  }
+
   func updateOverride(_ module: OverrideModule) async -> String {
     guard let url = URL(string: module.url), url.scheme?.hasPrefix("http") == true else {
       return "远程地址无效"
@@ -607,9 +657,7 @@ final class FeatureStore: ObservableObject {
   /// mitm section into the profile at start.
   var mitmReady: Bool {
     mitmMasterOn && !caCertPEM.isEmpty && !caKeyPEM.isEmpty
-      && mitmHosts.contains {
-        !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      }
+      && !effectiveMitMHosts.isEmpty
   }
 
   func setMitM(_ on: Bool) {
@@ -630,7 +678,7 @@ final class FeatureStore: ObservableObject {
 
   /// Profile mitm section for CoreBuildProfile (route rules).
   var mitmProfileSection: [String: Any] {
-    ["enabled": true, "hosts": mitmHosts,
+    ["enabled": true, "hosts": effectiveMitMHosts,
      "skip_verify": mitmSkipVerify, "http2": mitmHTTP2,
      "block_quic": mitmBlockQUIC]
   }
@@ -644,7 +692,7 @@ final class FeatureStore: ObservableObject {
     let d = UserDefaults.standard
     let rewriteOn = d.object(forKey: "feature.rewrite") == nil
       || d.bool(forKey: "feature.rewrite")
-    let rules = rewriteOn
+    let userRules: [[String: Any]] = rewriteOn
       ? rewrites.filter(\.enabled).map { item in
           ["type": item.type, "pattern": item.pattern,
            "replacement": item.replacement, "header": item.header,
@@ -652,8 +700,9 @@ final class FeatureStore: ObservableObject {
            "body": item.body, "enabled": true] as [String: Any]
         }
       : []
+    let rules = userRules + enabledModuleRewriteDicts
     let doc: [String: Any] = [
-      "hosts": mitmHosts, "ca_cert_pem": caCertPEM,
+      "hosts": effectiveMitMHosts, "ca_cert_pem": caCertPEM,
       "ca_key_pem": caKeyPEM, "skip_verify": mitmSkipVerify,
       "http2": mitmHTTP2, "rewrites": rules,
       "listen_port": 18083, "upstream_port": upstreamPort,
@@ -1442,6 +1491,29 @@ private struct RequestDetailView: View {
     }
     .navigationTitle(item.host)
     .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) {
+        Button(copiedCURL ? "已复制" : "复制 cURL") {
+          UIPasteboard.general.string = curlCommand()
+          copiedCURL = true
+        }
+      }
+    }
+  }
+
+  private func curlCommand() -> String {
+    let esc: (String) -> String = { $0.replacingOccurrences(of: "'", with: "'\\''") }
+    var parts = ["curl", "-X", item.method, "'\(esc(item.url))'"]
+    for key in item.reqHeaders.keys.sorted() {
+      let lower = key.lowercased()
+      if lower == "content-length" || lower == "host" { continue }
+      let val = item.reqHeaders[key] ?? ""
+      parts.append("-H '\(esc(key)): \(esc(val))'")
+    }
+    if !item.reqBody.isEmpty && !item.reqBody.hasPrefix("[二进制") {
+      parts.append("--data '\(esc(item.reqBody))'")
+    }
+    return parts.joined(separator: " ")
   }
 
   private func row(_ label: String, _ value: String) -> some View {
@@ -1931,7 +2003,7 @@ struct MitMView: View {
           get: { store.mitmMasterOn },
           set: { store.setMitM($0) }
         ))
-        Text("开启且已生成 CA 并添加至少一个主机名时，下次连接会自动切到 sing-box 回退引擎并在本机 127.0.0.1:18083 执行本地 TLS 解密与重写。")
+        Text("开启且已生成 CA 并配置主机名（含已启用 .sgmodule 的 [MITM] 主机）时，在 Mihomo + tsubasa 引擎下原生运行于本机 127.0.0.1:18083，解密流量经 127.0.0.1:18082 回流原规则与节点。")
           .font(.footnote)
           .foregroundStyle(.secondary)
       } header: { MaoSectionHeader("总开关") }
@@ -2015,6 +2087,9 @@ struct MitMView: View {
       }
 
       Section {
+        NavigationLink("明文抓包记录") {
+          MitMCaptureListView(model: model)
+        }
         if model.connected {
           Button("刷新运行状态") {
             Task { await refreshStats() }
@@ -2405,4 +2480,213 @@ private struct MitMShareSheet: UIViewControllerRepresentable {
     UIActivityViewController(activityItems: items, applicationActivities: nil)
   }
   func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - MitM Local Decrypted Captures
+
+struct MitMCaptureRecord: Identifiable {
+  let id: Int64
+  let time: String
+  let method: String
+  let url: String
+  let host: String
+  let status: Int
+  let durationMS: Int64
+  let reqHeaders: [String: String]
+  let respHeaders: [String: String]
+  let reqBody: String
+  let respBody: String
+  let rewritten: Bool
+  let mocked: Bool
+
+  init?(dict: [String: Any]) {
+    guard let rawID = dict["id"] as? NSNumber else { return nil }
+    id = rawID.int64Value
+    time = dict["time"] as? String ?? ""
+    method = dict["method"] as? String ?? "GET"
+    url = dict["url"] as? String ?? ""
+    host = dict["host"] as? String ?? ""
+    status = (dict["status"] as? NSNumber)?.intValue ?? 0
+    durationMS = (dict["duration_ms"] as? NSNumber)?.int64Value ?? 0
+    reqHeaders = dict["req_headers"] as? [String: String] ?? [:]
+    respHeaders = dict["resp_headers"] as? [String: String] ?? [:]
+    reqBody = dict["req_body"] as? String ?? ""
+    respBody = dict["resp_body"] as? String ?? ""
+    rewritten = (dict["rewritten"] as? Bool) == true
+    mocked = (dict["mocked"] as? Bool) == true
+  }
+
+  var pathSummary: String {
+    guard let u = URL(string: url) else { return url }
+    let p = u.path.isEmpty ? "/" : u.path
+    if let q = u.query, !q.isEmpty { return p + "?" + q }
+    return p
+  }
+}
+
+struct MitMCaptureListView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var items: [MitMCaptureRecord] = []
+  @State private var loading = false
+
+  var body: some View {
+    List {
+      if items.isEmpty {
+        Section {
+          Text(model.connected ? "暂无明文抓包记录（点击右上角刷新）" : "未连接隧道，连接并启用 MitM 后可在此查看本地解密请求")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      } else {
+        Section {
+          ForEach(items) { item in
+            NavigationLink {
+              MitMCaptureDetailView(item: item)
+            } label: {
+              captureRow(item)
+            }
+          }
+        } header: {
+          MaoSectionHeader("最近 \(items.count) 条（仅本机内存）")
+        }
+      }
+    }
+    .navigationTitle("明文抓包记录")
+    .toolbar {
+      ToolbarItemGroup(placement: .topBarTrailing) {
+        Button("清空") {
+          model.clearMitMCaptures()
+          items = []
+        }
+        .disabled(items.isEmpty)
+        Button {
+          Task { await reload() }
+        } label: {
+          Image(systemName: "arrow.clockwise")
+        }
+        .disabled(loading || !model.connected)
+      }
+    }
+    .task {
+      if model.connected { await reload() }
+    }
+  }
+
+  @ViewBuilder
+  private func captureRow(_ item: MitMCaptureRecord) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 6) {
+        Text(item.method)
+          .font(.caption.monospaced().bold())
+          .foregroundStyle(.primary)
+        statusBadge(item.status)
+        if item.mocked {
+          tagBadge("模拟", color: .purple)
+        } else if item.rewritten {
+          tagBadge("重写", color: .orange)
+        }
+        Spacer()
+        Text("\(item.durationMS) ms")
+          .font(.caption2.monospaced())
+          .foregroundStyle(.secondary)
+      }
+      Text(item.host)
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+      Text(item.pathSummary)
+        .font(.caption.monospaced())
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+    .padding(.vertical, 2)
+  }
+
+  @ViewBuilder
+  private func statusBadge(_ code: Int) -> some View {
+    let color: Color = code >= 400 ? .red : (code >= 300 ? .orange : (code >= 200 ? .green : .secondary))
+    Text(code > 0 ? "\(code)" : "-")
+      .font(.caption2.monospaced().bold())
+      .padding(.horizontal, 5)
+      .padding(.vertical, 1)
+      .background(color.opacity(0.18), in: RoundedRectangle(cornerRadius: 4))
+      .foregroundStyle(color)
+  }
+
+  @ViewBuilder
+  private func tagBadge(_ text: String, color: Color) -> some View {
+    Text(text)
+      .font(.caption2.weight(.semibold))
+      .padding(.horizontal, 5)
+      .padding(.vertical, 1)
+      .background(color.opacity(0.18), in: RoundedRectangle(cornerRadius: 4))
+      .foregroundStyle(color)
+  }
+
+  private func reload() async {
+    loading = true
+    defer { loading = false }
+    let raw = await model.fetchMitMCaptures()
+    items = raw.compactMap { MitMCaptureRecord(dict: $0) }
+  }
+}
+
+struct MitMCaptureDetailView: View {
+  let item: MitMCaptureRecord
+  @State private var copiedCURL = false
+
+  var body: some View {
+    List {
+      Section {
+        LabeledContent("方法", value: item.method)
+        LabeledContent("状态码", value: item.status > 0 ? "\(item.status)" : "-")
+        LabeledContent("耗时", value: "\(item.durationMS) ms")
+        LabeledContent("时间", value: item.time)
+        LabeledContent("命中重写", value: item.mocked ? "模拟响应" : (item.rewritten ? "是" : "否"))
+        Text(item.url)
+          .font(.footnote.monospaced())
+          .textSelection(.enabled)
+      } header: { MaoSectionHeader("概览") }
+
+      headerSection(title: "请求头", headers: item.reqHeaders)
+      bodySection(title: "请求体", text: item.reqBody)
+      headerSection(title: "响应头", headers: item.respHeaders)
+      bodySection(title: "响应体", text: item.respBody)
+    }
+    .navigationTitle(item.host)
+    .navigationBarTitleDisplayMode(.inline)
+  }
+
+  @ViewBuilder
+  private func headerSection(title: String, headers: [String: String]) -> some View {
+    Section {
+      if headers.isEmpty {
+        Text("无").font(.footnote).foregroundStyle(.secondary)
+      } else {
+        ForEach(headers.keys.sorted(), id: \.self) { key in
+          VStack(alignment: .leading, spacing: 2) {
+            Text(key)
+              .font(.caption.monospaced().bold())
+              .foregroundStyle(.secondary)
+            Text(headers[key] ?? "")
+              .font(.footnote.monospaced())
+              .textSelection(.enabled)
+          }
+        }
+      }
+    } header: { MaoSectionHeader(title) }
+  }
+
+  @ViewBuilder
+  private func bodySection(title: String, text: String) -> some View {
+    Section {
+      if text.isEmpty {
+        Text("空").font(.footnote).foregroundStyle(.secondary)
+      } else {
+        Text(text)
+          .font(.caption.monospaced())
+          .textSelection(.enabled)
+      }
+    } header: { MaoSectionHeader(title) }
+  }
 }
