@@ -2345,7 +2345,7 @@ final class TunnelModel: ObservableObject {
     delayStatus = "\(groupTag) 已切换为 \(type)，重连生效"
   }
 
-  func yamlGroupType(_ group: Group) -> String {
+  func yamlGroupType(_ group: ProfileDoc.Group) -> String {
     let types = UserDefaults.standard.dictionary(
       forKey: "groupTypes.v1") as? [String: String] ?? [:]
     if let t = types[group.tag] { return t }

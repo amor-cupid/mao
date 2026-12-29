@@ -2165,36 +2165,7 @@ struct RewriteView: View {
         Section {
           let items = store.rewrites.filter { $0.type == sec.type }
           ForEach(items) { item in
-            HStack {
-              Button {
-                editingItem = item
-              } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                  Text(item.pattern)
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                  Text(rewriteSummary(item))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-              }
-              .buttonStyle(.plain)
-              Spacer()
-              Toggle("", isOn: Binding(
-                get: {
-                  store.rewrites.first(where: { $0.id == item.id })?.enabled ?? false
-                },
-                set: { on in
-                  if let idx = store.rewrites.firstIndex(where: { $0.id == item.id }) {
-                    store.rewrites[idx].enabled = on
-                    store.save()
-                  }
-                }
-              ))
-              .labelsHidden()
-            }
+            rewriteRow(item)
           }
           .onDelete { offsets in
             let ids = offsets.map { items[$0].id }
@@ -2204,7 +2175,7 @@ struct RewriteView: View {
           Button(sec.addLabel) {
             addKind = sec.type
           }
-          .foregroundStyle(.accentColor)
+          .foregroundStyle(Color.accentColor)
         } header: { MaoSectionHeader(sec.title) }
       }
 
@@ -2267,6 +2238,43 @@ struct RewriteView: View {
         }
       }
     }
+  }
+
+  @ViewBuilder
+  private func rewriteRow(_ item: RewriteItem) -> some View {
+    HStack {
+      Button {
+        editingItem = item
+      } label: {
+        VStack(alignment: .leading, spacing: 3) {
+          Text(item.pattern)
+            .font(.footnote.monospaced())
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          Text(rewriteSummary(item))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+      }
+      .buttonStyle(.plain)
+      Spacer()
+      Toggle("", isOn: rewriteToggleBinding(item.id))
+        .labelsHidden()
+    }
+  }
+
+  private func rewriteToggleBinding(_ id: String) -> Binding<Bool> {
+    Binding<Bool>(
+      get: {
+        store.rewrites.first(where: { $0.id == id })?.enabled ?? false
+      },
+      set: { (on: Bool) in
+        guard let idx = store.rewrites.firstIndex(where: { $0.id == id }) else { return }
+        store.rewrites[idx].enabled = on
+        store.save()
+      }
+    )
   }
 
   private func rewriteSummary(_ item: RewriteItem) -> String {
