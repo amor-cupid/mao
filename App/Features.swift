@@ -2035,12 +2035,21 @@ struct RemoteControllerView: View {
 private final class MitMCAConfigServer {
   static let shared = MitMCAConfigServer()
   private var listener: NWListener?
+  private var bgTask: UIBackgroundTaskIdentifier = .invalid
+  private var stopWork: DispatchWorkItem?
 
   func serve(mobileConfigData: Data, completion: @escaping (URL?) -> Void) {
     stop()
+    // Keep the app awake briefly while Safari opens and fetches from 127.0.0.1.
+    bgTask = UIApplication.shared.beginBackgroundTask(withName: "mao-ca-server") { [weak self] in
+      self?.stop()
+    }
     let params = NWParameters.tcp
     params.allowLocalEndpointReuse = true
-    guard let ln = try? NWListener(using: params, on: .any) else {
+    // Bind strictly to IPv4 loopback so iOS never blocks/prompts for Local Network access.
+    params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+    guard let ln = try? NWListener(using: params) else {
+      endBackgroundTask()
       completion(nil)
       return
     }
@@ -2053,9 +2062,9 @@ private final class MitMCAConfigServer {
         completed = true
         let url = URL(string: "http://127.0.0.1:\(String(port))/mao-ca.mobileconfig")
         DispatchQueue.main.async { completion(url) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 120) {
-          self?.stop()
-        }
+        let work = DispatchWorkItem { [weak self] in self?.stop() }
+        self?.stopWork = work
+        DispatchQueue.global().asyncAfter(deadline: .now() + 90, execute: work)
       case .failed:
         guard !completed else { return }
         completed = true
@@ -2066,26 +2075,54 @@ private final class MitMCAConfigServer {
       }
     }
     ln.newConnectionHandler = { conn in
-      conn.start(queue: .global())
-      conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+      conn.start(queue: .global(qos: .userInitiated))
+      conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, isComplete, error in
+        if let error {
+          conn.cancel()
+          return
+        }
+        guard let data, !data.isEmpty else {
+          if isComplete { conn.cancel() }
+          return
+        }
+        let reqText = String(data: data, encoding: .utf8) ?? ""
+        let isHead = reqText.hasPrefix("HEAD ")
         var header = "HTTP/1.1 200 OK\r\n"
         header += "Content-Type: application/x-apple-aspen-config\r\n"
-        header += "Content-Disposition: attachment; filename=\"mao-ca.mobileconfig\"\r\n"
+        header += "Content-Disposition: inline; filename=\"mao-ca.mobileconfig\"\r\n"
+        header += "Cache-Control: no-store\r\n"
         header += "Content-Length: \(mobileConfigData.count)\r\n"
         header += "Connection: close\r\n\r\n"
         var payload = Data(header.utf8)
-        payload.append(mobileConfigData)
+        if !isHead {
+          payload.append(mobileConfigData)
+        }
         conn.send(content: payload, completion: .contentProcessed { _ in
-          conn.cancel()
+          // Let Safari finish draining the loopback socket before closing.
+          DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
+            conn.cancel()
+          }
         })
       }
     }
-    ln.start(queue: .global())
+    ln.start(queue: .global(qos: .userInitiated))
   }
 
   func stop() {
+    stopWork?.cancel()
+    stopWork = nil
     listener?.cancel()
     listener = nil
+    endBackgroundTask()
+  }
+
+  private func endBackgroundTask() {
+    guard bgTask != .invalid else { return }
+    let task = bgTask
+    bgTask = .invalid
+    DispatchQueue.main.async {
+      UIApplication.shared.endBackgroundTask(task)
+    }
   }
 }
 
@@ -2124,6 +2161,9 @@ struct MitMView: View {
         if !store.caCertPEM.isEmpty {
           Button("安装证书（Safari 下载描述文件）") {
             installCA()
+          }
+          Button("导出描述文件 (.mobileconfig)") {
+            exportMobileConfig()
           }
           Button("导出 .p12 证书包") {
             exportP12()
@@ -2251,6 +2291,27 @@ struct MitMView: View {
       }
       UIApplication.shared.open(url)
       message = "已打开 Safari 下载描述文件，安装后请开启证书完全信任。"
+    }
+  }
+
+  private func exportMobileConfig() {
+    var err: NSError?
+    let xml = CoreMobileConfig(store.caCertPEM, store.caName.isEmpty ? "mao MitM CA" : store.caName, &err)
+    if let err {
+      message = "生成描述文件失败: \(err.localizedDescription)"
+      return
+    }
+    guard let data = xml.data(using: .utf8) else {
+      message = "描述文件编码失败"
+      return
+    }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("mao-ca.mobileconfig")
+    do {
+      try data.write(to: url, options: .atomic)
+      exportURL = url
+      showShare = true
+    } catch {
+      message = "写入 .mobileconfig 失败: \(error.localizedDescription)"
     }
   }
 
