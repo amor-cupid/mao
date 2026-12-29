@@ -705,6 +705,29 @@ struct ProxyListView: View {
         || node.server.localizedCaseInsensitiveContains(search)
     }
   }
+  // Airport (proxy-provider) nodes exist only in the kernel
+  // while connected; list them from live proxies so the node
+  // list shows everything actually selectable. Group types
+  // and names already in the profile are excluded.
+  private var airportRows: [(name: String, type: String)] {
+    let known = Set(model.profileNodeTags)
+      .union(model.nodes.map(\.name))
+    let groupTypes: Set<String> = [
+      "selector", "urltest", "fallback", "loadbalance",
+      "smart", "direct", "reject", "compatible", "pass",
+      "rematch",
+    ]
+    return model.liveProxies
+      .filter { name, live in
+        !known.contains(name)
+          && !groupTypes.contains(live.type.lowercased())
+          && (search.isEmpty
+            || name.localizedCaseInsensitiveContains(search)
+            || live.type.localizedCaseInsensitiveContains(search))
+      }
+      .map { (name: $0.key, type: $0.value.type) }
+      .sorted { $0.name < $1.name }
+  }
 
   var body: some View {
     List {
@@ -725,6 +748,43 @@ struct ProxyListView: View {
             nodeRow(tag: node.name, node: node, inProfile: false)
           }
         } header: { MaoSectionHeader("手动节点（\(manualRows.count)）") }
+      }
+      if !airportRows.isEmpty {
+        Section {
+          ForEach(airportRows, id: \.name) { row in
+            HStack(spacing: 10) {
+              Image(systemName: model.displayNode?.name == row.name
+                ? "checkmark.circle.fill" : "circle")
+                .foregroundColor(model.displayNode?.name == row.name
+                  ? .green : .secondary)
+              VStack(alignment: .leading, spacing: 3) {
+                Text(row.name).lineLimit(1)
+                protocolBadge(row.type)
+              }
+              Spacer()
+              delayLabel(model: model, tag: row.name)
+              Button(model.testingTags.contains(row.name)
+                     ? "测速中…" : "测速") {
+                model.testDelay(tag: row.name)
+              }
+              .disabled(model.testingTags.contains(row.name))
+              .font(.caption)
+              .buttonStyle(.borderless)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+              // Airport nodes live in the kernel; selecting one
+              // points the main group at it live.
+              let mainGroup = model.liveProxies.keys.first {
+                $0.lowercased() == "proxy"
+              } ?? "PROXY"
+              model.selectGroupMember(groupTag: mainGroup,
+                                      member: row.name)
+            }
+          }
+        } header: {
+          MaoSectionHeader("机场节点（\(airportRows.count)，点选进 PROXY）")
+        }
       }
       Section {
         Text("填机场订阅链接添加：节点自动进 Proxy 组，并按名称正则分到 HK/JP/US/SG/KR/DE/UK 地区自动测速组，filter 可在配置文件 proxy-groups 里改。规则里把域名指向地区组即可按地区分流，如 DOMAIN-SUFFIX,example.jp,JP 日本。")
@@ -780,14 +840,14 @@ struct ProxyListView: View {
     .navigationTitle("代理")
     .searchable(text: $search, prompt: "搜索名称 / 类型 / 服务器")
     .toolbar {
-      ToolbarItem(placement: .navigationBarTrailing) {
-        Menu {
-          Button {
-            adding = true
-          } label: { Label("手动添加", systemImage: "square.and.pencil") }
-          Button {
-            scanning = true
-          } label: { Label("扫码添加", systemImage: "qrcode.viewfinder") }
+      ToolbarItemGroup(placement: .navigationBarTrailing) {
+        Button {
+          scanning = true
+        } label: {
+          Image(systemName: "qrcode.viewfinder")
+        }
+        Button {
+          adding = true
         } label: {
           Image(systemName: "plus")
         }
@@ -820,16 +880,28 @@ struct ProxyListView: View {
     }
   }
 
+  private func protocolBadge(_ type: String) -> some View {
+    Text(type)
+      .font(.caption2).fontWeight(.semibold)
+      .foregroundColor(.secondary)
+      .padding(.horizontal, 6).padding(.vertical, 2)
+      .background(Color.secondary.opacity(0.18))
+      .cornerRadius(5)
+  }
+
   @ViewBuilder
   private func nodeRow(tag: String, node: NodeItem, inProfile: Bool) -> some View {
     HStack(spacing: 10) {
       Image(systemName: model.selected?.raw == node.raw
         ? "checkmark.circle.fill" : "circle")
         .foregroundColor(model.selected?.raw == node.raw ? .green : .secondary)
-      VStack(alignment: .leading, spacing: 2) {
+      VStack(alignment: .leading, spacing: 3) {
         Text(tag).lineLimit(1)
-        Text("\(node.protocolName) · \(node.server):\(String(node.port))")
-          .font(.caption).foregroundColor(.secondary).lineLimit(1)
+        HStack(spacing: 6) {
+          protocolBadge(node.protocolName)
+          Text(node.server)
+            .font(.caption).foregroundColor(.secondary).lineLimit(1)
+        }
         if let remark = model.profile?.node_meta?[tag]?.remark, !remark.isEmpty {
           Text(remark).font(.caption2).foregroundColor(.secondary)
         }
@@ -842,6 +914,15 @@ struct ProxyListView: View {
         .disabled(model.testingTags.contains(tag))
         .font(.caption)
         .buttonStyle(.borderless)
+      if inProfile {
+        Button {
+          editingNode = node
+        } label: {
+          Image(systemName: "chevron.right")
+            .font(.caption).foregroundColor(.secondary)
+        }
+        .buttonStyle(.borderless)
+      }
     }
     .contentShape(Rectangle())
     .onTapGesture {

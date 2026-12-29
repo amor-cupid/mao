@@ -79,8 +79,12 @@ private struct HomeView: View {
   @AppStorage("feature.mitm") private var mitmOn = true
   @AppStorage("feature.script") private var scriptOn = true
   @AppStorage("feature.rewrite") private var rewriteOn = true
+  @State private var exitCity = ""
+  @State private var exitISP = ""
   @State private var exitIP = ""
-  @State private var fetchingIP = false
+  @State private var exitError = ""
+  @State private var fetchingExit = false
+  @State private var exitForNode = ""
   @Environment(\.scenePhase) private var scenePhase
 
   var body: some View {
@@ -358,32 +362,74 @@ private struct HomeView: View {
     }
   }
 
+  // Stash-style proxy card: exit city + ISP up top, tap the
+  // card into the node list. The exit lookup runs from the app,
+  // so while connected it travels through the tunnel and shows
+  // the real egress; disconnected it shows the local egress and
+  // says so. Failure is shown, never silently blank.
   private var exitCard: some View {
-    ModuleCard(icon: "globe.asia.australia.fill", title: "代理",
-               color: .pink,
-               desc: model.connected
-                 ? "当前出口（经隧道查询）"
-                 : "未连接，查到的是本地出口",
-               toggle: nil) {
+    ZStack {
       NavigationLink(destination: ProxyListView(model: model)) {
-        HStack {
-          Text("全部节点").font(.title3)
+        EmptyView()
+      }
+      .opacity(0)
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(alignment: .top) {
+          Image(systemName: "globe.asia.australia.fill")
+            .font(.title2).foregroundColor(.pink)
           Spacer()
-          Text("\(model.profileNodes.count + model.nodes.count) 个")
+          Text(fetchingExit && exitCity.isEmpty
+               ? "查询中…"
+               : (exitCity.isEmpty ? "未查询" : exitCity))
+            .font(.title2).fontWeight(.semibold)
+            .lineLimit(1)
+        }
+        if !exitISP.isEmpty {
+          Text(exitISP)
             .font(.subheadline).foregroundColor(.secondary)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        if !exitError.isEmpty {
+          Text("出口查询失败：\(exitError)，点刷新重试")
+            .font(.footnote).foregroundColor(.red)
+            .lineLimit(2)
+        }
+        HStack {
+          Text("代理").font(.title3).fontWeight(.semibold)
+          Spacer()
+          Text(model.connected
+               ? "经隧道出口\(exitIP.isEmpty ? "" : " · \(exitIP)")"
+               : "未连接 · 本地出口\(exitIP.isEmpty ? "" : " · \(exitIP)")")
+            .font(.subheadline).foregroundColor(.secondary)
+            .lineLimit(1)
+          Button {
+            fetchExitInfo(force: true)
+          } label: {
+            if fetchingExit {
+              ProgressView()
+            } else {
+              Image(systemName: "arrow.clockwise")
+                .font(.subheadline).foregroundColor(.secondary)
+            }
+          }
+          .buttonStyle(.borderless)
+          .disabled(fetchingExit)
           Image(systemName: "chevron.right").font(.subheadline)
             .foregroundColor(.secondary)
         }
       }
-      .foregroundColor(.primary)
-      HStack {
-        Text(exitIP.isEmpty ? "未查询" : exitIP)
-          .font(.title3).fontWeight(.semibold)
-        Spacer()
-        Button(fetchingIP ? "查询中…" : "查出口 IP") { fetchExitIP() }
-          .font(.subheadline)
-          .disabled(fetchingIP)
-      }
+      .padding(16)
+    }
+    .background(Color.secondary.opacity(0.12))
+    .cornerRadius(20)
+    .overlay(
+      RoundedRectangle(cornerRadius: 20)
+        .stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+    .task { fetchExitInfo(force: false) }
+    .onChange(of: model.connected) { _ in fetchExitInfo(force: true) }
+    .onChange(of: model.displayNode?.name ?? "") { _ in
+      if model.connected { fetchExitInfo(force: false) }
     }
   }
 
@@ -410,18 +456,72 @@ private struct HomeView: View {
     }
   }
 
-  private func fetchExitIP() {
-    fetchingIP = true
+  private func fetchExitInfo(force: Bool) {
+    // Re-query when the egress node changes; the same node
+    // keeps its cached city/ISP so scrolling home does not
+    // hammer the lookup service.
+    let key = model.connected ? (model.displayNode?.name ?? "connected")
+                              : "local"
+    if fetchingExit { return }
+    if !force, key == exitForNode, !exitCity.isEmpty { return }
+    fetchingExit = true
     Task {
-      defer { fetchingIP = false }
-      if let url = URL(string: "https://api.ipify.org"),
-        let (data, _) = try? await URLSession.shared.data(from: url),
-        let text = String(data: data, encoding: .utf8)
-      {
-        exitIP = text.trimmingCharacters(in: .whitespacesAndNewlines)
-      } else {
-        exitIP = "查询失败"
+      defer { fetchingExit = false }
+      let config = URLSessionConfiguration.ephemeral
+      config.timeoutIntervalForRequest = 8
+      let session = URLSession(configuration: config)
+      var lastError = "无响应"
+      // Two independent HTTPS sources; the first that answers
+      // with a city wins. Both requests go through the tunnel
+      // while connected (system-wide NE), so this is the real
+      // egress, not the local address.
+      for source in ["https://ipwho.is/?lang=zh-CN",
+                     "https://ipapi.co/json/"] {
+        guard let url = URL(string: source) else { continue }
+        do {
+          let (data, response) = try await session.data(from: url)
+          if let http = response as? HTTPURLResponse,
+            !(200..<300).contains(http.statusCode) {
+            lastError = "HTTP \(http.statusCode)"
+            continue
+          }
+          guard let obj = try JSONSerialization.jsonObject(with: data)
+                  as? [String: Any] else {
+            lastError = "响应无法解析"
+            continue
+          }
+          if let success = obj["success"] as? Bool, !success {
+            lastError = (obj["message"] as? String) ?? "查询被拒"
+            continue
+          }
+          if let failed = obj["error"] as? Bool, failed {
+            lastError = (obj["reason"] as? String) ?? "查询被拒"
+            continue
+          }
+          let city = (obj["city"] as? String) ?? ""
+          let region = (obj["region"] as? String) ?? ""
+          let country = (obj["country"] as? String)
+            ?? (obj["country_name"] as? String) ?? ""
+          let place = [city, region, country]
+            .first { !$0.isEmpty } ?? ""
+          if place.isEmpty {
+            lastError = "响应无位置"
+            continue
+          }
+          let connection = obj["connection"] as? [String: Any]
+          exitCity = city.isEmpty ? place : city
+          exitISP = (connection?["isp"] as? String)
+            ?? (connection?["org"] as? String)
+            ?? (obj["org"] as? String) ?? ""
+          exitIP = (obj["ip"] as? String) ?? ""
+          exitError = ""
+          exitForNode = key
+          return
+        } catch {
+          lastError = error.localizedDescription
+        }
       }
+      exitError = lastError
     }
   }
 }
