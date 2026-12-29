@@ -378,11 +378,16 @@ private struct HomeView: View {
           Image(systemName: "globe.asia.australia.fill")
             .font(.title2).foregroundColor(.pink)
           Spacer()
-          Text(fetchingExit && exitCity.isEmpty
-               ? "查询中…"
-               : (exitCity.isEmpty ? "未查询" : exitCity))
-            .font(.title2).fontWeight(.semibold)
-            .lineLimit(1)
+          // No placeholder words: only the real exit city
+          // shows; while querying a spinner, on failure the
+          // red reason line below.
+          if fetchingExit && exitCity.isEmpty {
+            ProgressView()
+          } else if !exitCity.isEmpty {
+            Text(exitCity)
+              .font(.title2).fontWeight(.semibold)
+              .lineLimit(1)
+          }
         }
         if !exitISP.isEmpty {
           Text(exitISP)
