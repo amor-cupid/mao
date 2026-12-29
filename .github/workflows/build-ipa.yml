@@ -50,21 +50,23 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: bind Go core (yamabiko + sing-box libbox, one runtime)
+      - name: bind Go core (Mihomo + sing-box + yamabiko, one runtime)
         run: |
           go install golang.org/x/mobile/cmd/gomobile@latest
           go install golang.org/x/mobile/cmd/gobind@latest
-          go get golang.org/x/mobile/bind@latest
-          # Pinned sing-box (AnyTLS since 1.12.0); not in go.mod so local
-          # builds never resolve its graph. See core/singbox.go.
+          go get -tool golang.org/x/mobile/cmd/gobind@latest
           go get github.com/sagernet/sing-box@v1.12.7
+          rm -rf /tmp/mihomo
+          git clone --depth 1 --branch v1.19.36 https://github.com/MetaCubeX/mihomo.git /tmp/mihomo
+          git -C /tmp/mihomo apply "$PWD/patches/mihomo/0001-external-outbound.patch"
+          git -C /tmp/mihomo apply "$PWD/patches/mihomo/0002-dns-records.patch"
+          git -C /tmp/mihomo apply "$PWD/patches/mihomo/0003-request-history.patch"
+          go mod edit -replace github.com/metacubex/mihomo=/tmp/mihomo
+          GOFLAGS=-mod=mod go get github.com/metacubex/mihomo@v1.19.36
+          GOFLAGS=-mod=mod go mod tidy
           "$(go env GOPATH)/bin/gomobile" init
-          # Trimmed sing-box: with_quic=hysteria2, with_utls=Reality,
-          # with_gvisor=tun stack for libbox. AnyTLS needs no tag (>=1.12).
-          # Deliberately NOT the default tag list (wireguard/dhcp/acme/
-          # clash-api/naive/tailscale) — extension memory allowance.
           "$(go env GOPATH)/bin/gomobile" bind -target=ios -iosversion=16.0 \
-            -tags "withsingbox with_quic with_utls with_gvisor" \
+            -tags "withsingbox withmihomo with_quic with_utls with_gvisor with_clash_api http2legacy" \
             -o Core.xcframework ./core
           du -sh Core.xcframework
           git checkout -- go.mod go.sum
