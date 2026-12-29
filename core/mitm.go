@@ -77,8 +77,9 @@ type mitmRuntime struct {
 	CAKeyPEM     string        `json:"ca_key_pem"`
 	SkipVerify   bool          `json:"skip_verify"`
 	HTTP2        bool          `json:"http2"`
-	Rewrites     []RewriteRule `json:"rewrites,omitempty"`
-	ListenPort   int           `json:"listen_port,omitempty"`
+	Rewrites     []RewriteRule    `json:"rewrites,omitempty"`
+	Scripts      []MitMScriptRule `json:"scripts,omitempty"`
+	ListenPort   int              `json:"listen_port,omitempty"`
 	UpstreamPort int           `json:"upstream_port,omitempty"`
 }
 
@@ -355,9 +356,102 @@ func formatCaptureBody(raw []byte, contentType string) string {
 	return string(sample)
 }
 
+// MitMScriptRunner is implemented on iOS with JavaScriptCore (lazy, low-memory,
+// zero CGo deps). Passing nil disables script execution cleanly (e.g. Go tests).
+type MitMScriptRunner interface {
+	RunScript(payloadJSON string) string
+}
+
+var (
+	mitmScriptMu     sync.RWMutex
+	mitmScriptRunner MitMScriptRunner
+)
+
+// SetMitMScriptRunner registers or clears the lazy JS evaluator used by MitM.
+func SetMitMScriptRunner(runner MitMScriptRunner) {
+	mitmScriptMu.Lock()
+	mitmScriptRunner = runner
+	mitmScriptMu.Unlock()
+}
+
+func getMitMScriptRunner() MitMScriptRunner {
+	mitmScriptMu.RLock()
+	defer mitmScriptMu.RUnlock()
+	return mitmScriptRunner
+}
+
+type compiledMitMScript struct {
+	rule MitMScriptRule
+	re   *regexp.Regexp
+}
+
+const (
+	mitmDefaultScriptMaxSize = 512 << 10 // 512 KB default cap per script
+	mitmDefaultScriptTimeout = 5         // 5 seconds default timeout
+)
+
+func compileMitMScripts(rules []MitMScriptRule) []compiledMitMScript {
+	var out []compiledMitMScript
+	for _, r := range rules {
+		if !r.Enabled || strings.TrimSpace(r.Code) == "" || r.Pattern == "" {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(r.Type))
+		if kind != "http-request" && kind != "http-response" {
+			continue
+		}
+		re, err := regexp.Compile(r.Pattern)
+		if err != nil {
+			continue
+		}
+		r.Type = kind
+		if r.MaxSize <= 0 || r.MaxSize > mitmMaxBufferedBody {
+			r.MaxSize = mitmDefaultScriptMaxSize
+		}
+		if r.Timeout <= 0 {
+			r.Timeout = mitmDefaultScriptTimeout
+		} else if r.Timeout > 10 {
+			r.Timeout = 10
+		}
+		out = append(out, compiledMitMScript{rule: r, re: re})
+	}
+	return out
+}
+
+type mitmScriptPayload struct {
+	Phase    string             `json:"phase"`
+	Name     string             `json:"name,omitempty"`
+	Code     string             `json:"code"`
+	Argument string             `json:"argument,omitempty"`
+	Timeout  int                `json:"timeout"`
+	Request  mitmScriptRequest  `json:"request"`
+	Response *mitmScriptRespObj `json:"response,omitempty"`
+}
+
+type mitmScriptRequest struct {
+	URL     string            `json:"url"`
+	Method  string            `json:"method"`
+	Headers map[string]string `json:"headers"`
+	Body    string            `json:"body,omitempty"`
+}
+
+type mitmScriptRespObj struct {
+	Status  int               `json:"status,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body,omitempty"`
+}
+
+type mitmScriptResult struct {
+	Abort    bool               `json:"abort,omitempty"`
+	Request  *mitmScriptRequest `json:"request,omitempty"`
+	Response *mitmScriptRespObj `json:"response,omitempty"`
+	Error    string             `json:"error,omitempty"`
+}
+
 type mitmServer struct {
-	cfg      mitmRuntime
-	patterns []mitmHostPattern
+	cfg             mitmRuntime
+	patterns        []mitmHostPattern
+	compiledScripts []compiledMitMScript
 	caCert   *x509.Certificate
 	caKey    any // *rsa.PrivateKey or *ecdsa.PrivateKey
 	listener net.Listener
@@ -416,7 +510,9 @@ func startMitM(configJSON string) (net.Addr, error) {
 		return nil, fmt.Errorf("mitm listen: %w", err)
 	}
 	s := &mitmServer{
-		cfg: cfg, patterns: patterns, caCert: caCert, caKey: caKey,
+		cfg: cfg, patterns: patterns,
+		compiledScripts: compileMitMScripts(cfg.Scripts),
+		caCert: caCert, caKey: caKey,
 		listener: ln, leafs: map[string]*tls.Certificate{},
 	}
 	mitmActive = s
@@ -810,6 +906,125 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 		}
 	}
 
+	// Phase 1 http-request JS scripts (lazy: only invoked on regex match).
+	if runner := getMitMScriptRunner(); runner != nil && len(s.compiledScripts) > 0 {
+		reqHdrMap := map[string]string{}
+		for k := range r.Header {
+			reqHdrMap[k] = r.Header.Get(k)
+		}
+		for _, cs := range s.compiledScripts {
+			if cs.rule.Type != "http-request" || (!cs.re.MatchString(rawURL) && !cs.re.MatchString(origURL)) {
+				continue
+			}
+			reqBodyStr := ""
+			if cs.rule.RequiresBody && len(body) > 0 {
+				if len(body) > cs.rule.MaxSize {
+					continue // enforce max-size cap for NE memory safety
+				}
+				reqBodyStr = string(body)
+			}
+			payload := mitmScriptPayload{
+				Phase:    "http-request",
+				Name:     cs.rule.Name,
+				Code:     cs.rule.Code,
+				Argument: cs.rule.Argument,
+				Timeout:  cs.rule.Timeout,
+				Request: mitmScriptRequest{
+					URL:     rawURL,
+					Method:  r.Method,
+					Headers: reqHdrMap,
+					Body:    reqBodyStr,
+				},
+			}
+			pb, err := json.Marshal(payload)
+			if err != nil {
+				continue
+			}
+			outStr := runner.RunScript(string(pb))
+			if outStr == "" {
+				continue
+			}
+			var sres mitmScriptResult
+			if json.Unmarshal([]byte(outStr), &sres) != nil {
+				continue
+			}
+			if sres.Abort {
+				recordMitMCapture(MitMCapture{
+					Method:     r.Method,
+					URL:        origURL,
+					Host:       hostname,
+					Status:     403,
+					DurationMS: time.Since(startTime).Milliseconds(),
+					ReqHeaders: reqHeadersSnap,
+					ReqBody:    formatCaptureBody(body, reqContentType),
+					RespBody:   "[script aborted]",
+					Rewritten:  true,
+					Mocked:     true,
+				})
+				w.WriteHeader(403)
+				return
+			}
+			if sres.Response != nil {
+				status := sres.Response.Status
+				if status < 100 || status > 599 {
+					status = 200
+				}
+				mockHeaders := http.Header{}
+				for k, v := range sres.Response.Headers {
+					mockHeaders.Set(http.CanonicalHeaderKey(k), v)
+				}
+				if mockHeaders.Get("Content-Type") == "" {
+					trimmed := strings.TrimSpace(sres.Response.Body)
+					if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+						mockHeaders.Set("Content-Type", "application/json; charset=utf-8")
+					} else {
+						mockHeaders.Set("Content-Type", "text/plain; charset=utf-8")
+					}
+				}
+				mockHeaders.Set("Content-Length", strconv.Itoa(len(sres.Response.Body)))
+				for k, vs := range mockHeaders {
+					for _, v := range vs {
+						w.Header().Add(k, v)
+					}
+				}
+				recordMitMCapture(MitMCapture{
+					Method:      r.Method,
+					URL:         origURL,
+					Host:        hostname,
+					Status:      status,
+					DurationMS:  time.Since(startTime).Milliseconds(),
+					ReqHeaders:  reqHeadersSnap,
+					RespHeaders: canonicalHeaderMap(mockHeaders),
+					ReqBody:     formatCaptureBody(body, reqContentType),
+					RespBody:    formatCaptureBody([]byte(sres.Response.Body), mockHeaders.Get("Content-Type")),
+					Rewritten:   true,
+					Mocked:      true,
+				})
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, sres.Response.Body)
+				return
+			}
+			if sres.Request != nil {
+				reqRewritten = true
+				if sres.Request.URL != "" {
+					rawURL = sres.Request.URL
+				}
+				if sres.Request.Headers != nil {
+					reqHdrMap = sres.Request.Headers
+					for k := range r.Header {
+						r.Header.Del(k)
+					}
+					for k, v := range sres.Request.Headers {
+						r.Header.Set(http.CanonicalHeaderKey(k), v)
+					}
+				}
+				if cs.rule.RequiresBody && sres.Request.Body != "" {
+					body = []byte(sres.Request.Body)
+				}
+			}
+		}
+	}
+
 	target, err := url.Parse(rawURL)
 	if err != nil || target.Host == "" {
 		target = &url.URL{Scheme: scheme, Host: hostname, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
@@ -839,7 +1054,16 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 			hasBodyRewrite = true
 		}
 	}
-	if hasBodyRewrite {
+	hasRespScript := false
+	if getMitMScriptRunner() != nil && len(s.compiledScripts) > 0 {
+		for _, cs := range s.compiledScripts {
+			if cs.rule.Type == "http-response" && (cs.re.MatchString(rawURL) || cs.re.MatchString(origURL)) {
+				hasRespScript = true
+				break
+			}
+		}
+	}
+	if hasBodyRewrite || hasRespScript {
 		upReq.Header.Set("Accept-Encoding", "identity")
 	}
 
@@ -936,6 +1160,87 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 					respBody = bodyRe.ReplaceAll(respBody, []byte(rule.Value))
 				} else {
 					respBody = bytes.ReplaceAll(respBody, []byte(rule.Replacement), []byte(rule.Value))
+				}
+			}
+		}
+	}
+	// Phase 1 http-response JS scripts (lazy, bounded by max-size).
+	if hasRespScript && len(respBody) > 0 {
+		if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+			if gr, err := gzip.NewReader(bytes.NewReader(respBody)); err == nil {
+				if decoded, err := io.ReadAll(io.LimitReader(gr, mitmMaxBufferedBody)); err == nil {
+					respBody = decoded
+					resp.Header.Del("Content-Encoding")
+				}
+				gr.Close()
+			}
+		}
+	}
+	if runner := getMitMScriptRunner(); runner != nil && hasRespScript {
+		reqHdrMap := map[string]string{}
+		for k := range r.Header {
+			reqHdrMap[k] = r.Header.Get(k)
+		}
+		respHdrMap := map[string]string{}
+		for k := range resp.Header {
+			respHdrMap[k] = resp.Header.Get(k)
+		}
+		for _, cs := range s.compiledScripts {
+			if cs.rule.Type != "http-response" || (!cs.re.MatchString(rawURL) && !cs.re.MatchString(origURL)) {
+				continue
+			}
+			respBodyStr := ""
+			if cs.rule.RequiresBody && len(respBody) > 0 {
+				if len(respBody) > cs.rule.MaxSize {
+					continue // enforce max-size cap for NE memory safety
+				}
+				respBodyStr = string(respBody)
+			}
+			payload := mitmScriptPayload{
+				Phase:    "http-response",
+				Name:     cs.rule.Name,
+				Code:     cs.rule.Code,
+				Argument: cs.rule.Argument,
+				Timeout:  cs.rule.Timeout,
+				Request: mitmScriptRequest{
+					URL:     rawURL,
+					Method:  r.Method,
+					Headers: reqHdrMap,
+				},
+				Response: &mitmScriptRespObj{
+					Status:  resp.StatusCode,
+					Headers: respHdrMap,
+					Body:    respBodyStr,
+				},
+			}
+			pb, err := json.Marshal(payload)
+			if err != nil {
+				continue
+			}
+			outStr := runner.RunScript(string(pb))
+			if outStr == "" {
+				continue
+			}
+			var sres mitmScriptResult
+			if json.Unmarshal([]byte(outStr), &sres) != nil {
+				continue
+			}
+			if sres.Response != nil {
+				bodyRewritten = true
+				if sres.Response.Status >= 100 && sres.Response.Status <= 599 {
+					resp.StatusCode = sres.Response.Status
+				}
+				if sres.Response.Headers != nil {
+					respHdrMap = sres.Response.Headers
+					for k := range resp.Header {
+						resp.Header.Del(k)
+					}
+					for k, v := range sres.Response.Headers {
+						resp.Header.Set(http.CanonicalHeaderKey(k), v)
+					}
+				}
+				if cs.rule.RequiresBody && sres.Response.Body != "" {
+					respBody = []byte(sres.Response.Body)
 				}
 			}
 		}

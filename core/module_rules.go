@@ -5,18 +5,22 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
-// Surge-style module parsing for the 模块 page. Supports:
-//   - [Rule] (or bare rule lines) mapped to Clash rule syntax
-//   - [MITM] hostname entries (%APPEND%, %INSERT%, wildcards, exclusions)
-//   - [URL Rewrite] redirects and reject* mock rules
+// Surge (.sgmodule INI) and Stash (.stoverride YAML) module parsing for the 模块 page.
+// Supports:
+//   - [Rule] (or bare rule lines / YAML rules) mapped to Clash rule syntax
+//   - [MITM] hostname entries (%APPEND%, %INSERT%, wildcards, exclusions) / YAML mitm.hostname
+//   - [URL Rewrite] / YAML http.rewrite or rewrite redirects and reject* mock rules
 //   - [Header Rewrite] header-add / header-replace / header-del
 //   - [Body Rewrite] http-response regex/literal body replacements
 //   - [Map Local] local mock responses
+//   - [Script] / YAML http.script + script-providers (http-request and http-response)
 //
-// [Script] and other unknown sections are reported honestly in
-// unsupported and never silently pretended to execute.
+// Unsupported script types (e.g. cron in background) and unknown sections are
+// reported honestly in unsupported and never silently pretended to execute.
 
 var moduleRuleKinds = map[string]bool{
 	"DOMAIN": true, "DOMAIN-SUFFIX": true, "DOMAIN-KEYWORD": true,
@@ -32,29 +36,59 @@ var supportedModuleSections = map[string]bool{
 	"header rewrite": true,
 	"body rewrite":   true,
 	"map local":      true,
+	"script":         true,
+}
+
+// MitMScriptRule describes one Phase 1 HTTP request/response JS script rule
+// parsed from a .sgmodule [Script] section or a .stoverride http.script list.
+type MitMScriptRule struct {
+	Name         string `json:"name,omitempty"`
+	Type         string `json:"type"` // "http-request" or "http-response"
+	Pattern      string `json:"pattern"`
+	ScriptPath   string `json:"script_path"`
+	Code         string `json:"code,omitempty"`
+	RequiresBody bool   `json:"requires_body,omitempty"`
+	MaxSize      int    `json:"max_size,omitempty"`
+	Timeout      int    `json:"timeout,omitempty"`
+	Argument     string `json:"argument,omitempty"`
+	Enabled      bool   `json:"enabled"`
 }
 
 type moduleParseResult struct {
-	Rules         []string      `json:"rules"`
-	Skipped       []string      `json:"skipped"`
-	Unsupported   []string      `json:"unsupported"`
-	Name          string        `json:"name"`
-	Desc          string        `json:"desc,omitempty"`
-	MitMHostnames []string      `json:"mitm_hostnames,omitempty"`
-	Rewrites      []RewriteRule `json:"rewrites,omitempty"`
+	Rules         []string         `json:"rules"`
+	Skipped       []string         `json:"skipped"`
+	Unsupported   []string         `json:"unsupported"`
+	Name          string           `json:"name"`
+	Desc          string           `json:"desc,omitempty"`
+	MitMHostnames []string         `json:"mitm_hostnames,omitempty"`
+	Rewrites      []RewriteRule    `json:"rewrites,omitempty"`
+	Scripts       []MitMScriptRule `json:"scripts,omitempty"`
 }
 
-// ModuleRules parses Surge-style module text and returns JSON with
-// rules, skipped, unsupported, name, desc, mitm_hostnames, and rewrites.
+// ModuleRules parses Surge-style (.sgmodule) or Stash-style (.stoverride YAML)
+// module text and returns JSON with rules, skipped, unsupported, name, desc,
+// mitm_hostnames, rewrites, and scripts.
 func ModuleRules(text string) string {
 	res := moduleParseResult{
 		Rules:       []string{},
 		Skipped:     []string{},
 		Unsupported: []string{},
 	}
+	if looksLikeYAMLOverride(text) {
+		if parseYAMLOverride(text, &res) {
+			out, _ := json.Marshal(res)
+			return string(out)
+		}
+	}
 	section := ""
 	seenUnsupported := map[string]bool{}
 	seenHosts := map[string]bool{}
+	addUnsupported := func(label string) {
+		if label != "" && !seenUnsupported[label] {
+			seenUnsupported[label] = true
+			res.Unsupported = append(res.Unsupported, label)
+		}
+	}
 	for i, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
 		if strings.HasPrefix(line, "#!name") {
@@ -74,9 +108,8 @@ func ModuleRules(text string) string {
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			section = strings.ToLower(strings.Trim(line, "[] "))
-			if !supportedModuleSections[section] && !seenUnsupported[section] {
-				seenUnsupported[section] = true
-				res.Unsupported = append(res.Unsupported, section)
+			if !supportedModuleSections[section] {
+				addUnsupported(section)
 			}
 			continue
 		}
@@ -123,12 +156,363 @@ func ModuleRules(text string) string {
 			} else {
 				res.Skipped = append(res.Skipped, lineNo)
 			}
+		case "script":
+			sc, unsup, ok := parseModuleScriptLine(line)
+			if unsup != "" {
+				addUnsupported(unsup)
+				continue
+			}
+			if ok {
+				res.Scripts = append(res.Scripts, sc)
+			} else {
+				res.Skipped = append(res.Skipped, lineNo)
+			}
 		default:
 			continue
 		}
 	}
 	out, _ := json.Marshal(res)
 	return string(out)
+}
+
+func looksLikeYAMLOverride(text string) bool {
+	hasSection := false
+	hasYAMLKey := false
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			hasSection = true
+			break
+		}
+		// Only check top-level (non-indented) YAML keys.
+		if len(raw) > 0 && raw[0] != ' ' && raw[0] != '\t' {
+			if idx := strings.Index(line, ":"); idx > 0 {
+				k := strings.ToLower(strings.TrimSpace(line[:idx]))
+				switch k {
+				case "name", "desc", "mitm", "http", "rewrite", "script-providers", "rules":
+					hasYAMLKey = true
+				}
+			}
+		}
+	}
+	return !hasSection && hasYAMLKey
+}
+
+func parseYAMLOverride(text string, res *moduleParseResult) bool {
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(text), &doc); err != nil || len(doc) == 0 {
+		return false
+	}
+	seenHosts := map[string]bool{}
+	seenUnsupported := map[string]bool{}
+	addHost := func(h string) {
+		for _, marker := range []string{"%APPEND%", "%INSERT%", "%append%", "%insert%"} {
+			h = strings.ReplaceAll(h, marker, "")
+		}
+		for _, item := range strings.Split(h, ",") {
+			t := strings.TrimSpace(item)
+			if t != "" && !seenHosts[t] {
+				seenHosts[t] = true
+				res.MitMHostnames = append(res.MitMHostnames, t)
+			}
+		}
+	}
+	addUnsupported := func(label string) {
+		if label != "" && !seenUnsupported[label] {
+			seenUnsupported[label] = true
+			res.Unsupported = append(res.Unsupported, label)
+		}
+	}
+
+	if n := scalarString(doc["name"]); n != "" {
+		res.Name = n
+	}
+	if d := scalarString(doc["desc"]); d != "" {
+		res.Desc = d
+	}
+
+	// mitm.hostname (string or []any)
+	if mitm, ok := doc["mitm"].(map[string]any); ok {
+		if rawHosts, exists := mitm["hostname"]; exists {
+			switch v := rawHosts.(type) {
+			case string:
+				addHost(v)
+			case []any:
+				for _, item := range v {
+					if s := scalarString(item); s != "" {
+						addHost(s)
+					}
+				}
+			}
+		}
+	}
+
+	// rules ([]any of strings)
+	if rules, ok := doc["rules"].([]any); ok {
+		for i, item := range rules {
+			line := strings.TrimSpace(scalarString(item))
+			if line == "" {
+				continue
+			}
+			if r, ok := parseModuleRuleLine(line); ok {
+				res.Rules = append(res.Rules, r)
+			} else {
+				res.Skipped = append(res.Skipped, "rules["+itoa(i)+"]: "+line)
+			}
+		}
+	}
+
+	// rewrite (top-level or http.rewrite)
+	parseRewriteList := func(list []any) {
+		for i, item := range list {
+			line := strings.TrimSpace(scalarString(item))
+			if line == "" {
+				continue
+			}
+			if rw, ok := parseModuleURLRewrite(line); ok {
+				res.Rewrites = append(res.Rewrites, rw)
+			} else if rw, ok := parseModuleHeaderRewrite(line); ok {
+				res.Rewrites = append(res.Rewrites, rw)
+			} else if rw, ok := parseModuleBodyRewrite(line); ok {
+				res.Rewrites = append(res.Rewrites, rw)
+			} else {
+				res.Skipped = append(res.Skipped, "rewrite["+itoa(i)+"]: "+line)
+			}
+		}
+	}
+	if list, ok := doc["rewrite"].([]any); ok {
+		parseRewriteList(list)
+	}
+
+	// script-providers: name -> {url: ..., ...}
+	providerURLs := map[string]string{}
+	if sp, ok := doc["script-providers"].(map[string]any); ok {
+		for name, raw := range sp {
+			if m, ok := raw.(map[string]any); ok {
+				if u := strings.TrimSpace(scalarString(m["url"])); u != "" {
+					providerURLs[name] = u
+				}
+			}
+		}
+	}
+
+	// http section: http.mitm, http.rewrite, http.script
+	if httpSec, ok := doc["http"].(map[string]any); ok {
+		if rawHosts, exists := httpSec["mitm"]; exists {
+			switch v := rawHosts.(type) {
+			case string:
+				addHost(v)
+			case []any:
+				for _, item := range v {
+					if s := scalarString(item); s != "" {
+						addHost(s)
+					}
+				}
+			}
+		}
+		if list, ok := httpSec["rewrite"].([]any); ok {
+			parseRewriteList(list)
+		}
+		if scripts, ok := httpSec["script"].([]any); ok {
+			for i, item := range scripts {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				kind := strings.ToLower(strings.TrimSpace(scalarString(m["type"])))
+				if kind == "" {
+					kind = "http-response"
+				}
+				switch kind {
+				case "request":
+					kind = "http-request"
+				case "response":
+					kind = "http-response"
+				}
+				if kind != "http-request" && kind != "http-response" {
+					addUnsupported("script:" + kind)
+					continue
+				}
+				name := strings.TrimSpace(scalarString(m["name"]))
+				pattern := strings.TrimSpace(scalarString(m["match"]))
+				if pattern == "" {
+					pattern = strings.TrimSpace(scalarString(m["pattern"]))
+				}
+				scriptPath := strings.TrimSpace(scalarString(m["script-path"]))
+				if scriptPath == "" && name != "" {
+					scriptPath = providerURLs[name]
+				}
+				if scriptPath == "" {
+					res.Skipped = append(res.Skipped, "http.script["+itoa(i)+"]: missing script-path/provider")
+					continue
+				}
+				reqBody := parseBoolish(m["require-body"]) || parseBoolish(m["requires-body"])
+				maxSize := parseIntish(m["max-size"], 0)
+				timeout := parseIntish(m["timeout"], 0)
+				arg := scalarString(m["argument"])
+				res.Scripts = append(res.Scripts, MitMScriptRule{
+					Name:         name,
+					Type:         kind,
+					Pattern:      pattern,
+					ScriptPath:   scriptPath,
+					RequiresBody: reqBody,
+					MaxSize:      maxSize,
+					Timeout:      timeout,
+					Argument:     arg,
+					Enabled:      true,
+				})
+			}
+		}
+	}
+
+	// Top-level cron / tiles reported honestly as unsupported in background.
+	if _, ok := doc["cron"]; ok {
+		addUnsupported("script:cron")
+	}
+	if _, ok := doc["tiles"]; ok {
+		addUnsupported("tiles")
+	}
+	return true
+}
+
+func parseModuleScriptLine(line string) (MitMScriptRule, string, bool) {
+	eq := strings.Index(line, "=")
+	if eq < 0 {
+		return MitMScriptRule{}, "", false
+	}
+	name := strings.TrimSpace(line[:eq])
+	rest := strings.TrimSpace(line[eq+1:])
+	if rest == "" {
+		return MitMScriptRule{}, "", false
+	}
+	params := splitCSVRespectQuotes(rest)
+	kv := map[string]string{}
+	for _, p := range params {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		kIdx := strings.Index(p, "=")
+		if kIdx < 0 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(p[:kIdx]))
+		v := strings.TrimSpace(p[kIdx+1:])
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		kv[k] = v
+	}
+	kind := strings.ToLower(strings.TrimSpace(kv["type"]))
+	if kind == "" {
+		return MitMScriptRule{}, "", false
+	}
+	switch kind {
+	case "http-request", "http-response":
+	default:
+		return MitMScriptRule{}, "script:" + kind, false
+	}
+	scriptPath := kv["script-path"]
+	if scriptPath == "" {
+		return MitMScriptRule{}, "", false
+	}
+	reqBody := parseBoolString(kv["requires-body"]) || parseBoolString(kv["require-body"])
+	maxSize, _ := strconv.Atoi(kv["max-size"])
+	timeout, _ := strconv.Atoi(kv["timeout"])
+	return MitMScriptRule{
+		Name:         name,
+		Type:         kind,
+		Pattern:      kv["pattern"],
+		ScriptPath:   scriptPath,
+		RequiresBody: reqBody,
+		MaxSize:      maxSize,
+		Timeout:      timeout,
+		Argument:     kv["argument"],
+		Enabled:      true,
+	}, "", true
+}
+
+func splitCSVRespectQuotes(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if c == '\\' && quote != 0 {
+			escaped = true
+			cur.WriteByte(c)
+			continue
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			cur.WriteByte(c)
+			continue
+		}
+		if c == ',' {
+			out = append(out, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	out = append(out, cur.String())
+	return out
+}
+
+func parseBoolString(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseBoolish(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case int:
+		return x != 0
+	case int64:
+		return x != 0
+	case string:
+		return parseBoolString(x)
+	default:
+		return false
+	}
+}
+
+func parseIntish(v any, def int) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
+			return n
+		}
+	}
+	return def
 }
 
 func parseModuleRuleLine(line string) (string, bool) {

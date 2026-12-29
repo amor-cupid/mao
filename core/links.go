@@ -369,16 +369,41 @@ func (n *Node) YamabikoConfig() (string, error) {
 const TsubasaSocksPort = 18081
 
 // YamabikoProxyConfig renders proxy-mode TOML (no adapter): the
-// extension runs it beside sing-box so tsubasa is selectable in
+// extension runs it beside mihomo/sing-box so tsubasa is selectable in
 // strategy groups like any other outbound.
+// yamabiko rejects `nodes = [...]` in socks-listen mode, so emit the
+// explicit `password` + `exits = ["name=host:port"]` form it requires.
 func (n *Node) YamabikoProxyConfig() (string, error) {
 	if n.Protocol != "tsubasa" {
 		return "", fmt.Errorf("node %s is not tsubasa", n.Name)
 	}
+	port := n.Port
+	if port == 0 {
+		port = 15300
+	}
+	password := n.Password
+	obfsEnabled := true
+	if u, err := url.Parse(sanitizeTsubasaLink(n.Raw)); err == nil {
+		if password == "" && u.User != nil {
+			password = u.User.Username()
+		}
+		switch strings.ToLower(strings.TrimSpace(u.Query().Get("obfs"))) {
+		case "0", "false", "off", "none":
+			obfsEnabled = false
+		}
+	}
+	exitName := strings.TrimSpace(strings.ReplaceAll(n.Name, "=", "-"))
+	if exitName == "" {
+		exitName = "exit"
+	}
+	hostPort := net.JoinHostPort(n.Server, strconv.Itoa(port))
 	var b strings.Builder
-	fmt.Fprintf(&b, "nodes = [%q]\n", sanitizeTsubasaLink(n.Raw))
+	if password != "" {
+		fmt.Fprintf(&b, "password = %q\n", password)
+	}
+	fmt.Fprintf(&b, "exits = [%q]\n", exitName+"="+hostPort)
 	fmt.Fprintf(&b, "socks-listen = \"127.0.0.1:%d\"\n", TsubasaSocksPort)
-	b.WriteString("\n[fec]\nenabled = true\n\n[obfs]\nenabled = true\n")
+	fmt.Fprintf(&b, "\n[fec]\nenabled = true\n\n[obfs]\nenabled = %t\n", obfsEnabled)
 	return b.String(), nil
 }
 
