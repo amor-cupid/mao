@@ -249,10 +249,19 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 		delete(tun, "file-descriptor")
 	}
 	doc["tun"] = tun
-	// Inbound listeners the extension does not own: a stale
-	// mixed-port/dns listen bind failure must not kill start,
-	// and allow-lan is off anyway. TUN + clash API only.
-	for _, k := range []string{"mixed-port", "port", "socks-port",
+	// Preserve a valid loopback mixed-port when configured by the user,
+	// avoiding reserved internal ports (clash API 9090, tsubasa 18081,
+	// MitM upstream 18082, MitM listen 18083). Always pin allow-lan off.
+	if rawPort, hasMP := doc["mixed-port"]; hasMP {
+		port := intFromAny(rawPort, 0)
+		if port < 1024 || port > 65535 || port == 9090 ||
+			port == TsubasaSocksPort || port == MitMUpstreamPort || port == MitMListenPort {
+			delete(doc, "mixed-port")
+		} else {
+			doc["mixed-port"] = port
+		}
+	}
+	for _, k := range []string{"port", "socks-port",
 		"redir-port", "tproxy-port", "bind-address"} {
 		delete(doc, k)
 	}
@@ -394,7 +403,7 @@ var mihomoProxyTypes = map[string]bool{
 	"vmess": true, "vless": true, "snell": true, "trojan": true,
 	"hysteria": true, "hysteria2": true, "wireguard": true,
 	"tuic": true, "direct": true, "dns": true, "reject": true,
-	"ssh": true, "mieru": true, "anytls": true, "tsubasa": true,
+	"ssh": true, "mieru": true, "anytls": true, "tsubasa": true, "mitm": true,
 }
 
 var proxyTypeAliases = map[string]string{
@@ -541,4 +550,443 @@ func dropUnsupportedProxies(doc map[string]any) []string {
 		}
 	}
 	return dropped
+}
+
+// ApplyMihomoMitM injects the loopback MitM upstream mixed listener
+// (127.0.0.1:18082), the raw-TCP mao-mitm outbound (127.0.0.1:18083),
+// and loop-guarded intercept rules into prepared Mihomo runtime YAML.
+// Decrypted traffic re-enters through the mitm-upstream listener and
+// bypasses the MitM rules via NOT(IN-NAME,mitm-upstream), continuing
+// through normal Clash rules, proxy groups, and tsubasa nodes.
+func ApplyMihomoMitM(yamlText, mitmJSON string) (string, error) {
+	if strings.TrimSpace(mitmJSON) == "" {
+		return yamlText, nil
+	}
+	var m ProfileMitM
+	if err := json.Unmarshal([]byte(mitmJSON), &m); err != nil {
+		return "", fmt.Errorf("mitm json: %w", err)
+	}
+	if !m.Enabled {
+		return yamlText, nil
+	}
+	mitmRules := buildMihomoMitMRules(&m)
+	if len(mitmRules) == 0 {
+		return yamlText, nil
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+		return "", fmt.Errorf("yaml: %w", err)
+	}
+	if doc == nil {
+		return "", fmt.Errorf("yaml: empty config")
+	}
+
+	// Ensure loopback upstream mixed listener exists once.
+	listeners, _ := doc["listeners"].([]any)
+	hasUpstream := false
+	for _, raw := range listeners {
+		if l, ok := raw.(map[string]any); ok && scalarString(l["name"]) == "mitm-upstream" {
+			hasUpstream = true
+			break
+		}
+	}
+	if !hasUpstream {
+		listeners = append(listeners, map[string]any{
+			"name":   "mitm-upstream",
+			"type":   "mixed",
+			"port":   MitMUpstreamPort,
+			"listen": "127.0.0.1",
+		})
+		doc["listeners"] = listeners
+	}
+
+	// Ensure mao-mitm outbound exists once.
+	proxies, _ := doc["proxies"].([]any)
+	hasMitMProxy := false
+	for _, raw := range proxies {
+		if px, ok := raw.(map[string]any); ok && scalarString(px["name"]) == "mao-mitm" {
+			hasMitMProxy = true
+			break
+		}
+	}
+	if !hasMitMProxy {
+		proxies = append(proxies, map[string]any{
+			"name":   "mao-mitm",
+			"type":   "mitm",
+			"server": "127.0.0.1",
+			"port":   MitMListenPort,
+		})
+		doc["proxies"] = proxies
+	}
+
+	// Prepend MitM rules so they win over user rules and MATCH,PROXY.
+	existingRules, _ := doc["rules"].([]any)
+	prepended := make([]any, 0, len(mitmRules)+len(existingRules))
+	for _, r := range mitmRules {
+		prepended = append(prepended, r)
+	}
+	prepended = append(prepended, existingRules...)
+	doc["rules"] = prepended
+
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// buildMihomoMitMRules compiles ProfileMitM host patterns into Mihomo
+// logic rules with exclusions and IN-NAME loop prevention.
+func buildMihomoMitMRules(m *ProfileMitM) []string {
+	patterns := parseMitMHosts(m.Hosts)
+	var incTerms, excTerms []string
+	for _, pt := range patterns {
+		kind := "DOMAIN"
+		if pt.wild {
+			kind = "DOMAIN-SUFFIX"
+		}
+		term := "(" + kind + "," + pt.suffix + ")"
+		if pt.exclude {
+			excTerms = append(excTerms, term)
+		} else {
+			incTerms = append(incTerms, term)
+		}
+	}
+	if len(incTerms) == 0 {
+		return nil
+	}
+	incExpr := incTerms[0]
+	if len(incTerms) > 1 {
+		incExpr = "(OR,(" + strings.Join(incTerms, ",") + "))"
+	}
+	clauses := []string{incExpr}
+	if len(excTerms) == 1 {
+		clauses = append(clauses, "(NOT,("+excTerms[0]+"))")
+	} else if len(excTerms) > 1 {
+		clauses = append(clauses, "(NOT,((OR,("+strings.Join(excTerms, ",")+"))))")
+	}
+	loopGuard := "(NOT,((IN-NAME,mitm-upstream)))"
+	var out []string
+	if m.BlockQUIC {
+		q := append(append([]string{}, clauses...), "(NETWORK,UDP)", "(DST-PORT,443)", loopGuard)
+		out = append(out, "AND,("+strings.Join(q, ",")+"),REJECT")
+	}
+	t := append(append([]string{}, clauses...), "(NETWORK,TCP)", "(OR,((DST-PORT,80),(DST-PORT,443)))", loopGuard)
+	out = append(out, "AND,("+strings.Join(t, ",")+"),mao-mitm")
+	return out
+}
+
+// ApplyMihomoOverrides merges enabled JSON override fragments
+// (the same schema produced by FeatureStore.enabledOverridesJSON)
+// into Clash YAML before PrepareMihomo runs. Supports Profile JSON
+// fields (groups, rules, dns, hosts, mode, final, rule_set_urls)
+// as well as native Clash fragment keys (prepend-rules, proxy-groups,
+// proxies, rule-providers).
+func ApplyMihomoOverrides(yamlText, overridesJSON string) (string, error) {
+	trimmed := strings.TrimSpace(overridesJSON)
+	if trimmed == "" || trimmed == "[]" {
+		return yamlText, nil
+	}
+	var frags []map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &frags); err != nil {
+		return "", fmt.Errorf("overrides json: %w", err)
+	}
+	if len(frags) == 0 {
+		return yamlText, nil
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
+		return "", fmt.Errorf("yaml: %w", err)
+	}
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	for _, frag := range frags {
+		raw, _ := json.Marshal(frag)
+		var pf Profile
+		_ = json.Unmarshal(raw, &pf)
+
+		// Profile rules -> Clash rule syntax prepended at front
+		if len(pf.Rules) > 0 {
+			var newRules []any
+			for _, r := range pf.Rules {
+				for _, line := range compileProfileRuleToClash(r) {
+					newRules = append(newRules, line)
+				}
+			}
+			if len(newRules) > 0 {
+				existing, _ := doc["rules"].([]any)
+				doc["rules"] = append(newRules, existing...)
+			}
+		}
+
+		// Native Clash prepend-rules array of strings
+		if prRaw, ok := frag["prepend-rules"]; ok {
+			var pr []string
+			if json.Unmarshal(prRaw, &pr) == nil && len(pr) > 0 {
+				existing, _ := doc["rules"].([]any)
+				pre := make([]any, 0, len(pr)+len(existing))
+				for _, s := range pr {
+					if s = strings.TrimSpace(s); s != "" {
+						pre = append(pre, s)
+					}
+				}
+				doc["rules"] = append(pre, existing...)
+			}
+		}
+
+		// Profile groups -> proxy-groups (replace by name or append)
+		if len(pf.Groups) > 0 {
+			groups, _ := doc["proxy-groups"].([]any)
+			for _, g := range pf.Groups {
+				if g.Tag == "" {
+					continue
+				}
+				gt := strings.ToLower(g.Type)
+				switch gt {
+				case "selector", "":
+					gt = "select"
+				case "urltest":
+					gt = "url-test"
+				}
+				entry := map[string]any{
+					"name": g.Tag,
+					"type": gt,
+				}
+				if len(g.Outbounds) > 0 {
+					m := make([]any, len(g.Outbounds))
+					for i, ob := range g.Outbounds {
+						m[i] = mapOverridePolicy(ob)
+					}
+					entry["proxies"] = m
+				}
+				if g.URL != "" {
+					entry["url"] = g.URL
+				}
+				if len(g.Use) > 0 {
+					entry["use"] = g.Use
+				}
+				if g.Filter != "" {
+					entry["filter"] = g.Filter
+				}
+				if g.ExcludeFilter != "" {
+					entry["exclude-filter"] = g.ExcludeFilter
+				}
+				if g.IncludeAll {
+					entry["include-all"] = true
+				}
+				replaced := false
+				for i, rawG := range groups {
+					if eg, ok := rawG.(map[string]any); ok && scalarString(eg["name"]) == g.Tag {
+						groups[i] = entry
+						replaced = true
+						break
+					}
+				}
+				if !replaced {
+					groups = append(groups, entry)
+				}
+			}
+			doc["proxy-groups"] = groups
+		}
+
+		// Native Clash proxy-groups / proxies / rule-providers
+		if pgRaw, ok := frag["proxy-groups"]; ok {
+			var pg []map[string]any
+			if json.Unmarshal(pgRaw, &pg) == nil && len(pg) > 0 {
+				groups, _ := doc["proxy-groups"].([]any)
+				for _, entry := range pg {
+					name := scalarString(entry["name"])
+					replaced := false
+					for i, rawG := range groups {
+						if eg, ok := rawG.(map[string]any); ok && name != "" && scalarString(eg["name"]) == name {
+							groups[i] = entry
+							replaced = true
+							break
+						}
+					}
+					if !replaced {
+						groups = append(groups, entry)
+					}
+				}
+				doc["proxy-groups"] = groups
+			}
+		}
+		if pxRaw, ok := frag["proxies"]; ok {
+			var px []map[string]any
+			if json.Unmarshal(pxRaw, &px) == nil && len(px) > 0 {
+				proxies, _ := doc["proxies"].([]any)
+				for _, entry := range px {
+					proxies = append(proxies, entry)
+				}
+				doc["proxies"] = proxies
+			}
+		}
+		if rpRaw, ok := frag["rule-providers"]; ok {
+			var rp map[string]any
+			if json.Unmarshal(rpRaw, &rp) == nil && len(rp) > 0 {
+				existing, _ := doc["rule-providers"].(map[string]any)
+				if existing == nil {
+					existing = map[string]any{}
+				}
+				for k, v := range rp {
+					existing[k] = v
+				}
+				doc["rule-providers"] = existing
+			}
+		}
+
+		// DNS overrides when "dns" key is present
+		if _, hasDNS := frag["dns"]; hasDNS {
+			dns, _ := doc["dns"].(map[string]any)
+			if dns == nil {
+				dns = map[string]any{"enable": true}
+			}
+			if pf.DNS.EnhancedMode != "" {
+				dns["enhanced-mode"] = pf.DNS.EnhancedMode
+			}
+			if len(pf.DNS.Nameserver) > 0 {
+				dns["nameserver"] = pf.DNS.Nameserver
+			}
+			if len(pf.DNS.Fallback) > 0 {
+				dns["fallback"] = pf.DNS.Fallback
+			}
+			if len(pf.DNS.DefaultNS) > 0 {
+				dns["default-nameserver"] = pf.DNS.DefaultNS
+			}
+			if len(pf.DNS.DirectNS) > 0 {
+				dns["direct-nameserver"] = pf.DNS.DirectNS
+			}
+			if len(pf.DNS.ProxyServerNS) > 0 {
+				dns["proxy-server-nameserver"] = pf.DNS.ProxyServerNS
+			}
+			if len(pf.DNS.FakeIPFilter) > 0 {
+				dns["fake-ip-filter"] = pf.DNS.FakeIPFilter
+			}
+			if len(pf.DNS.NameserverPolicy) > 0 {
+				pol, _ := dns["nameserver-policy"].(map[string]any)
+				if pol == nil {
+					pol = map[string]any{}
+				}
+				for k, v := range pf.DNS.NameserverPolicy {
+					pol[k] = v
+				}
+				dns["nameserver-policy"] = pol
+			}
+			doc["dns"] = dns
+		}
+
+		// Hosts merge
+		if len(pf.Hosts) > 0 {
+			hosts, _ := doc["hosts"].(map[string]any)
+			if hosts == nil {
+				hosts = map[string]any{}
+			}
+			for k, v := range pf.Hosts {
+				if len(v) == 1 {
+					hosts[k] = v[0]
+				} else if len(v) > 1 {
+					hosts[k] = v
+				}
+			}
+			doc["hosts"] = hosts
+		}
+
+		// Rule-set URLs -> rule-providers
+		if len(pf.RuleSetURLs) > 0 {
+			providers, _ := doc["rule-providers"].(map[string]any)
+			if providers == nil {
+				providers = map[string]any{}
+			}
+			for tag, u := range pf.RuleSetURLs {
+				format := "yaml"
+				if strings.HasSuffix(strings.ToLower(u), ".mrs") {
+					format = "mrs"
+				}
+				providers[tag] = map[string]any{
+					"type": "http", "behavior": "domain", "format": format,
+					"interval": 86400, "url": u,
+					"path": "./ruleset/" + tag + "." + format,
+				}
+			}
+			doc["rule-providers"] = providers
+		}
+
+		if pf.Mode != "" {
+			doc["mode"] = pf.Mode
+		}
+
+		// Override trailing MATCH rule when final is specified
+		if pf.Final != "" {
+			target := mapOverridePolicy(pf.Final)
+			rules, _ := doc["rules"].([]any)
+			updated := false
+			for i := len(rules) - 1; i >= 0; i-- {
+				if s, ok := rules[i].(string); ok && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(s)), "MATCH,") {
+					rules[i] = "MATCH," + target
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				rules = append(rules, "MATCH,"+target)
+			}
+			doc["rules"] = rules
+		}
+	}
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func mapOverridePolicy(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "direct":
+		return "DIRECT"
+	case "block", "reject":
+		return "REJECT"
+	default:
+		return strings.TrimSpace(p)
+	}
+}
+
+func compileProfileRuleToClash(r ProfileRule) []string {
+	policy := mapOverridePolicy(r.Outbound)
+	if policy == "" {
+		return nil
+	}
+	var out []string
+	for _, v := range r.Domain {
+		out = append(out, "DOMAIN,"+v+","+policy)
+	}
+	for _, v := range r.DomainSuffix {
+		out = append(out, "DOMAIN-SUFFIX,"+v+","+policy)
+	}
+	for _, v := range r.DomainKeyword {
+		out = append(out, "DOMAIN-KEYWORD,"+v+","+policy)
+	}
+	for _, v := range r.DomainRegex {
+		out = append(out, "DOMAIN-REGEX,"+v+","+policy)
+	}
+	for _, v := range r.IPCIDR {
+		out = append(out, "IP-CIDR,"+v+","+policy+",no-resolve")
+	}
+	for _, p := range r.Port {
+		out = append(out, "DST-PORT,"+strconv.Itoa(p)+","+policy)
+	}
+	for _, v := range r.ProcessName {
+		out = append(out, "PROCESS-NAME,"+v+","+policy)
+	}
+	for _, v := range r.RuleSet {
+		out = append(out, "RULE-SET,"+v+","+policy)
+	}
+	if r.GeoIP != "" {
+		out = append(out, "GEOIP,"+r.GeoIP+","+policy+",no-resolve")
+	}
+	if r.Geosite != "" {
+		out = append(out, "GEOSITE,"+r.Geosite+","+policy)
+	}
+	return out
 }

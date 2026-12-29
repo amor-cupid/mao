@@ -44,6 +44,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/http2"
 )
@@ -234,6 +235,126 @@ func mitmRouteRules(m *ProfileMitM) []any {
 	return rules
 }
 
+const (
+	mitmMaxCaptures     = 80
+	mitmMaxBodyPreview  = 16 << 10 // 16 KB per side for extension memory safety
+	mitmMaxLeafCache    = 128      // bounded leaf cert cache for ~50 MB jetsam budget
+	mitmMaxBufferedBody = 2 << 20  // 2 MB cap; larger/binary responses stream directly
+)
+
+// MitMCapture stores one locally decrypted HTTP or HTTPS exchange
+// inside an in-memory ring buffer. Nothing is uploaded off-device.
+type MitMCapture struct {
+	ID          int64             `json:"id"`
+	Time        string            `json:"time"`
+	Method      string            `json:"method"`
+	URL         string            `json:"url"`
+	Host        string            `json:"host"`
+	Status      int               `json:"status"`
+	DurationMS  int64             `json:"duration_ms"`
+	ReqHeaders  map[string]string `json:"req_headers,omitempty"`
+	RespHeaders map[string]string `json:"resp_headers,omitempty"`
+	ReqBody     string            `json:"req_body,omitempty"`
+	RespBody    string            `json:"resp_body,omitempty"`
+	Rewritten   bool              `json:"rewritten"`
+	Mocked      bool              `json:"mocked"`
+}
+
+var (
+	mitmCapMu  sync.Mutex
+	mitmCapSeq int64
+	mitmCaps   []MitMCapture
+)
+
+func recordMitMCapture(entry MitMCapture) {
+	mitmCapMu.Lock()
+	defer mitmCapMu.Unlock()
+	mitmCapSeq++
+	entry.ID = mitmCapSeq
+	if entry.Time == "" {
+		entry.Time = time.Now().Format(time.RFC3339)
+	}
+	mitmCaps = append(mitmCaps, entry)
+	if len(mitmCaps) > mitmMaxCaptures {
+		mitmCaps = mitmCaps[len(mitmCaps)-mitmMaxCaptures:]
+	}
+}
+
+// MitMCaptures returns captured decrypted exchanges as a JSON array,
+// newest first. Strictly local in-memory data inside the extension.
+func MitMCaptures() string {
+	mitmCapMu.Lock()
+	defer mitmCapMu.Unlock()
+	if len(mitmCaps) == 0 {
+		return "[]"
+	}
+	rev := make([]MitMCapture, len(mitmCaps))
+	for i := range mitmCaps {
+		rev[i] = mitmCaps[len(mitmCaps)-1-i]
+	}
+	data, err := json.Marshal(rev)
+	if err != nil {
+		return "[]"
+	}
+	return string(data)
+}
+
+// ClearMitMCaptures empties the in-memory decrypted capture buffer.
+func ClearMitMCaptures() {
+	mitmCapMu.Lock()
+	defer mitmCapMu.Unlock()
+	mitmCaps = nil
+}
+
+func canonicalHeaderMap(h http.Header) map[string]string {
+	if len(h) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(h))
+	for k, vs := range h {
+		out[http.CanonicalHeaderKey(k)] = strings.Join(vs, ", ")
+	}
+	return out
+}
+
+func isBinaryContentType(ct string) bool {
+	ct = strings.ToLower(ct)
+	for _, p := range []string{
+		"image/", "audio/", "video/", "font/",
+		"application/octet-stream", "application/pdf", "application/zip",
+	} {
+		if strings.Contains(ct, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatCaptureBody(raw []byte, contentType string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if isBinaryContentType(contentType) {
+		return fmt.Sprintf("[二进制内容，共 %d 字节]", len(raw))
+	}
+	sample := raw
+	truncated := false
+	if len(sample) > mitmMaxBodyPreview {
+		sample = sample[:mitmMaxBodyPreview]
+		for len(sample) > 0 && !utf8.Valid(sample) {
+			sample = sample[:len(sample)-1]
+		}
+		truncated = true
+	}
+	if !utf8.Valid(sample) {
+		return fmt.Sprintf("[二进制内容，共 %d 字节]", len(raw))
+	}
+	if truncated {
+		return string(sample) + fmt.Sprintf("\n...[已截断，原始 %d 字节]", len(raw))
+	}
+	return string(sample)
+}
+
 type mitmServer struct {
 	cfg      mitmRuntime
 	patterns []mitmHostPattern
@@ -306,11 +427,15 @@ func startMitM(configJSON string) (net.Addr, error) {
 // StopMitM stops the interception server. Safe when not running.
 func StopMitM() {
 	mitmMu.Lock()
-	defer mitmMu.Unlock()
 	if mitmActive != nil {
 		mitmActive.listener.Close()
+		mitmActive.mu.Lock()
+		mitmActive.leafs = nil
+		mitmActive.mu.Unlock()
 		mitmActive = nil
 	}
+	mitmMu.Unlock()
+	ClearMitMCaptures()
 }
 
 // MitMRunning reports whether the interception server is up.
@@ -484,7 +609,7 @@ func (s *mitmServer) leafFor(host string) (*tls.Certificate, error) {
 		PrivateKey:  key,
 	}
 	s.mu.Lock()
-	if len(s.leafs) > 256 {
+	if len(s.leafs) >= mitmMaxLeafCache {
 		s.leafs = map[string]*tls.Certificate{}
 	}
 	s.leafs[host] = leaf
@@ -605,9 +730,13 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	if r.URL.IsAbs() {
 		rawURL = r.URL.String()
 	}
+	startTime := time.Now()
 	origURL := rawURL
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	r.Body.Close()
+	reqContentType := r.Header.Get("Content-Type")
+	reqHeadersSnap := canonicalHeaderMap(r.Header)
+	reqRewritten := false
 
 	// Request-phase rewrites: url, header, mock.
 	headers := map[string]string{}
@@ -624,8 +753,12 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 			Body    string            `json:"body"`
 			Status  int               `json:"status"`
 			Mocked  bool              `json:"mocked"`
+			Matched int               `json:"matched"`
 		}
 		if json.Unmarshal([]byte(out), &res) == nil {
+			if res.Matched > 0 {
+				reqRewritten = true
+			}
 			if res.Mocked {
 				s.mu.Lock()
 				s.served++
@@ -636,6 +769,22 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 				if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 					ct = "application/json; charset=utf-8"
 				}
+				mockHeaders := http.Header{}
+				mockHeaders.Set("Content-Type", ct)
+				mockHeaders.Set("Content-Length", strconv.Itoa(len(res.Body)))
+				recordMitMCapture(MitMCapture{
+					Method:      r.Method,
+					URL:         origURL,
+					Host:        hostname,
+					Status:      res.Status,
+					DurationMS:  time.Since(startTime).Milliseconds(),
+					ReqHeaders:  reqHeadersSnap,
+					RespHeaders: canonicalHeaderMap(mockHeaders),
+					ReqBody:     formatCaptureBody(body, reqContentType),
+					RespBody:    formatCaptureBody([]byte(res.Body), ct),
+					Rewritten:   true,
+					Mocked:      true,
+				})
 				w.Header().Set("Content-Type", ct)
 				w.Header().Set("Content-Length", strconv.Itoa(len(res.Body)))
 				w.WriteHeader(res.Status)
@@ -716,6 +865,18 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	resp, err := transport.RoundTrip(upReq)
 	if err != nil {
 		s.noteError(hostname, fmt.Errorf("upstream %s: %w", hostname, err))
+		recordMitMCapture(MitMCapture{
+			Method:     r.Method,
+			URL:        rawURL,
+			Host:       hostname,
+			Status:     http.StatusBadGateway,
+			DurationMS: time.Since(startTime).Milliseconds(),
+			ReqHeaders: reqHeadersSnap,
+			ReqBody:    formatCaptureBody(body, reqContentType),
+			RespBody:   "mao mitm upstream: " + err.Error(),
+			Rewritten:  reqRewritten,
+			Mocked:     false,
+		})
 		http.Error(w, "mao mitm upstream: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -725,7 +886,36 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	s.lastHost = hostname
 	s.mu.Unlock()
 
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	respCT := resp.Header.Get("Content-Type")
+	// Stream binary or large responses straight through without buffering in RAM.
+	if isBinaryContentType(respCT) || resp.ContentLength > mitmMaxBufferedBody {
+		for k, vs := range resp.Header {
+			if strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Connection") {
+				continue
+			}
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		n, _ := io.Copy(w, resp.Body)
+		recordMitMCapture(MitMCapture{
+			Method:      r.Method,
+			URL:         rawURL,
+			Host:        hostname,
+			Status:      resp.StatusCode,
+			DurationMS:  time.Since(startTime).Milliseconds(),
+			ReqHeaders:  reqHeadersSnap,
+			RespHeaders: canonicalHeaderMap(resp.Header),
+			ReqBody:     formatCaptureBody(body, reqContentType),
+			RespBody:    fmt.Sprintf("[流式直通未缓存在内存，共 %d 字节]", n),
+			Rewritten:   reqRewritten,
+			Mocked:      false,
+		})
+		return
+	}
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, mitmMaxBufferedBody))
+	bodyRewritten := false
 	if hasBodyRewrite && len(respBody) > 0 {
 		if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
 			if gr, err := gzip.NewReader(bytes.NewReader(respBody)); err == nil {
@@ -741,6 +931,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 				continue
 			}
 			if re, err := regexp.Compile(rule.Pattern); err == nil && (re.MatchString(rawURL) || re.MatchString(origURL)) {
+				bodyRewritten = true
 				if bodyRe, err := regexp.Compile(rule.Replacement); err == nil {
 					respBody = bodyRe.ReplaceAll(respBody, []byte(rule.Value))
 				} else {
@@ -757,6 +948,19 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 			w.Header().Add(k, v)
 		}
 	}
+	recordMitMCapture(MitMCapture{
+		Method:      r.Method,
+		URL:         rawURL,
+		Host:        hostname,
+		Status:      resp.StatusCode,
+		DurationMS:  time.Since(startTime).Milliseconds(),
+		ReqHeaders:  reqHeadersSnap,
+		RespHeaders: canonicalHeaderMap(resp.Header),
+		ReqBody:     formatCaptureBody(body, reqContentType),
+		RespBody:    formatCaptureBody(respBody, resp.Header.Get("Content-Type")),
+		Rewritten:   reqRewritten || bodyRewritten,
+		Mocked:      false,
+	})
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(respBody)))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
@@ -794,7 +998,10 @@ func (s *mitmServer) upstreamTransport(hostname string, port int, secure, wantH2
 		return proxy, nil
 	}
 	tr := &http.Transport{
-		DisableKeepAlives: true,
+		DisableKeepAlives:   true,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dial()
 		},

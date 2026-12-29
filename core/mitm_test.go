@@ -459,3 +459,45 @@ func TestMitMAllRewriteTypesEndToEnd(t *testing.T) {
 		t.Fatalf("mock body: got %q", body)
 	}
 }
+
+func TestMitMCaptureRecordingAndClear(t *testing.T) {
+	ClearMitMCaptures()
+	if got := MitMCaptures(); got != "[]" {
+		t.Fatalf("empty captures = %s, want []", got)
+	}
+	// Test truncation and binary preview
+	longBody := bytes.Repeat([]byte("a"), mitmMaxBodyPreview+512)
+	trunc := formatCaptureBody(longBody, "text/plain")
+	if !strings.Contains(trunc, "已截断") {
+		t.Errorf("expected truncation marker, got len=%d", len(trunc))
+	}
+	bin := formatCaptureBody([]byte{0xff, 0x00, 0xfe}, "image/png")
+	if !strings.Contains(bin, "二进制") {
+		t.Errorf("expected binary marker, got %q", bin)
+	}
+	// Test ring buffer bound and newest-first order
+	for i := 0; i < mitmMaxCaptures+15; i++ {
+		recordMitMCapture(MitMCapture{
+			Method:    "GET",
+			URL:       fmt.Sprintf("https://example.com/%d", i),
+			Host:      "example.com",
+			Status:    200,
+			Rewritten: i%2 == 0,
+			Mocked:    i == mitmMaxCaptures+14,
+		})
+	}
+	var list []MitMCapture
+	if err := json.Unmarshal([]byte(MitMCaptures()), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != mitmMaxCaptures {
+		t.Fatalf("expected %d captures, got %d", mitmMaxCaptures, len(list))
+	}
+	if !list[0].Mocked || !strings.HasSuffix(list[0].URL, fmt.Sprintf("/%d", mitmMaxCaptures+14)) {
+		t.Errorf("expected newest entry first with mocked=true, got %+v", list[0])
+	}
+	ClearMitMCaptures()
+	if got := MitMCaptures(); got != "[]" {
+		t.Fatalf("after clear captures = %s, want []", got)
+	}
+}

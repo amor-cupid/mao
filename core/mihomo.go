@@ -369,6 +369,49 @@ func ValidateMihomo(yamlText, homeDir string) error {
 	return err
 }
 
+type mitmOutbound struct {
+	*outbound.Base
+	server string
+	port   int
+}
+
+func newMitMOutbound(mapping map[string]any) (outbound.ProxyAdapter, error) {
+	name := scalarString(mapping["name"])
+	if name == "" {
+		name = "mao-mitm"
+	}
+	server := scalarString(mapping["server"])
+	if server == "" {
+		server = "127.0.0.1"
+	}
+	port := intFromAny(mapping["port"], MitMListenPort)
+	if port <= 0 {
+		port = MitMListenPort
+	}
+	addr := net.JoinHostPort(server, strconv.Itoa(port))
+	return &mitmOutbound{
+		Base: outbound.NewBase(outbound.BaseOption{
+			Name: name, Addr: addr, Type: C.Direct, UDP: false,
+		}),
+		server: server, port: port,
+	}, nil
+}
+
+func (m *mitmOutbound) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	var d net.Dialer
+	d.Timeout = 10 * time.Second
+	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(m.server, strconv.Itoa(m.port)))
+	if err != nil {
+		return nil, err
+	}
+	return outbound.NewConn(c, m), nil
+}
+
+func (m *mitmOutbound) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+	return nil, fmt.Errorf("mitm outbound %s only supports TCP", m.Name())
+}
+
 func init() {
 	adapter.RegisterExternalOutbound("tsubasa", newTsubasaOutbound)
+	adapter.RegisterExternalOutbound("mitm", newMitMOutbound)
 }
