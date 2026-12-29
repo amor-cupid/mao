@@ -990,3 +990,19 @@ func compileProfileRuleToClash(r ProfileRule) []string {
 	}
 	return out
 }
+
+func intFromAny(v any, fallback int) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case string:
+		if n, err := strconv.Atoi(x); err == nil {
+			return n
+		}
+	}
+	return fallback
+}

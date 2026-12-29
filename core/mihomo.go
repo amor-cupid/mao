@@ -118,21 +118,6 @@ func newTsubasaOutbound(mapping map[string]any) (outbound.ProxyAdapter, error) {
 	}, nil
 }
 
-func intFromAny(v any, fallback int) int {
-	switch x := v.(type) {
-	case int:
-		return x
-	case int64:
-		return int(x)
-	case float64:
-		return int(x)
-	case string:
-		if n, err := strconv.Atoi(x); err == nil {
-			return n
-		}
-	}
-	return fallback
-}
 
 func (t *tsubasaOutbound) socksAddr() string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(TsubasaSocksPort))
