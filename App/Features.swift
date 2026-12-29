@@ -1491,29 +1491,6 @@ private struct RequestDetailView: View {
     }
     .navigationTitle(item.host)
     .navigationBarTitleDisplayMode(.inline)
-    .toolbar {
-      ToolbarItem(placement: .topBarTrailing) {
-        Button(copiedCURL ? "已复制" : "复制 cURL") {
-          UIPasteboard.general.string = curlCommand()
-          copiedCURL = true
-        }
-      }
-    }
-  }
-
-  private func curlCommand() -> String {
-    let esc: (String) -> String = { $0.replacingOccurrences(of: "'", with: "'\\''") }
-    var parts = ["curl", "-X", item.method, "'\(esc(item.url))'"]
-    for key in item.reqHeaders.keys.sorted() {
-      let lower = key.lowercased()
-      if lower == "content-length" || lower == "host" { continue }
-      let val = item.reqHeaders[key] ?? ""
-      parts.append("-H '\(esc(key)): \(esc(val))'")
-    }
-    if !item.reqBody.isEmpty && !item.reqBody.hasPrefix("[二进制") {
-      parts.append("--data '\(esc(item.reqBody))'")
-    }
-    return parts.joined(separator: " ")
   }
 
   private func row(_ label: String, _ value: String) -> some View {
@@ -2655,7 +2632,31 @@ struct MitMCaptureDetailView: View {
     }
     .navigationTitle(item.host)
     .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      ToolbarItem(placement: .topBarTrailing) {
+        Button(copiedCURL ? "已复制" : "复制 cURL") {
+          UIPasteboard.general.string = curlCommand()
+          copiedCURL = true
+        }
+      }
+    }
   }
+
+  private func curlCommand() -> String {
+    let esc: (String) -> String = { $0.replacingOccurrences(of: "'", with: "'\\''") }
+    var parts = ["curl", "-X", item.method, "'\(esc(item.url))'"]
+    for key in item.reqHeaders.keys.sorted() {
+      let lower = key.lowercased()
+      if lower == "content-length" || lower == "host" { continue }
+      let val = item.reqHeaders[key] ?? ""
+      parts.append("-H '\(esc(key)): \(esc(val))'")
+    }
+    if !item.reqBody.isEmpty && !item.reqBody.hasPrefix("[二进制") {
+      parts.append("--data '\(esc(item.reqBody))'")
+    }
+    return parts.joined(separator: " ")
+  }
+
 
   @ViewBuilder
   private func headerSection(title: String, headers: [String: String]) -> some View {
