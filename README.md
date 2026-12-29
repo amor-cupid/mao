@@ -1,8 +1,8 @@
 # mao
 
-One iOS VPN app, four node protocols: tsubasa, Hysteria2, AnyTLS,
-VLESS+Reality. Two engines (yamabiko core, sing-box libbox) bound into a
-single Go framework, mutually exclusive per tunnel session. Unsigned IPA
+One iOS proxy app. Default engine: Mihomo with tsubasa as a native
+outbound type (type: tsubasa in Clash YAML, selectable in groups and
+rules like any other protocol), bound into a single Go framework. Unsigned IPA
 for TrollStore (iOS 16.0-16.6.1), built by Codemagic (codemagic.yaml,
 manual trigger) or GitHub Actions.
 

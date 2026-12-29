@@ -1,7 +1,6 @@
 # Codemagic equivalent of .github/workflows/build-ipa.yml (ipa job).
 # Same macOS toolchain, same commands, same unsigned IPA output:
-# gomobile binds the single Go core (yamabiko + sing-box libbox, one
-# runtime) into Core.xcframework, XcodeGen + xcodebuild compile app +
+# gomobile binds the single Go core (Mihomo + tsubasa, one runtime) into Core.xcframework, XcodeGen + xcodebuild compile app +
 # packet tunnel extension without signing, pack.sh puts TrollStore
 # entitlements in with ldid. No code signing, no Apple ID needed.
 # Manual trigger only (no triggering: section) so pushes do not burn
@@ -34,7 +33,7 @@ workflows:
           GOFLAGS=-mod=mod go vet ./core/
           GOFLAGS=-mod=mod go test ./core/ -v
           GOFLAGS=-mod=mod GOOS=ios GOARCH=arm64 CGO_ENABLED=0 go build ./core/
-      - name: Bind Go core (yamabiko + sing-box libbox, one runtime)
+      - name: Bind Go core (Mihomo + tsubasa, one runtime)
         script: |
           set -eu
           export PATH="$HOME/go-sdk/go/bin:$HOME/go/bin:/opt/homebrew/bin:$PATH"
