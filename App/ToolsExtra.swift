@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import Charts
+import Core
 import Network
 import SwiftUI
 import UIKit
