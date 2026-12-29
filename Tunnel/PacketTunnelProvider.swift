@@ -145,7 +145,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                    completionHandler: completionHandler)
     case "mihomo":
       tsubasaKeys = Self.decodeMap(conf[Shared.tsubasaKeysKey] as? String)
-      startMihomo(yaml: config, completionHandler: completionHandler)
+      startMihomo(yaml: config,
+                  mitm: conf[Shared.mitmKey] as? String ?? "",
+                  completionHandler: completionHandler)
     case "singbox":
       tsubasaConfigs = Self.decodeMap(conf[Shared.tsubasaKey] as? String)
       tsubasaKeys = Self.decodeMap(conf[Shared.tsubasaKeysKey] as? String)
@@ -173,7 +175,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     DispatchQueue.global(qos: .userInitiated).async {
       switch self.engine {
       case "tsubasa": CoreStopTsubasa()
-      case "mihomo": CoreStopMihomo()
+      case "mihomo": CoreStopMitM(); CoreStopMihomo()
       case "singbox": CoreStopMitM(); CoreStopTsubasaProxy(); CoreStopSingBox()
       default: break
       }
@@ -197,6 +199,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "select": self.selectOutbound(group: request.tag ?? "", member: request.url ?? "", completionHandler: completionHandler)
       case "selfcheck": self.selfCheck(completionHandler: completionHandler)
       case "mitmStats": completionHandler?(CoreMitMStats().data(using: .utf8))
+      case "mitmCaptures": completionHandler?(CoreMitMCaptures().data(using: .utf8))
+      case "clearMitmCaptures":
+        CoreClearMitMCaptures()
+        completionHandler?("ok".data(using: .utf8))
       case "dnsRecords":
         completionHandler?((self.engine == "mihomo"
           ? CoreMihomoDNSRecords() : "[]").data(using: .utf8))
@@ -569,7 +575,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   /// (198.18.0.1/30, DNS 198.18.0.2 hijacked by mihomo), the
   /// packetFlow fd goes into tun.file-descriptor, and
   /// type: tsubasa nodes are native outbounds in the kernel.
-  private func startMihomo(yaml: String,
+  private func startMihomo(yaml: String, mitm: String,
                            completionHandler: @escaping (Error?) -> Void) {
     // Completion exactly once, with a watchdog: hub.Parse can
     // block on provider/rule-set downloads, and a tunnel that
@@ -635,6 +641,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       self.appendLog("mihomo tun fd \(fd), memory available \(os_proc_available_memory() >> 20) MB")
       self.flushLog()
       DispatchQueue.global(qos: .userInitiated).async {
+        var mitmStarted = false
+        if !mitm.isEmpty {
+          var mitmError: NSError?
+          if CoreStartMitM(mitm, &mitmError) {
+            mitmStarted = true
+            self.appendLog("mitm up 127.0.0.1:18083 (mihomo)")
+          } else {
+            finish(self.problem(
+              "mitm start failed: \(mitmError?.localizedDescription ?? "?")"))
+            return
+          }
+        }
         var runtimeYAML = yaml
         if yaml.hasPrefix("# mao-prepared\n") {
           // App already prepared; only inject the fd here.
@@ -643,6 +661,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             String(yaml.dropFirst("# mao-prepared\n".count)),
             Int(fd), &injectError)
           if let injectError {
+            if mitmStarted { CoreStopMitM() }
             finish(self.problem(
               "mihomo inject fd: \(injectError.localizedDescription)"))
             return
@@ -654,6 +673,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           var prepError: NSError?
           let prepared = CorePrepareMihomo(yaml, Int(fd), &prepError)
           if let prepError {
+            if mitmStarted { CoreStopMitM() }
             finish(self.problem(
               "mihomo prepare: \(prepError.localizedDescription)"))
             return
@@ -692,6 +712,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           }
           finish(nil)
         } else {
+          if mitmStarted { CoreStopMitM() }
           self.appendLog(CoreMihomoLogs())
           finish(self.problem(
             "mihomo start failed: \(startError?.localizedDescription ?? "?")"))
