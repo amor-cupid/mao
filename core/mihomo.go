@@ -196,20 +196,24 @@ func (t *tsubasaOutbound) ListenPacketContext(ctx context.Context, metadata *C.M
 		pc.Close()
 	}()
 	return &tsubasaPacketConn{
-		PacketConn: pc, relay: bindAddr, tcp: c, chain: C.Chain{t.Name()},
+		PacketConn: pc, relay: bindAddr, tcp: c,
+		chain: C.Chain{t.Name()}, pdChain: C.Chain{t.ProxyInfo().ProviderName},
 	}, nil
 }
 
 type tsubasaPacketConn struct {
 	net.PacketConn
-	relay *net.UDPAddr
-	tcp   net.Conn
-	chain C.Chain
+	relay   *net.UDPAddr
+	tcp     net.Conn
+	chain   C.Chain
+	pdChain C.Chain
 }
 
-func (p *tsubasaPacketConn) Chains() C.Chain { return p.chain }
+func (p *tsubasaPacketConn) Chains() C.Chain         { return p.chain }
+func (p *tsubasaPacketConn) ProviderChains() C.Chain { return p.pdChain }
 func (p *tsubasaPacketConn) AppendToChains(c C.ProxyAdapter) {
 	p.chain = append(p.chain, c.Name())
+	p.pdChain = append(p.pdChain, c.ProxyInfo().ProviderName)
 }
 func (p *tsubasaPacketConn) RemoteDestination() string { return p.relay.String() }
 func (p *tsubasaPacketConn) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
