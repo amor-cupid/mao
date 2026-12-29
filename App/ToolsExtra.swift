@@ -834,7 +834,7 @@ struct IPerfView: View {
       } header: { MaoSectionHeader("本地服务器") }
     }
     .navigationTitle("iPerf3 测试")
-    .onAppear { serverStatus = CoreIPerfServerStatus() }
+    .onAppear { serverStatus = CoreIperfServerStatus() }
   }
 
   private func run() {
@@ -847,7 +847,7 @@ struct IPerfView: View {
     let isReverse = reverse
     Task.detached {
       var error: NSError?
-      let out = CoreIPerfClient(targetHost, portValue, duration, isReverse, &error)
+      let out = CoreIperfClient(targetHost, portValue, duration, isReverse, &error)
       await MainActor.run {
         running = false
         result = error.map { "失败: \($0.localizedDescription)" } ?? out
@@ -864,7 +864,7 @@ struct IPerfView: View {
         return
       }
       var error: NSError?
-      let status = CoreIPerfServerStart(portValue, &error)
+      let status = CoreIperfServerStart(portValue, &error)
       if let error {
         serverStatus = "启动失败: \(error.localizedDescription)"
         serverOn = false
@@ -872,7 +872,7 @@ struct IPerfView: View {
         serverStatus = status
       }
     } else {
-      serverStatus = CoreIPerfServerStop()
+      serverStatus = CoreIperfServerStop()
     }
   }
 }

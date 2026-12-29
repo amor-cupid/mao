@@ -7,19 +7,19 @@ import (
 	"testing"
 )
 
-func TestIPerfClientServerLoopback(t *testing.T) {
+func TestIperfClientServerLoopback(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
-	if _, err := IPerfServerStart(port); err != nil {
+	if _, err := IperfServerStart(port); err != nil {
 		t.Fatal(err)
 	}
-	defer IPerfServerStop()
+	defer IperfServerStop()
 	for _, reverse := range []bool{false, true} {
-		out, err := IPerfClient("127.0.0.1", port, 1, reverse)
+		out, err := IperfClient("127.0.0.1", port, 1, reverse)
 		if err != nil {
 			t.Fatalf("reverse=%v: %v", reverse, err)
 		}
@@ -28,7 +28,7 @@ func TestIPerfClientServerLoopback(t *testing.T) {
 		}
 		t.Log(out)
 	}
-	if status := IPerfServerStatus(); !strings.Contains(status, "Mbps") {
+	if status := IperfServerStatus(); !strings.Contains(status, "Mbps") {
 		t.Fatalf("server status: %s", status)
 	}
 }

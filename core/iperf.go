@@ -155,11 +155,11 @@ func iperfStatsJSON(bytes int64, elapsed time.Duration, sender bool) map[string]
 	}
 }
 
-// IPerfClient runs one iperf3 TCP test against host:port.
+// IperfClient runs one iperf3 TCP test against host:port.
 // reverse=true asks the server to send (download). Returns a
 // human-readable result; traffic goes through the tunnel when
 // connected, so it measures the node path.
-func IPerfClient(host string, port, seconds int, reverse bool) (string, error) {
+func IperfClient(host string, port, seconds int, reverse bool) (string, error) {
 	if seconds < 1 {
 		seconds = 5
 	}
@@ -261,8 +261,8 @@ var (
 	iperfServerStatus = "未启动"
 )
 
-// IPerfServerStart starts listening on port (all interfaces).
-func IPerfServerStart(port int) (string, error) {
+// IperfServerStart starts listening on port (all interfaces).
+func IperfServerStart(port int) (string, error) {
 	iperfServerMu.Lock()
 	defer iperfServerMu.Unlock()
 	if iperfServerLn != nil {
@@ -278,8 +278,8 @@ func IPerfServerStart(port int) (string, error) {
 	return iperfServerStatus, nil
 }
 
-// IPerfServerStop stops the local server.
-func IPerfServerStop() string {
+// IperfServerStop stops the local server.
+func IperfServerStop() string {
 	iperfServerMu.Lock()
 	defer iperfServerMu.Unlock()
 	if iperfServerLn != nil {
@@ -290,8 +290,8 @@ func IPerfServerStop() string {
 	return iperfServerStatus
 }
 
-// IPerfServerStatus reports listener state and last result.
-func IPerfServerStatus() string {
+// IperfServerStatus reports listener state and last result.
+func IperfServerStatus() string {
 	iperfServerMu.Lock()
 	defer iperfServerMu.Unlock()
 	return iperfServerStatus
