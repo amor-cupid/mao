@@ -319,19 +319,20 @@ private struct HomeView: View {
 
   private func modeRow(_ mode: String, _ title: String) -> some View {
     Button { model.setMode(mode) } label: {
-      HStack(spacing: 12) {
+      HStack(spacing: 10) {
         Image(systemName: "checkmark")
-          .font(.headline).foregroundColor(.primary)
+          .font(.system(size: 13, weight: .semibold)).foregroundColor(.primary)
           .opacity(model.mode == mode ? 1 : 0)
-          .frame(width: 22)
-        Text(title).font(.title3)
+          .frame(width: 18)
+        Text(title)
+          .font(.subheadline.weight(model.mode == mode ? .semibold : .medium))
         Spacer()
       }
-      .padding(.vertical, 10)
+      .padding(.vertical, 9)
       .padding(.horizontal, 12)
       .background(model.mode == mode
         ? Color.primary.opacity(0.07) : Color.clear)
-      .cornerRadius(12)
+      .cornerRadius(10)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -889,7 +890,7 @@ private struct GroupIconView: View {
       }
     }
     .frame(width: size, height: size)
-    .task(id: tag) { await load() }
+    .task(id: "\(tag)|\(model.groupIconURL(tag)?.absoluteString ?? "")") { await load() }
   }
   private func load() async {
     guard let url = model.groupIconURL(tag) else { return }
@@ -920,6 +921,7 @@ private struct GroupsView: View {
   @State private var scanning = false
   @State private var photoItem: PhotosPickerItem?
   @State private var scanMessage = ""
+  @State private var showConfigNodes = false
   var body: some View {
     NavigationView {
       List {
@@ -943,12 +945,30 @@ private struct GroupsView: View {
         }
         if !model.profileNodes.isEmpty {
           Section {
-            ForEach(Array(model.profileNodes.enumerated()), id: \.element.id) { idx, node in
-              Button { model.selectProfileNode(node) } label: {
-                nodeRow(node, tag: model.profileNodeTags[idx])
+            if showConfigNodes {
+              ForEach(Array(model.profileNodes.enumerated()), id: \.element.id) { idx, node in
+                Button { model.selectProfileNode(node) } label: {
+                  nodeRow(node, tag: model.profileNodeTags[idx])
+                }
               }
             }
-          } header: { MaoSectionHeader("配置节点") }
+          } header: {
+            Button {
+              withAnimation(.easeInOut(duration: 0.2)) {
+                showConfigNodes.toggle()
+              }
+            } label: {
+              HStack {
+                MaoSectionHeader("配置节点 (\(model.profileNodes.count))")
+                Spacer()
+                Image(systemName: showConfigNodes ? "chevron.down" : "chevron.right")
+                  .font(.caption.weight(.semibold))
+                  .foregroundColor(.secondary)
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+          }
         }
         Section {
           ForEach(model.nodes) { node in
@@ -2045,14 +2065,37 @@ private struct SettingsView: View {
           .pickerStyle(.segmented)
         } header: { MaoSectionHeader("外观") }
         Section {
-          LabeledContent("连接", value: model.statusText)
-          Picker("模式", selection: Binding(
-            get: { model.mode },
-            set: { model.setMode($0) }
-          )) {
-            Text("规则").tag("rule")
-            Text("全局").tag("global")
-            Text("直连").tag("direct")
+          HStack {
+            Text("连接")
+            Spacer()
+            Text(model.statusText)
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+          }
+          HStack {
+            Text("模式")
+            Spacer()
+            Menu {
+              ForEach([("rule", "规则"), ("global", "全局"), ("direct", "直连")], id: \.0) { item in
+                Button {
+                  model.setMode(item.0)
+                } label: {
+                  if model.mode == item.0 {
+                    Label(item.1, systemImage: "checkmark")
+                  } else {
+                    Text(item.1)
+                  }
+                }
+              }
+            } label: {
+              HStack(spacing: 4) {
+                Text(model.mode == "global" ? "全局" : (model.mode == "direct" ? "直连" : "规则"))
+                Image(systemName: "chevron.up.chevron.down")
+                  .font(.caption2)
+              }
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+            }
           }
           NavigationLink(destination: OnDemandView(model: model)) {
             HStack {
@@ -2060,7 +2103,8 @@ private struct SettingsView: View {
               Spacer()
               Text(model.keepRunning ? "保持运行"
                 : (model.onDemandEnabled ? "已启用" : "已关闭"))
-                .font(.footnote).foregroundColor(.secondary)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
             }
           }
         } header: { MaoSectionHeader("隧道") }

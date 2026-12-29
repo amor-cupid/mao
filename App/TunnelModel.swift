@@ -419,28 +419,93 @@ final class TunnelModel: ObservableObject {
   private var yamlIconCacheSource: String?
   private var yamlIconCache: [String: String] = [:]
 
+  /// Clean a YAML scalar (name / icon): strip trailing inline comment
+  /// outside quotes, trailing commas/braces, whitespace, and quotes.
+  private static func cleanYAMLScalar(_ raw: Substring) -> String {
+    var s = String(raw).trimmingCharacters(in: .whitespaces)
+    if let first = s.first, first == "\"" || first == "'" {
+      if let close = s.dropFirst().firstIndex(of: first) {
+        return String(s[s.index(after: s.startIndex)..<close])
+          .trimmingCharacters(in: .whitespaces)
+      }
+      return s.trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t"))
+    }
+    if let hash = s.range(of: " #") {
+      s = String(s[..<hash.lowerBound])
+    } else if s.hasPrefix("#") {
+      return ""
+    }
+    if let end = s.firstIndex(where: { $0 == "," || $0 == "}" }) {
+      s = String(s[..<end])
+    }
+    return s.trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t"))
+  }
+
   /// Group icon URL from the YAML (icon: https://...), parsed
-  /// once per YAML text for the cached icon view.
+  /// once per YAML text for the cached icon view. Supports both
+  /// single-line flow entries and multi-line block entries under
+  /// `proxy-groups:`.
   func groupIconURL(_ tag: String) -> URL? {
     if yamlIconCacheSource != yamlText {
       yamlIconCacheSource = yamlText
       yamlIconCache = [:]
-      for line in yamlText.split(separator: "\n") {
-        let text = String(line)
-        guard let nameRange = text.range(of: "name:"),
-          let iconRange = text.range(of: "icon:")
-        else { continue }
-        let name = text[nameRange.upperBound...]
-          .split(whereSeparator: { ",}".contains($0) }).first?
-          .trimmingCharacters(in: .whitespaces) ?? ""
-        let icon = text[iconRange.upperBound...]
-          .split(whereSeparator: { ",} \"".contains($0) }).first?
-          .trimmingCharacters(in: .whitespaces) ?? ""
-        if !name.isEmpty, icon.hasPrefix("http"),
-          yamlIconCache[name] == nil {
-          yamlIconCache[name] = icon
+      var inProxyGroups = false
+      var currentName = ""
+      var currentIcon = ""
+      func flushCurrent() {
+        if !currentName.isEmpty, currentIcon.hasPrefix("http"),
+          yamlIconCache[currentName] == nil {
+          yamlIconCache[currentName] = currentIcon
+        }
+        currentName = ""
+        currentIcon = ""
+      }
+      for rawLine in yamlText.split(separator: "\n", omittingEmptySubsequences: false) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+        let indent = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).count
+        if indent == 0 {
+          if trimmed.hasPrefix("proxy-groups:") {
+            inProxyGroups = true
+            continue
+          }
+          if inProxyGroups && !trimmed.hasPrefix("-") && !trimmed.hasPrefix("&") {
+            flushCurrent()
+            inProxyGroups = false
+          }
+        }
+        guard inProxyGroups else { continue }
+        // Single-line flow entry: - {name: Foo, type: select, icon: https://...}
+        if trimmed.contains("{") && trimmed.contains("name:") {
+          flushCurrent()
+          if let nr = trimmed.range(of: "name:"),
+            let ir = trimmed.range(of: "icon:") {
+            let n = Self.cleanYAMLScalar(trimmed[nr.upperBound...])
+            let i = Self.cleanYAMLScalar(trimmed[ir.upperBound...])
+            if !n.isEmpty, i.hasPrefix("http"), yamlIconCache[n] == nil {
+              yamlIconCache[n] = i
+            }
+          }
+          continue
+        }
+        // Multi-line block entry start: - name: Foo (or bare "-")
+        if trimmed.hasPrefix("-") {
+          flushCurrent()
+          let afterDash = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+          if let nr = afterDash.range(of: "name:"), nr.lowerBound == afterDash.startIndex {
+            currentName = Self.cleanYAMLScalar(afterDash[nr.upperBound...])
+          } else if let ir = afterDash.range(of: "icon:"), ir.lowerBound == afterDash.startIndex {
+            currentIcon = Self.cleanYAMLScalar(afterDash[ir.upperBound...])
+          }
+          continue
+        }
+        if let nr = trimmed.range(of: "name:"), nr.lowerBound == trimmed.startIndex {
+          currentName = Self.cleanYAMLScalar(trimmed[nr.upperBound...])
+        } else if let ir = trimmed.range(of: "icon:"), ir.lowerBound == trimmed.startIndex {
+          currentIcon = Self.cleanYAMLScalar(trimmed[ir.upperBound...])
         }
       }
+      flushCurrent()
     }
     return yamlIconCache[tag].flatMap(URL.init(string:))
   }

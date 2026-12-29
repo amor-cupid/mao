@@ -779,14 +779,18 @@ struct IPerfView: View {
 
 @MainActor
 final class PiPManager: NSObject, ObservableObject,
+  AVPictureInPictureControllerDelegate,
   AVPictureInPictureSampleBufferPlaybackDelegate
 {
   static let shared = PiPManager()
   let displayLayer = AVSampleBufferDisplayLayer()
   @Published var isActive = false
+  @Published var statusMessage = ""
   var statsText: () -> String = { "mao" }
   var onTick: (() -> Void)?
   private var controller: AVPictureInPictureController?
+  private var possibleObservation: NSKeyValueObservation?
+  private var wantsStart = false
   private var timer: Timer?
 
   private override init() {
@@ -805,31 +809,57 @@ final class PiPManager: NSObject, ObservableObject,
   }
 
   func start() -> String {
-    guard AVPictureInPictureController.isPictureInPictureSupported()
-    else { return "这台设备不支持画中画" }
+    guard AVPictureInPictureController.isPictureInPictureSupported() else {
+      statusMessage = "这台设备不支持画中画"
+      return statusMessage
+    }
     do {
-      try AVAudioSession.sharedInstance().setCategory(.playback)
+      try AVAudioSession.sharedInstance().setCategory(
+        .playback, options: [.mixWithOthers])
       try AVAudioSession.sharedInstance().setActive(true)
     } catch {
-      return "音频会话失败: \(error.localizedDescription)"
+      statusMessage = "音频会话失败: \(error.localizedDescription)"
+      return statusMessage
     }
     if controller == nil {
       let source = AVPictureInPictureController.ContentSource(
         sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
-      controller = AVPictureInPictureController(contentSource: source)
+      let pip = AVPictureInPictureController(contentSource: source)
+      pip.delegate = self
+      controller = pip
     }
     enqueueFrame()
-    controller?.startPictureInPicture()
     startTimer()
-    isActive = true
-    return "浮窗已启动，切到桌面或其他 App 查看"
+    wantsStart = true
+    if let controller, controller.isPictureInPicturePossible {
+      controller.startPictureInPicture()
+      statusMessage = "正在启动浮窗…"
+    } else {
+      possibleObservation?.invalidate()
+      possibleObservation = controller?.observe(
+        \.isPictureInPicturePossible, options: [.initial, .new]
+      ) { [weak self] pip, _ in
+        Task { @MainActor [weak self] in
+          guard let self, self.wantsStart, pip.isPictureInPicturePossible else { return }
+          self.possibleObservation?.invalidate()
+          self.possibleObservation = nil
+          pip.startPictureInPicture()
+        }
+      }
+      statusMessage = "等待系统画中画就绪…"
+    }
+    return statusMessage
   }
 
   func stop() {
+    wantsStart = false
+    possibleObservation?.invalidate()
+    possibleObservation = nil
     controller?.stopPictureInPicture()
     timer?.invalidate()
     timer = nil
     isActive = false
+    statusMessage = "浮窗已关闭"
   }
 
   private func startTimer() {
@@ -869,16 +899,22 @@ final class PiPManager: NSObject, ObservableObject,
     else { return }
     context.setFillColor(UIColor.black.cgColor)
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    // Flip CoreGraphics origin (bottom-left) to UIKit (top-left).
+    context.saveGState()
+    context.translateBy(x: 0, y: CGFloat(height))
+    context.scaleBy(x: 1, y: -1)
+    UIGraphicsPushContext(context)
     let text = statsText() as NSString
     let attrsText: [NSAttributedString.Key: Any] = [
       .font: UIFont.monospacedSystemFont(ofSize: 22, weight: .semibold),
       .foregroundColor: UIColor.white,
     ]
-    UIGraphicsPushContext(context)
     text.draw(
       in: CGRect(x: 16, y: 24, width: width - 32, height: height - 48),
       withAttributes: attrsText)
     UIGraphicsPopContext()
+    context.restoreGState()
+
     var format: CMVideoFormatDescription?
     CMVideoFormatDescriptionCreateForImageBuffer(
       allocator: kCFAllocatorDefault, imageBuffer: buffer,
@@ -893,12 +929,63 @@ final class PiPManager: NSObject, ObservableObject,
       allocator: kCFAllocatorDefault, imageBuffer: buffer,
       formatDescription: format, sampleTiming: &timing,
       sampleBufferOut: &sampleBuffer)
-    if let sampleBuffer {
-      displayLayer.enqueue(sampleBuffer)
+    guard let sampleBuffer else { return }
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(
+      sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary],
+      let first = attachments.first
+    {
+      first[kCMSampleAttachmentKey_DisplayImmediately as String] = kCFBooleanTrue
+    }
+    if displayLayer.status == .failed {
+      displayLayer.flush()
+    }
+    displayLayer.enqueue(sampleBuffer)
+  }
+
+  // MARK: - AVPictureInPictureControllerDelegate
+
+  nonisolated func pictureInPictureControllerDidStartPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    Task { @MainActor in
+      self.wantsStart = false
+      self.possibleObservation?.invalidate()
+      self.possibleObservation = nil
+      self.isActive = true
+      self.statusMessage = "浮窗已启动，切到桌面或其他 App 查看"
     }
   }
 
-  // AVPictureInPictureSampleBufferPlaybackDelegate
+  nonisolated func pictureInPictureControllerDidStopPictureInPicture(
+    _ pictureInPictureController: AVPictureInPictureController
+  ) {
+    Task { @MainActor in
+      self.wantsStart = false
+      self.possibleObservation?.invalidate()
+      self.possibleObservation = nil
+      self.timer?.invalidate()
+      self.timer = nil
+      self.isActive = false
+      self.statusMessage = "浮窗已关闭"
+    }
+  }
+
+  nonisolated func pictureInPictureController(
+    _ pictureInPictureController: AVPictureInPictureController,
+    failedToStartPictureInPictureWithError error: Error
+  ) {
+    let errMsg = error.localizedDescription
+    Task { @MainActor in
+      self.wantsStart = false
+      self.possibleObservation?.invalidate()
+      self.possibleObservation = nil
+      self.isActive = false
+      self.statusMessage = "浮窗启动失败: \(errMsg)"
+    }
+  }
+
+  // MARK: - AVPictureInPictureSampleBufferPlaybackDelegate
+
   nonisolated func pictureInPictureController(
     _ pictureInPictureController: AVPictureInPictureController,
     setPlaying playing: Bool
@@ -926,24 +1013,33 @@ final class PiPManager: NSObject, ObservableObject,
   ) { completionHandler() }
 }
 
-private struct PiPLayerView: UIViewRepresentable {
-  func makeUIView(context: Context) -> UIView {
-    let view = UIView()
-    view.backgroundColor = .black
-    let layer = PiPManager.shared.displayLayer
-    layer.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
-    view.layer.addSublayer(layer)
-    return view
+private final class PiPContainerView: UIView {
+  let displayLayer: AVSampleBufferDisplayLayer
+  init(displayLayer: AVSampleBufferDisplayLayer) {
+    self.displayLayer = displayLayer
+    super.init(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+    backgroundColor = .black
+    layer.addSublayer(displayLayer)
   }
-  func updateUIView(_ uiView: UIView, context: Context) {
-    PiPManager.shared.displayLayer.frame = uiView.bounds
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    displayLayer.frame = bounds
+  }
+}
+
+private struct PiPLayerView: UIViewRepresentable {
+  func makeUIView(context: Context) -> PiPContainerView {
+    PiPContainerView(displayLayer: PiPManager.shared.displayLayer)
+  }
+  func updateUIView(_ uiView: PiPContainerView, context: Context) {
+    uiView.setNeedsLayout()
   }
 }
 
 struct PiPView: View {
   @ObservedObject var model: TunnelModel
   @ObservedObject var pip = PiPManager.shared
-  @State private var message = ""
   var body: some View {
     List {
       Section {
@@ -966,11 +1062,11 @@ struct PiPView: View {
             pip.onTick = { [weak model] in
               Task { await model?.fetchStats() }
             }
-            message = pip.start()
+            _ = pip.start()
           }
         }
-        if !message.isEmpty {
-          Text(message).font(.footnote).foregroundColor(.secondary)
+        if !pip.statusMessage.isEmpty {
+          Text(pip.statusMessage).font(.footnote).foregroundColor(.secondary)
         }
         Text("浮窗每秒刷新速度和连接数，切到其他 App 也在。连接节点时数据才有值。")
           .font(.footnote).foregroundColor(.secondary)
