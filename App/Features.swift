@@ -606,10 +606,26 @@ final class FeatureStore: ObservableObject {
   /// hostname; TunnelModel checks this before injecting the
   /// mitm section into the profile at start.
   var mitmReady: Bool {
-    // MitM 入口已删除 (2026-12-29 用户: 选项点都没反应
-    // 是不是假的; 不支持就不做)。旧存档主机名/CA 不得
-    // 再触发拦截或 sing-box 回退。
-    false
+    mitmMasterOn && !caCertPEM.isEmpty && !caKeyPEM.isEmpty
+      && mitmHosts.contains {
+        !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      }
+  }
+
+  func setMitM(_ on: Bool) {
+    UserDefaults.standard.set(on, forKey: "feature.mitm")
+    objectWillChange.send()
+  }
+
+  var rewriteMasterOn: Bool {
+    let d = UserDefaults.standard
+    return d.object(forKey: "feature.rewrite") == nil
+      || d.bool(forKey: "feature.rewrite")
+  }
+
+  func setRewrite(_ on: Bool) {
+    UserDefaults.standard.set(on, forKey: "feature.rewrite")
+    objectWillChange.send()
   }
 
   /// Profile mitm section for CoreBuildProfile (route rules).
@@ -1833,4 +1849,552 @@ struct RemoteControllerView: View {
       output = "连接失败（引擎未运行或地址不对）: \(error.localizedDescription)"
     }
   }
+}
+
+
+// MARK: - MitM (HTTPS 解密) 与 HTTP 重写
+
+/// Temporary loopback HTTP server for serving the generated CA
+/// .mobileconfig profile to Safari so iOS triggers the system
+/// profile install flow (Surge 安装证书 equivalent).
+private final class MitMCAConfigServer {
+  static let shared = MitMCAConfigServer()
+  private var listener: NWListener?
+
+  func serve(mobileConfigData: Data, completion: @escaping (URL?) -> Void) {
+    stop()
+    let params = NWParameters.tcp
+    params.allowLocalEndpointReuse = true
+    guard let ln = try? NWListener(using: params, on: .any) else {
+      completion(nil)
+      return
+    }
+    listener = ln
+    var completed = false
+    ln.stateUpdateHandler = { [weak self] state in
+      switch state {
+      case .ready:
+        guard !completed, let port = ln.port?.rawValue else { return }
+        completed = true
+        let url = URL(string: "http://127.0.0.1:\(String(port))/mao-ca.mobileconfig")
+        DispatchQueue.main.async { completion(url) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 120) {
+          self?.stop()
+        }
+      case .failed:
+        guard !completed else { return }
+        completed = true
+        self?.stop()
+        DispatchQueue.main.async { completion(nil) }
+      default:
+        break
+      }
+    }
+    ln.newConnectionHandler = { conn in
+      conn.start(queue: .global())
+      conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+        var header = "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: application/x-apple-aspen-config\r\n"
+        header += "Content-Disposition: attachment; filename=\"mao-ca.mobileconfig\"\r\n"
+        header += "Content-Length: \(mobileConfigData.count)\r\n"
+        header += "Connection: close\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(mobileConfigData)
+        conn.send(content: payload, completion: .contentProcessed { _ in
+          conn.cancel()
+        })
+      }
+    }
+    ln.start(queue: .global())
+  }
+
+  func stop() {
+    listener?.cancel()
+    listener = nil
+  }
+}
+
+struct MitMView: View {
+  @ObservedObject var model: TunnelModel
+  @ObservedObject private var store = FeatureStore.shared
+  @State private var newHost = ""
+  @State private var trustState = "未检查"
+  @State private var message = ""
+  @State private var statsText = ""
+  @State private var exportURL: URL?
+  @State private var showShare = false
+
+  var body: some View {
+    List {
+      Section {
+        Toggle("启用 MitM", isOn: Binding(
+          get: { store.mitmMasterOn },
+          set: { store.setMitM($0) }
+        ))
+        Text("开启且已生成 CA 并添加至少一个主机名时，下次连接会自动切到 sing-box 回退引擎并在本机 127.0.0.1:18083 执行本地 TLS 解密与重写。")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      } header: { MaoSectionHeader("总开关") }
+
+      Section {
+        LabeledContent("证书名称", value: store.caName.isEmpty ? "未生成" : store.caName)
+        if !store.caSerial.isEmpty {
+          LabeledContent("序列号", value: store.caSerial)
+        }
+        LabeledContent("信任状态", value: trustState)
+        Button("生成 / 重新生成 CA 证书") {
+          message = store.generateCA()
+          trustState = store.caTrustState()
+        }
+        if !store.caCertPEM.isEmpty {
+          Button("安装证书（Safari 下载描述文件）") {
+            installCA()
+          }
+          Button("导出 .p12 证书包") {
+            exportP12()
+          }
+          Button("导出 CA 公钥 (.pem)") {
+            exportPEM()
+          }
+        }
+        Button("刷新信任状态") {
+          trustState = store.caTrustState()
+        }
+        if !message.isEmpty {
+          Text(message)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      } header: { MaoSectionHeader("CA 证书") } footer: {
+        Text("安装描述文件后，请前往 系统设置 → 通用 → 关于本机 → 证书信任设置，手动开启对应根证书的完全信任。")
+          .font(.footnote)
+      }
+
+      Section {
+        Toggle("HTTP/2 解密", isOn: Binding(
+          get: { store.mitmHTTP2 },
+          set: { store.mitmHTTP2 = $0; store.save() }
+        ))
+        Toggle("自动屏蔽 QUIC (UDP 443)", isOn: Binding(
+          get: { store.mitmBlockQUIC },
+          set: { store.mitmBlockQUIC = $0; store.save() }
+        ))
+        Toggle("跳过服务端证书验证", isOn: Binding(
+          get: { store.mitmSkipVerify },
+          set: { store.mitmSkipVerify = $0; store.save() }
+        ))
+      } header: { MaoSectionHeader("选项") }
+
+      Section {
+        HStack {
+          TextField("例如 *.example.com 或 -*.bank.com", text: $newHost)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+          Button("添加") {
+            addHost()
+          }
+          .disabled(newHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        if store.mitmHosts.isEmpty {
+          Text("尚未添加主机名")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        } else {
+          ForEach(store.mitmHosts, id: \.self) { host in
+            Text(host)
+              .font(.footnote.monospaced())
+          }
+          .onDelete { offsets in
+            store.mitmHosts.remove(atOffsets: offsets)
+            store.save()
+          }
+        }
+      } header: { MaoSectionHeader("主机名") } footer: {
+        Text("支持 Surge 语法：example.com 精确匹配，*.example.com 包含子域与根域，-前缀表示排除。")
+          .font(.footnote)
+      }
+
+      Section {
+        if model.connected {
+          Button("刷新运行状态") {
+            Task { await refreshStats() }
+          }
+          if !statsText.isEmpty {
+            Text(statsText)
+              .font(.footnote.monospaced())
+              .foregroundStyle(.secondary)
+          }
+        } else {
+          Text("未连接，连接后可查看本机 MitM 服务计数与最近错误。")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      } header: { MaoSectionHeader("运行状态") }
+    }
+    .navigationTitle("MitM")
+    .onAppear {
+      trustState = store.caTrustState()
+      if model.connected {
+        Task { await refreshStats() }
+      }
+    }
+    .sheet(isPresented: $showShare) {
+      if let exportURL {
+        MitMShareSheet(items: [exportURL])
+      }
+    }
+  }
+
+  private func addHost() {
+    let trimmed = newHost.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    if !store.mitmHosts.contains(trimmed) {
+      store.mitmHosts.append(trimmed)
+      store.save()
+    }
+    newHost = ""
+  }
+
+  private func installCA() {
+    var err: NSError?
+    let xml = CoreMobileConfig(store.caCertPEM, store.caName.isEmpty ? "mao MitM CA" : store.caName, &err)
+    if let err {
+      message = "生成描述文件失败: \(err.localizedDescription)"
+      return
+    }
+    guard let data = xml.data(using: .utf8) else {
+      message = "描述文件编码失败"
+      return
+    }
+    MitMCAConfigServer.shared.serve(mobileConfigData: data) { url in
+      guard let url else {
+        message = "无法启动本地下载服务"
+        return
+      }
+      UIApplication.shared.open(url)
+      message = "已打开 Safari 下载描述文件，安装后请开启证书完全信任。"
+    }
+  }
+
+  private func exportP12() {
+    var err: NSError?
+    let b64 = CoreExportP12(store.caCertPEM, store.caKeyPEM, store.caName.isEmpty ? "mao MitM CA" : store.caName, &err)
+    if let err {
+      message = "导出 .p12 失败: \(err.localizedDescription)"
+      return
+    }
+    guard let der = Data(base64Encoded: b64) else {
+      message = ".p12 解码失败"
+      return
+    }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("mao-mitm-ca.p12")
+    do {
+      try der.write(to: url, options: .atomic)
+      exportURL = url
+      showShare = true
+    } catch {
+      message = "写入 .p12 失败: \(error.localizedDescription)"
+    }
+  }
+
+  private func exportPEM() {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("mao-mitm-ca.pem")
+    do {
+      try store.caCertPEM.write(to: url, atomically: true, encoding: .utf8)
+      exportURL = url
+      showShare = true
+    } catch {
+      message = "写入 .pem 失败: \(error.localizedDescription)"
+    }
+  }
+
+  private func refreshStats() async {
+    guard let doc = await model.fetchMitMStats() else {
+      statsText = "未获取到 MitM 状态（当前引擎可能未启用 MitM）"
+      return
+    }
+    let running = (doc["running"] as? Bool) == true
+    if !running {
+      statsText = "运行中: 否"
+      return
+    }
+    let accepted = doc["accepted"] as? Int ?? 0
+    let served = doc["served"] as? Int ?? 0
+    let errors = doc["errors"] as? Int ?? 0
+    let lastHost = doc["last_host"] as? String ?? ""
+    let lastErr = doc["last_error"] as? String ?? ""
+    var lines = [
+      "运行中: 是",
+      "连接: \(accepted)  请求: \(served)  错误: \(errors)",
+    ]
+    if !lastHost.isEmpty { lines.append("最近主机: \(lastHost)") }
+    if !lastErr.isEmpty { lines.append("最近错误: \(lastErr)") }
+    statsText = lines.joined(separator: "\n")
+  }
+}
+
+struct RewriteView: View {
+  @ObservedObject private var store = FeatureStore.shared
+  @State private var addKind: String?
+  @State private var editingItem: RewriteItem?
+  @State private var testURL = "http://www.example.com/"
+  @State private var testHeaders = "{\"User-Agent\":\"mao\"}"
+  @State private var testBody = ""
+  @State private var testOutput = ""
+
+  private let sections: [(type: String, title: String, addLabel: String)] = [
+    ("url", "URL 改写", "添加URL 改写"),
+    ("header", "头部改写", "添加头部改写"),
+    ("body", "正文改写", "添加正文改写"),
+    ("mock", "模拟响应", "添加模拟响应"),
+  ]
+
+  var body: some View {
+    List {
+      Section {
+        Toggle("HTTP 重写", isOn: Binding(
+          get: { store.rewriteMasterOn },
+          set: { store.setRewrite($0) }
+        ))
+        Text("URL/头部/正文改写与模拟响应。开启并配合 MitM 主机名使用后，规则会在隧道内真实执行；也可在下方测试台即时验证。")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+
+      ForEach(sections, id: \.type) { sec in
+        Section {
+          let items = store.rewrites.filter { $0.type == sec.type }
+          ForEach(items) { item in
+            HStack {
+              Button {
+                editingItem = item
+              } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                  Text(item.pattern)
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                  Text(rewriteSummary(item))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+              }
+              .buttonStyle(.plain)
+              Spacer()
+              Toggle("", isOn: Binding(
+                get: {
+                  store.rewrites.first(where: { $0.id == item.id })?.enabled ?? false
+                },
+                set: { on in
+                  if let idx = store.rewrites.firstIndex(where: { $0.id == item.id }) {
+                    store.rewrites[idx].enabled = on
+                    store.save()
+                  }
+                }
+              ))
+              .labelsHidden()
+            }
+          }
+          .onDelete { offsets in
+            let ids = offsets.map { items[$0].id }
+            store.rewrites.removeAll { ids.contains($0.id) }
+            store.save()
+          }
+          Button(sec.addLabel) {
+            addKind = sec.type
+          }
+          .foregroundStyle(.accentColor)
+        } header: { MaoSectionHeader(sec.title) }
+      }
+
+      Section {
+        TextField("http://www.example.com/", text: $testURL)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .font(.footnote.monospaced())
+        TextField("测试正文", text: $testBody)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .font(.footnote.monospaced())
+        if store.rewriteMasterOn {
+          TextField("请求头 JSON（可选）", text: $testHeaders)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .font(.footnote.monospaced())
+          Button("运行测试") {
+            runTest()
+          }
+          if !testOutput.isEmpty {
+            Text(testOutput)
+              .font(.footnote.monospaced())
+              .foregroundStyle(.secondary)
+              .textSelection(.enabled)
+          }
+        } else {
+          Text("HTTP 重写已关闭")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      } header: { MaoSectionHeader("测试台") }
+    }
+    .navigationTitle("HTTP 改写")
+    .sheet(item: Binding<RewriteSheetTarget?>(
+      get: {
+        if let editingItem { return .edit(editingItem) }
+        if let addKind { return .add(addKind) }
+        return nil
+      },
+      set: { val in
+        if val == nil {
+          editingItem = nil
+          addKind = nil
+        }
+      }
+    )) { target in
+      switch target {
+      case .add(let kind):
+        RewriteEditorSheet(initial: RewriteItem(type: kind)) { item in
+          store.rewrites.append(item)
+          store.save()
+        }
+      case .edit(let existing):
+        RewriteEditorSheet(initial: existing) { updated in
+          if let idx = store.rewrites.firstIndex(where: { $0.id == existing.id }) {
+            store.rewrites[idx] = updated
+            store.save()
+          }
+        }
+      }
+    }
+  }
+
+  private func rewriteSummary(_ item: RewriteItem) -> String {
+    switch item.type {
+    case "url": return "→ \(item.replacement)"
+    case "header": return "\(item.header): \(item.value.isEmpty ? "(删除)" : item.value)"
+    case "body": return "\(item.replacement) → \(item.value.isEmpty ? "(删除)" : item.value)"
+    case "mock": return "HTTP \(String(item.status)) · \(item.body.prefix(40))"
+    default: return ""
+    }
+  }
+
+  private func runTest() {
+    guard let rulesData = try? JSONEncoder().encode(store.rewrites),
+      let rulesJSON = String(data: rulesData, encoding: .utf8)
+    else {
+      testOutput = "规则序列化失败"
+      return
+    }
+    var err: NSError?
+    let result = CoreApplyRewrite(rulesJSON, testURL, testHeaders, testBody, &err)
+    if let err {
+      testOutput = "错误: \(err.localizedDescription)"
+    } else {
+      testOutput = result
+    }
+  }
+}
+
+private enum RewriteSheetTarget: Identifiable {
+  case add(String)
+  case edit(RewriteItem)
+  var id: String {
+    switch self {
+    case .add(let kind): return "add-\(kind)"
+    case .edit(let item): return "edit-\(item.id)"
+    }
+  }
+}
+
+private struct RewriteEditorSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  @State private var item: RewriteItem
+  @State private var patternError = ""
+  var onSave: (RewriteItem) -> Void
+
+  init(initial: RewriteItem, onSave: @escaping (RewriteItem) -> Void) {
+    _item = State(initialValue: initial)
+    self.onSave = onSave
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          Picker("类型", selection: $item.type) {
+            Text("URL 改写").tag("url")
+            Text("头部改写").tag("header")
+            Text("正文改写").tag("body")
+            Text("模拟响应").tag("mock")
+          }
+          TextField("URL 正则", text: $item.pattern)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+          if !patternError.isEmpty {
+            Text(patternError)
+              .font(.footnote)
+              .foregroundStyle(.red)
+          }
+        } header: { MaoSectionHeader("匹配") }
+
+        Section {
+          switch item.type {
+          case "url":
+            TextField("替换模板", text: $item.replacement)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+          case "header":
+            TextField("Header 名称", text: $item.header)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            TextField("值（留空表示删除）", text: $item.value)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+          case "body":
+            TextField("查找正则或文本", text: $item.replacement)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            TextField("替换为（留空表示删除）", text: $item.value)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+          case "mock":
+            TextField("状态码", value: $item.status, format: .number)
+              .keyboardType(.numberPad)
+            TextField("响应体", text: $item.body, axis: .vertical)
+              .lineLimit(3...6)
+          default:
+            EmptyView()
+          }
+        } header: { MaoSectionHeader("动作") }
+      }
+      .navigationTitle("编辑改写")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("取消") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("保存") {
+            let trimmed = item.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (try? NSRegularExpression(pattern: trimmed)) == nil {
+              patternError = "正则表达式无效"
+              return
+            }
+            item.pattern = trimmed
+            onSave(item)
+            dismiss()
+          }
+          .disabled(item.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+      }
+    }
+  }
+}
+
+private struct MitMShareSheet: UIViewControllerRepresentable {
+  let items: [Any]
+  func makeUIViewController(context: Context) -> UIActivityViewController {
+    UIActivityViewController(activityItems: items, applicationActivities: nil)
+  }
+  func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

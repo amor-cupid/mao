@@ -3126,6 +3126,30 @@ final class TunnelModel: ObservableObject {
     return (items, "")
   }
 
+  /// Live MitM server counters from inside the extension (op=mitmStats).
+  func fetchMitMStats() async -> [String: Any]? {
+    guard let session = manager?.connection as? NETunnelProviderSession,
+      connected,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "mitmStats"))
+    else { return nil }
+    return await withCheckedContinuation { cont in
+      do {
+        try session.sendProviderMessage(data) { reply in
+          guard let reply,
+            let doc = try? JSONSerialization.jsonObject(with: reply)
+              as? [String: Any]
+          else {
+            cont.resume(returning: nil)
+            return
+          }
+          cont.resume(returning: doc)
+        }
+      } catch {
+        cont.resume(returning: nil)
+      }
+    }
+  }
+
   func clearRequestHistory() {
     guard let session = manager?.connection as? NETunnelProviderSession,
       let data = try? JSONEncoder().encode(TunnelRequest(op: "requestClear"))

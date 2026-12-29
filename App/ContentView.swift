@@ -143,6 +143,8 @@ private struct HomeView: View {
           modulesCard
           captureCard
           scriptCard
+          mitmCard
+          rewriteCard
           adBlockCard
           meshCard
           subscriptionCard
@@ -325,6 +327,32 @@ private struct HomeView: View {
       ModuleButtons {
         ModuleLink("编辑器") { ScriptsView(openEditorOnAppear: true) }
         ModuleLink("脚本") { ScriptsView() }
+      }
+    }
+  }
+
+  private var mitmCard: some View {
+    ModuleCard(icon: "lock.shield.fill", title: "MitM",
+               color: .teal,
+               desc: store.mitmReady
+                 ? "已就绪，主机名 \(store.mitmHosts.count) 个。连接时自动走 sing-box 回退执行本地 HTTPS 解密"
+                 : "本地 CA 证书与 HTTPS 解密配置，配合 HTTP 重写调试流量",
+               toggle: Binding(get: { store.mitmMasterOn },
+                               set: { store.setMitM($0) })) {
+      ModuleButtons {
+        ModuleLink("配置") { MitMView(model: model) }
+      }
+    }
+  }
+
+  private var rewriteCard: some View {
+    ModuleCard(icon: "arrow.triangle.2.circlepath", title: "HTTP 重写",
+               color: .indigo,
+               desc: "已启用 \(store.rewrites.filter(\.enabled).count) / 共 \(store.rewrites.count) 条规则，支持 URL/Header/Body/Mock 与本地测试",
+               toggle: Binding(get: { store.rewriteMasterOn },
+                               set: { store.setRewrite($0) })) {
+      ModuleButtons {
+        ModuleLink("规则") { RewriteView() }
       }
     }
   }
@@ -1836,6 +1864,12 @@ private struct SettingsView: View {
           }
           NavigationLink(destination: ScriptsView()) {
             ToolRow(title: "脚本", icon: "function", color: .blue)
+          }
+          NavigationLink(destination: RewriteView()) {
+            ToolRow(title: "HTTP 改写", icon: "hammer.fill", color: .purple)
+          }
+          NavigationLink(destination: MitMView(model: model)) {
+            ToolRow(title: "MitM CA", icon: "lock.fill", color: .blue)
           }
         } header: { MaoSectionHeader("功能") }
         Section {
