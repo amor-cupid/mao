@@ -394,11 +394,14 @@ private struct HomeView: View {
   // the real egress; disconnected it shows the local egress and
   // says so. Failure is shown, never silently blank.
   private var exitCard: some View {
-    ZStack {
-      NavigationLink(destination: ProxyListView(model: model)) {
-        EmptyView()
-      }
-      .opacity(0)
+    // The whole card is the NavigationLink label. The old
+    // ZStack + NavigationLink { EmptyView() }.opacity(0) trick
+    // has a zero-size hit area outside a List row, so the card
+    // looked tappable (chevron and all) but never pushed
+    // (真机 2026-12-29: 代理应该是可以点击进去的). The refresh
+    // button sits in an overlay above the link so it only
+    // re-queries the exit and never navigates.
+    NavigationLink(destination: ProxyListView(model: model)) {
       VStack(alignment: .leading, spacing: 10) {
         HStack(alignment: .top) {
           Image(systemName: "globe.asia.australia.fill")
@@ -412,6 +415,7 @@ private struct HomeView: View {
           } else if !exitCity.isEmpty {
             Text(exitCity)
               .font(.title2).fontWeight(.semibold)
+              .foregroundColor(.primary)
               .lineLimit(1)
           }
         }
@@ -428,35 +432,47 @@ private struct HomeView: View {
         }
         HStack {
           Text("代理").font(.title3).fontWeight(.semibold)
+            .foregroundColor(.primary)
           Spacer()
           Text(model.connected
                ? "经隧道出口\(exitIP.isEmpty ? "" : " · \(exitIP)")"
                : "未连接 · 本地出口\(exitIP.isEmpty ? "" : " · \(exitIP)")")
             .font(.subheadline).foregroundColor(.secondary)
             .lineLimit(1)
-          Button {
-            fetchExitInfo(force: true)
-          } label: {
-            if fetchingExit {
-              ProgressView()
-            } else {
-              Image(systemName: "arrow.clockwise")
-                .font(.subheadline).foregroundColor(.secondary)
-            }
-          }
-          .buttonStyle(.borderless)
-          .disabled(fetchingExit)
+          // Slot the overlay refresh button sits in.
+          Color.clear.frame(width: 28, height: 28)
           Image(systemName: "chevron.right").font(.subheadline)
             .foregroundColor(.secondary)
         }
       }
       .padding(16)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
     }
+    .buttonStyle(.plain)
     .background(Color.secondary.opacity(0.12))
     .cornerRadius(20)
     .overlay(
       RoundedRectangle(cornerRadius: 20)
         .stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+    .overlay(alignment: .bottomTrailing) {
+      Button {
+        fetchExitInfo(force: true)
+      } label: {
+        if fetchingExit {
+          ProgressView()
+        } else {
+          Image(systemName: "arrow.clockwise")
+            .font(.subheadline).foregroundColor(.secondary)
+        }
+      }
+      .buttonStyle(.borderless)
+      .disabled(fetchingExit)
+      .frame(width: 36, height: 36)
+      .contentShape(Rectangle())
+      .padding(.trailing, 30)
+      .padding(.bottom, 9)
+    }
     .task { fetchExitInfo(force: false) }
     .onChange(of: model.connected) { _ in fetchExitInfo(force: true) }
     .onChange(of: model.displayNode?.name ?? "") { _ in
