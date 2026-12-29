@@ -447,6 +447,8 @@ final class TunnelModel: ObservableObject {
   private var lastStatsAt: Date?
 
   private var manager: NETunnelProviderManager?
+  /// Bumped on every connect; stale live-sync loops exit.
+  private var liveSyncGeneration = 0
   private let storeKey = "nodes.v1"
   private let selectedKey = "selected.v1"
   private let profileKey = "profile.v1"
@@ -801,6 +803,8 @@ final class TunnelModel: ObservableObject {
       FeatureStore.shared.recordEvent(
         connected ? "隧道已连接 \(selected?.name ?? "")" : "隧道已断开")
       if connected {
+        liveSyncGeneration += 1
+        let generation = liveSyncGeneration
         Task { @MainActor in
           await self.fetchEngine()
           // Providers fetch async in-kernel; poll a few times
@@ -822,6 +826,18 @@ final class TunnelModel: ObservableObject {
                     groupTag: group.tag, member: def)
                 }
               }
+              await self.fetchLiveProxies()
+            }
+          }
+          // Keep live `now` in sync while connected: url-test /
+          // fallback groups change their pick over time and the
+          // home card + group subtitles must follow the kernel,
+          // not the connect-time snapshot. fetchLiveProxies only
+          // publishes on change, so this does not redraw the UI
+          // when nothing moved.
+          while self.connected, self.liveSyncGeneration == generation {
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            if self.connected, self.liveSyncGeneration == generation {
               await self.fetchLiveProxies()
             }
           }
@@ -942,17 +958,47 @@ final class TunnelModel: ObservableObject {
     !tsubasaEngine && !profileNodes.isEmpty
   }
 
-  /// Node shown on home: in sing-box mode resolve the main
-  /// selector group (PROXY/Proxy, case-insensitive) default
-  /// recursively to a node, so display matches what dials.
+  /// Node shown on home. Connected: resolve the kernel's live
+  /// PROXY `now` recursively (PROXY -> group -> node), because
+  /// the kernel is what actually dials; the saved profile
+  /// default / locally selected node can disagree (真机:
+  /// 首页显示 tsubasa-31.57.53.73, PROXY 实际 AnyTLS-14444).
+  /// Offline: resolve the saved PROXY default the same way.
+  /// A manually selected tsubasa node only wins when there is
+  /// no PROXY group at all (pure tsubasa profile).
   var displayNode: NodeItem? {
-    guard useSingBoxEngine else { return selected }
+    refreshNodeCache()
+    if connected, !liveProxies.isEmpty,
+      let mainKey = liveProxies.keys.first(where: {
+        $0.lowercased() == "proxy"
+      })
+    {
+      var tag: String? = mainKey
+      var visited = Set<String>()
+      while let current = tag, !visited.contains(current) {
+        visited.insert(current)
+        if let live = liveProxies[current], let now = live.now,
+          now != current
+        {
+          tag = now
+          continue
+        }
+        if let node = nodeByTagCache[current] { return node }
+        // Airport/provider node: only exists in the kernel,
+        // synthesize a display item from its live type.
+        let type = liveProxies[current]?.type ?? ""
+        return NodeItem(
+          protocolName: type.isEmpty ? "proxy" : type.lowercased(),
+          name: current, server: "", port: 0, raw: current)
+      }
+    }
     let groups = profile?.groups ?? []
+    guard groups.contains(where: { $0.tag.lowercased() == "proxy" })
+    else { return selected }
     var tag = groups.first {
       $0.tag.lowercased() == "proxy" && $0.type == "selector"
     }?.default ?? profile?.final
     var hops = 0
-    refreshNodeCache()
     while let current = tag, hops < 8 {
       if let node = nodeByTagCache[current] { return node }
       tag = groups.first { $0.tag == current }?.default

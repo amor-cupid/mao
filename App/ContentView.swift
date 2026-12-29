@@ -165,7 +165,9 @@ private struct HomeView: View {
           .font(.system(.largeTitle, design: .default).weight(.semibold))
           .foregroundColor(model.connected ? .green : .primary)
         if let node = model.displayNode {
-          Text("\(node.name) · \(node.protocolName) · \(node.server):\(String(node.port))")
+          Text(node.server.isEmpty
+            ? "\(node.name) · \(node.protocolName)"
+            : "\(node.name) · \(node.protocolName) · \(node.server):\(String(node.port))")
             .font(.subheadline).foregroundColor(.secondary)
         } else {
           Text("先到「策略组」页添加节点")
