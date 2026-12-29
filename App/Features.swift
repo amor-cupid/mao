@@ -595,6 +595,97 @@ final class FeatureStore: ObservableObject {
     return out
   }
 
+  /// Parsed http-request / http-response script rules from a module body.
+  func parseModuleScripts(_ body: String) -> [[String: Any]] {
+    let json = CoreModuleRules(body)
+    guard let data = json.data(using: .utf8),
+      let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let scripts = doc["scripts"] as? [[String: Any]]
+    else { return [] }
+    return scripts
+  }
+
+  /// Lightweight disk cache for remote .sgmodule / .stoverride script sources.
+  /// Capped at 512 KB per script to keep app & extension memory safe.
+  private static var scriptCacheDir: URL? {
+    let fm = FileManager.default
+    guard let base = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+    let dir = base.appendingPathComponent("mao-scripts", isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+
+  private static func scriptCacheKey(_ urlString: String) -> String {
+    var hash: UInt64 = 14695981039346656037
+    for byte in urlString.utf8 {
+      hash ^= UInt64(byte)
+      hash &*= 1099511628211
+    }
+    return String(format: "%016llx.js", hash)
+  }
+
+  func cachedScriptCode(for path: String) -> String? {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, let dir = Self.scriptCacheDir else { return nil }
+    let file = dir.appendingPathComponent(Self.scriptCacheKey(trimmed))
+    guard let data = try? Data(contentsOf: file), data.count <= (512 << 10) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  func cacheModuleScripts(for module: OverrideModule) async -> (cached: Int, failed: Int) {
+    let scripts = parseModuleScripts(module.body)
+    var cached = 0
+    var failed = 0
+    var seen = Set<String>()
+    for sc in scripts {
+      guard let rawPath = sc["script_path"] as? String else { continue }
+      let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard path.hasPrefix("http://") || path.hasPrefix("https://"),
+        seen.insert(path).inserted,
+        let url = URL(string: path),
+        let dir = Self.scriptCacheDir
+      else { continue }
+      do {
+        let (data, resp) = try await URLSession.shared.data(from: url)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+          failed += 1
+          continue
+        }
+        guard data.count <= (512 << 10), String(data: data, encoding: .utf8) != nil else {
+          failed += 1
+          continue
+        }
+        let file = dir.appendingPathComponent(Self.scriptCacheKey(path))
+        try data.write(to: file, options: .atomic)
+        cached += 1
+      } catch {
+        failed += 1
+      }
+    }
+    return (cached, failed)
+  }
+
+  /// Enabled module http-request / http-response script rules with cached JS code
+  /// attached, ready for mitmRuntimeJSON (honors the feature.script master switch).
+  var enabledModuleScriptDicts: [[String: Any]] {
+    let d = UserDefaults.standard
+    if d.object(forKey: "feature.script") != nil, !d.bool(forKey: "feature.script") {
+      return []
+    }
+    var out: [[String: Any]] = []
+    for module in overrides where module.enabled {
+      for var sc in parseModuleScripts(module.body) {
+        guard let path = sc["script_path"] as? String,
+          let code = cachedScriptCode(for: path), !code.isEmpty
+        else { continue }
+        sc["code"] = code
+        sc["enabled"] = true
+        out.append(sc)
+      }
+    }
+    return out
+  }
+
   /// Merged MitM hostnames: user list + enabled .sgmodule [MITM] entries.
   var effectiveMitMHosts: [String] {
     var seen = Set<String>()
@@ -619,6 +710,10 @@ final class FeatureStore: ObservableObject {
       if let idx = overrides.firstIndex(where: { $0.id == module.id }) {
         overrides[idx].body = text
         save()
+        let sc = await cacheModuleScripts(for: overrides[idx])
+        if sc.cached > 0 || sc.failed > 0 {
+          return "已更新 \(data.count) 字节（脚本缓存 \(sc.cached)" + (sc.failed > 0 ? "，失败 \(sc.failed)" : "") + "）"
+        }
       }
       return "已更新 \(data.count) 字节"
     } catch {
@@ -705,6 +800,7 @@ final class FeatureStore: ObservableObject {
       "hosts": effectiveMitMHosts, "ca_cert_pem": caCertPEM,
       "ca_key_pem": caKeyPEM, "skip_verify": mitmSkipVerify,
       "http2": mitmHTTP2, "rewrites": rules,
+      "scripts": enabledModuleScriptDicts,
       "listen_port": 18083, "upstream_port": upstreamPort,
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: doc)
@@ -803,11 +899,12 @@ enum ScriptRunner {
                               content: content, trigger: nil))
     }
     ctx.setObject(["post": notify], forKeyedSubscript: "$notification" as NSString)
+    let sharedDefaults = UserDefaults(suiteName: Shared.appGroupID) ?? .standard
     let read: @convention(block) (String) -> String? = {
-      UserDefaults.standard.string(forKey: "script.store.\($0)")
+      sharedDefaults.string(forKey: "script.store.\($0)")
     }
     let write: @convention(block) (String, String) -> Bool = { value, key in
-      UserDefaults.standard.set(value, forKey: "script.store.\(key)")
+      sharedDefaults.set(value, forKey: "script.store.\(key)")
       return true
     }
     ctx.setObject(["read": read, "write": write],
@@ -884,7 +981,7 @@ struct OverridesView: View {
   var body: some View {
     List {
       Section {
-        Text("模块里的规则在连接时排在你的分流规则前面生效，禁用即不生效，改动重连后生效。只执行 [Rule] 段规则；脚本/解密/改写段不支持，导入时会明示忽略。")
+        Text("支持 .sgmodule 与 .stoverride YAML：生效 [Rule]、[MITM]、[URL/Header/Body Rewrite]、[Map Local] 以及 [Script] 的 http-request / http-response（懒加载 JavaScriptCore 运行，支持 $request/$response/$done/$argument/$persistentStore/console.log，默认限 512 KB/5s）；cron 等后台定时脚本暂不支持。")
           .font(.footnote).foregroundColor(.secondary)
         if !message.isEmpty {
           Text(message).font(.footnote).foregroundColor(.secondary)
@@ -922,6 +1019,15 @@ struct OverridesView: View {
               set: { on in
                 if let i = store.overrides.firstIndex(where: { $0.id == module.id }) {
                   store.overrides[i].enabled = on; store.save()
+                  if on {
+                    let mod = store.overrides[i]
+                    Task {
+                      let r = await store.cacheModuleScripts(for: mod)
+                      if r.cached > 0 || r.failed > 0 {
+                        message = "已缓存 \(r.cached) 个脚本" + (r.failed > 0 ? "，\(r.failed) 个失败" : "") + "，重连生效"
+                      }
+                    }
+                  }
                 }
               })).labelsHidden()
           }
@@ -971,23 +1077,37 @@ struct OverridesView: View {
   }
 
   private func moduleSummary(_ module: OverrideModule) -> String {
-    let parsed = store.parseModule(module.body)
-    if !parsed.rules.isEmpty {
-      return "\(parsed.rules.count) 条规则" +
-        (module.url.isEmpty ? " · 本地" : " · \(URL(string: module.url)?.host ?? "远程")")
+    let json = CoreModuleRules(module.body)
+    let doc = (json.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+    let ruleCount = (doc["rules"] as? [Any])?.count ?? 0
+    let hostCount = (doc["mitm_hostnames"] as? [Any])?.count ?? 0
+    let rwCount = (doc["rewrites"] as? [Any])?.count ?? 0
+    let scriptCount = (doc["scripts"] as? [Any])?.count ?? 0
+    var bits: [String] = []
+    if ruleCount > 0 { bits.append("\(ruleCount) 规则") }
+    if hostCount > 0 { bits.append("\(hostCount) MitM") }
+    if rwCount > 0 { bits.append("\(rwCount) 改写") }
+    if scriptCount > 0 { bits.append("\(scriptCount) 脚本") }
+    let origin = module.url.isEmpty ? "本地" : (URL(string: module.url)?.host ?? "远程")
+    if !bits.isEmpty {
+      return bits.joined(separator: " · ") + " · " + origin
     }
     return module.url.isEmpty ? "本地模块" : module.url
   }
 
   private func report(for module: OverrideModule) -> String {
     let parsed = store.parseModule(module.body)
-    var parts = ["「\(module.name)」\(parsed.rules.count) 条规则已保存，重连生效"]
+    let scripts = store.parseModuleScripts(module.body)
+    var summary: [String] = []
+    if parsed.rules.count > 0 { summary.append("\(parsed.rules.count) 条规则") }
+    if scripts.count > 0 { summary.append("\(scripts.count) 个 HTTP 脚本") }
+    var parts = ["「\(module.name)」" + (summary.isEmpty ? "已保存" : summary.joined(separator: "、") + "已保存") + "，重连生效"]
     if !parsed.skipped.isEmpty {
       parts.append("跳过 \(parsed.skipped.count) 行不支持的规则: " +
                    parsed.skipped.prefix(3).joined(separator: "；"))
     }
     if !parsed.unsupported.isEmpty {
-      parts.append("不支持的段已忽略: " +
+      parts.append("暂不支持已标记: " +
                    parsed.unsupported.map { "[\($0)]" }.joined(separator: " "))
     }
     return parts.joined(separator: "。")
@@ -1001,6 +1121,12 @@ struct OverridesView: View {
     store.overrides.append(module)
     store.save()
     message = report(for: module)
+    Task {
+      let r = await store.cacheModuleScripts(for: module)
+      if r.cached > 0 || r.failed > 0 {
+        message = report(for: module) + "（脚本已缓存 \(r.cached)" + (r.failed > 0 ? "，失败 \(r.failed)" : "") + "）"
+      }
+    }
   }
 
   private func addFromLink() {

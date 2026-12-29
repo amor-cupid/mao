@@ -803,6 +803,7 @@ final class PiPManager: NSObject, ObservableObject,
       masterClock: CMClockGetHostTimeClock(),
       timebaseOut: &timebase)
     if let timebase {
+      CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
       CMTimebaseSetRate(timebase, rate: 1)
       displayLayer.controlTimebase = timebase
     }
@@ -826,6 +827,7 @@ final class PiPManager: NSObject, ObservableObject,
         sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
       let pip = AVPictureInPictureController(contentSource: source)
       pip.delegate = self
+      pip.requiresLinearPlayback = true
       controller = pip
     }
     enqueueFrame()
@@ -874,12 +876,13 @@ final class PiPManager: NSObject, ObservableObject,
   }
 
   private func enqueueFrame() {
-    let width = 320
-    let height = 180
+    let width = 480
+    let height = 220
     var pixelBuffer: CVPixelBuffer?
     let attrs: [String: Any] = [
       kCVPixelBufferCGImageCompatibilityKey as String: true,
       kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
     ]
     guard CVPixelBufferCreate(
       kCFAllocatorDefault, width, height,
@@ -897,32 +900,40 @@ final class PiPManager: NSObject, ObservableObject,
       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
         | CGBitmapInfo.byteOrder32Little.rawValue)
     else { return }
-    context.setFillColor(UIColor.black.cgColor)
+    // Subtle dark card fill so rendered frame is visibly distinct from pure black.
+    context.setFillColor(UIColor(red: 0.08, green: 0.09, blue: 0.12, alpha: 1.0).cgColor)
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     // Flip CoreGraphics origin (bottom-left) to UIKit (top-left).
     context.saveGState()
     context.translateBy(x: 0, y: CGFloat(height))
     context.scaleBy(x: 1, y: -1)
     UIGraphicsPushContext(context)
-    let text = statsText() as NSString
+    defer {
+      UIGraphicsPopContext()
+      context.restoreGState()
+    }
+    let rawText = statsText().trimmingCharacters(in: .whitespacesAndNewlines)
+    let display = rawText.isEmpty ? "mao\n↓ 0 B/s\n↑ 0 B/s\n连接 0" : rawText
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineSpacing = 6
     let attrsText: [NSAttributedString.Key: Any] = [
-      .font: UIFont.monospacedSystemFont(ofSize: 22, weight: .semibold),
+      .font: UIFont.monospacedSystemFont(ofSize: 28, weight: .semibold),
       .foregroundColor: UIColor.white,
+      .paragraphStyle: paragraph,
     ]
-    text.draw(
-      in: CGRect(x: 16, y: 24, width: width - 32, height: height - 48),
+    (display as NSString).draw(
+      in: CGRect(x: 24, y: 24, width: width - 48, height: height - 48),
       withAttributes: attrsText)
-    UIGraphicsPopContext()
-    context.restoreGState()
 
     var format: CMVideoFormatDescription?
     CMVideoFormatDescriptionCreateForImageBuffer(
       allocator: kCFAllocatorDefault, imageBuffer: buffer,
       formatDescriptionOut: &format)
     guard let format else { return }
+    let now = CMClockGetTime(CMClockGetHostTimeClock())
     var timing = CMSampleTimingInfo(
-      duration: CMTime(seconds: 1, preferredTimescale: 600),
-      presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+      duration: CMTime(seconds: 1, preferredTimescale: 1),
+      presentationTimeStamp: now,
       decodeTimeStamp: .invalid)
     var sampleBuffer: CMSampleBuffer?
     CMSampleBufferCreateReadyWithImageBuffer(
@@ -931,10 +942,15 @@ final class PiPManager: NSObject, ObservableObject,
       sampleBufferOut: &sampleBuffer)
     guard let sampleBuffer else { return }
     if let attachments = CMSampleBufferGetSampleAttachmentsArray(
-      sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary],
-      let first = attachments.first
+      sampleBuffer, createIfNecessary: true),
+      CFArrayGetCount(attachments) > 0
     {
-      first[kCMSampleAttachmentKey_DisplayImmediately as String] = kCFBooleanTrue
+      let dict = unsafeBitCast(
+        CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+      CFDictionarySetValue(
+        dict,
+        Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+        Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
     }
     if displayLayer.status == .failed {
       displayLayer.flush()
@@ -994,7 +1010,7 @@ final class PiPManager: NSObject, ObservableObject,
   nonisolated func pictureInPictureControllerTimeRangeForPlayback(
     _ pictureInPictureController: AVPictureInPictureController
   ) -> CMTimeRange {
-    CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    CMTimeRange(start: .zero, duration: CMTime(seconds: 60, preferredTimescale: 1))
   }
 
   nonisolated func pictureInPictureControllerIsPlaybackPaused(

@@ -1150,6 +1150,43 @@ final class TunnelModel: ObservableObject {
         delays[name] = delay
       }
     }
+    // Merge proxy-provider nodes from /providers/proxies so airport nodes
+    // show their real protocol (VLESS / TROJAN / SS / etc.) and history delay
+    // instead of falling back to generic "节点". Never overwrite top-level /proxies.
+    if let provReq = try? JSONEncoder().encode(TunnelRequest(op: "providers")) {
+      let provReply: Data? = await withCheckedContinuation { cont in
+        do {
+          try session.sendProviderMessage(provReq) { cont.resume(returning: $0) }
+        } catch {
+          cont.resume(returning: nil)
+        }
+      }
+      if let provReply,
+        let provDoc = (try? JSONSerialization.jsonObject(with: provReply)) as? [String: Any],
+        let providers = provDoc["providers"] as? [String: Any]
+      {
+        for (_, value) in providers {
+          guard let entry = value as? [String: Any],
+            let items = entry["proxies"] as? [[String: Any]]
+          else { continue }
+          for item in items {
+            guard let name = item["name"] as? String, !name.isEmpty else { continue }
+            if parsed[name] == nil {
+              parsed[name] = LiveProxy(
+                type: item["type"] as? String ?? "",
+                now: item["now"] as? String,
+                all: item["all"] as? [String] ?? [])
+            }
+            if let history = item["history"] as? [[String: Any]],
+              let delay = (history.last?["delay"] as? NSNumber)?.intValue,
+              delay > 0, delays[name] == nil
+            {
+              delays[name] = delay
+            }
+          }
+        }
+      }
+    }
     if !parsed.isEmpty, parsed != liveProxies { liveProxies = parsed }
   }
 

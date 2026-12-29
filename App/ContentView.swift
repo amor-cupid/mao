@@ -291,23 +291,7 @@ private struct HomeView: View {
                color: .blue, desc: nil, toggle: nil) {
       VStack(alignment: .leading, spacing: 0) {
         modeRow("direct", "直接连接")
-        Button { model.setGlobalProxy() } label: {
-          HStack(spacing: 12) {
-            Image(systemName: "checkmark")
-              .font(.headline).foregroundColor(.primary)
-              .opacity(model.mode == "global" ? 1 : 0)
-              .frame(width: 22)
-            Text("全局代理").font(.title3).foregroundColor(.primary)
-            Spacer()
-          }
-          .padding(.vertical, 10)
-          .padding(.horizontal, 12)
-          .background(model.mode == "global"
-            ? Color.primary.opacity(0.07) : Color.clear)
-          .cornerRadius(12)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        modeRow("global", "全局代理") { model.setGlobalProxy() }
         modeRow("rule", "规则模式")
       }
       ModuleButtons {
@@ -317,8 +301,10 @@ private struct HomeView: View {
     }
   }
 
-  private func modeRow(_ mode: String, _ title: String) -> some View {
-    Button { model.setMode(mode) } label: {
+  private func modeRow(_ mode: String, _ title: String, action: (() -> Void)? = nil) -> some View {
+    Button {
+      if let action { action() } else { model.setMode(mode) }
+    } label: {
       HStack(spacing: 10) {
         Image(systemName: "checkmark")
           .font(.system(size: 13, weight: .semibold)).foregroundColor(.primary)
