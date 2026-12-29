@@ -54,12 +54,12 @@ workflows:
           # hook in adapter.ParseProxy. Replace points at the
           # patched clone; go.mod is restored after bind below.
           rm -rf /tmp/mihomo
-          git clone --depth 1 --branch v1.19.13 https://github.com/MetaCubeX/mihomo.git /tmp/mihomo
+          git clone --depth 1 --branch v1.19.36 https://github.com/MetaCubeX/mihomo.git /tmp/mihomo
           git -C /tmp/mihomo apply "$PWD/patches/mihomo/0001-external-outbound.patch"
           git -C /tmp/mihomo apply "$PWD/patches/mihomo/0002-dns-records.patch"
           git -C /tmp/mihomo apply "$PWD/patches/mihomo/0003-request-history.patch"
           go mod edit -replace github.com/metacubex/mihomo=/tmp/mihomo
-          GOFLAGS=-mod=mod go get github.com/metacubex/mihomo@v1.19.13
+          GOFLAGS=-mod=mod go get github.com/metacubex/mihomo@v1.19.36
           # go get only adds the direct requirement; gomobile bind with
           # the withsingbox tags needs the full transitive graph in
           # go.mod/go.sum or it fails with "updates to go.mod needed".
