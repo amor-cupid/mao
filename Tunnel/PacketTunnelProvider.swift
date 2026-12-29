@@ -96,15 +96,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private func startMemoryWatch() {
     memoryTimer?.cancel()
     let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-    timer.schedule(deadline: .now() + 30, repeating: 30)
+    timer.schedule(deadline: .now() + 15, repeating: 15)
     timer.setEventHandler { [weak self] in
       guard let self else { return }
       let left = Int(os_proc_available_memory()) >> 20
       if self.startAvailableMB == 0 { self.startAvailableMB = left }
       self.minAvailableMB = min(self.minAvailableMB, left)
+      if left > 0 && left < 14 {
+        CoreTrimMemory()
+      }
       // Only log on real movement or low headroom; a line every
-      // 30 s forever is itself allocation churn.
-      if left < 10 || self.startAvailableMB - left >= 4 {
+      // 15 s forever is itself allocation churn.
+      if left < 12 || self.startAvailableMB - left >= 4 {
         self.appendLog("memory available \(left) MB peak-used~\(self.startAvailableMB - self.minAvailableMB) MB")
       }
     }
@@ -1150,7 +1153,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // the limit under traffic. Leave ~14 MB native headroom and
     // cap at 32 (yamabiko's extension lives at 32-35 MB total).
     let left = Int(os_proc_available_memory()) >> 20
-    return left == 0 ? 26 : max(min(left - 16, 28), 18)
+    return left == 0 ? 22 : max(min(left - 18, 24), 16)
   }
 
   private func stateDirectory() -> String {
