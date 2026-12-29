@@ -368,15 +368,19 @@ func iperfServeOne(ln net.Listener, ctrl net.Conn) {
 	if err := iperfWriteJSON(ctrl, iperfStatsJSON(bytes, elapsed, reverse)); err != nil {
 		return
 	}
-	if err := iperfWriteState(ctrl, iperfDisplayResults); err != nil {
-		return
-	}
-	_, _ = iperfReadState(ctrl)
 	mbps := float64(bytes) * 8 / elapsed.Seconds() / 1e6
 	dir := "接收"
 	if reverse {
 		dir = "发送"
 	}
+	// Set final status before DISPLAY_RESULTS: the client returns
+	// as soon as it reads that state, so setting it after reading
+	// IPERF_DONE races the client's status check (CI flake:
+	// status still 测试中…).
 	iperfSetStatus(fmt.Sprintf("上次%s %s，%.1f 秒，%.1f Mbps；监听中",
 		dir, formatBytes(bytes), elapsed.Seconds(), mbps))
+	if err := iperfWriteState(ctrl, iperfDisplayResults); err != nil {
+		return
+	}
+	_, _ = iperfReadState(ctrl)
 }
