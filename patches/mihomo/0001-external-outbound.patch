@@ -53,3 +53,49 @@ index ab48c47..636e21e 100644
  	case Relay:
  		return "Relay"
  	case Selector:
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index c6bef52..cb69a46 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -326,18 +326,29 @@ func loadProvider[P provider.Provider](providers map[string]P) {
+ 		}
+ 	}
+ 
+-	wg := sync.WaitGroup{}
+-	ch := make(chan struct{}, concurrentCount)
+-	for _, pv := range providers {
+-		pv := pv
+-		wg.Add(1)
+-		ch <- struct{}{}
+-		go func() {
+-			defer func() { <-ch; wg.Done() }()
+-			load(pv)
+-		}()
+-	}
+-	wg.Wait()
++	// mao patch: load providers in the background. Upstream
++	// waits here, and Initial() downloads synchronously (20s
++	// HTTP timeout per provider, proxy phase then rule phase)
++	// when no cache file exists, so first start in the iOS
++	// packet-tunnel extension sat in connecting past the
++	// start watchdog and never completed. TUN/API are already
++	// up before this point; providers fill in asynchronously
++	// and the pull loop retries failures. Concurrency is
++	// capped for the extension memory budget.
++	go func() {
++		wg := sync.WaitGroup{}
++		ch := make(chan struct{}, 5)
++		for _, pv := range providers {
++			pv := pv
++			wg.Add(1)
++			ch <- struct{}{}
++			go func() {
++				defer func() { <-ch; wg.Done() }()
++				load(pv)
++			}()
++		}
++		wg.Wait()
++	}()
+ }
+ 
+ func updateSniffer(snifferConfig *sniffer.Config) {

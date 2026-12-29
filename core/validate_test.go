@@ -83,7 +83,7 @@ func TestMatchGroupFilterLookahead(t *testing.T) {
 
 func TestValidateMihomoNativeTypes(t *testing.T) {
 	yamlText := "proxies:\n" +
-		"  - {name: sn-1, type: snell, server: 192.0.2.1, port: 443, psk: fakepw, version: 4}\n" +
+		"  - {name: sn-1, type: snell, server: 192.0.2.1, port: 443, psk: fakepw, version: 3}\n" +
 		"  - {name: hy-1, type: hysteria, server: 192.0.2.2, port: 443, auth-str: fakepw}\n" +
 		"  - {name: ssr-1, type: ssr, server: 192.0.2.3, port: 443, cipher: aes-256-cfb, password: fakepw, protocol: origin, obfs: plain}\n" +
 		"  - {name: wg-1, type: wireguard, server: 192.0.2.4, port: 51820, private-key: fakekey, public-key: fakekey, ip: 10.0.0.2/32}\n" +
@@ -96,8 +96,28 @@ func TestValidateMihomoNativeTypes(t *testing.T) {
 	}
 	bad := "proxies:\n  - {name: x, type: nosuchproto, server: 192.0.2.1, port: 443}\n" +
 		"proxy-groups:\n  - {name: Proxy, type: select, proxies: [x]}\nrules:\n  - MATCH,Proxy\n"
-	if !hasError(issuesOf(t, bad), "内核不支持") {
-		t.Fatal("unknown proxy type not an error")
+	found := false
+	for _, i := range issuesOf(t, bad) {
+		if i.Severity == "warning" && strings.Contains(i.Message, "内核不支持") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("unknown proxy type not a warning")
+	}
+	snell4 := "proxies:\n  - {name: sn4, type: snell, server: 192.0.2.1, port: 443, psk: fakepw, version: 4, udp: true}\n" +
+		"proxy-groups:\n  - {name: Proxy, type: select, proxies: [sn4]}\nrules:\n  - MATCH,Proxy\n"
+	found = false
+	for _, i := range issuesOf(t, snell4) {
+		if i.Severity == "warning" && strings.Contains(i.Message, "Snell v4") {
+			found = true
+		}
+		if i.Severity == "error" {
+			t.Fatalf("snell v4 must warn, not error: %+v", i)
+		}
+	}
+	if !found {
+		t.Fatal("snell v4 not warned")
 	}
 }
 

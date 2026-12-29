@@ -302,10 +302,26 @@ func validateClashYAML(text string) []ConfigIssue {
 		if typ == "" {
 			errAt(item.Line, "节点 %s 缺 type", name)
 		} else if !supportedProxyTypes[typ] {
-			// Mihomo rejects the whole config on an unknown proxy
-			// type at startup, so this blocks saving instead of
-			// warning about a skip that never happens.
-			errAt(item.Line, "节点 %s 类型 %s 内核不支持，连接时会启动失败", name, typ)
+			// PrepareMihomo drops nodes the kernel cannot parse
+			// (one bad node otherwise fails the whole startup),
+			// so this warns instead of blocking the save.
+			warnAt(item.Line, "节点 %s 类型 %s 内核不支持，连接时会被剔除", name, typ)
+		}
+		if typ == "snell" {
+			// Pinned mihomo builds snell v1-v3 only; v4+ fails
+			// the whole config parse ("snell version error: 4",
+			// device 2026-12-29). Prepare drops such nodes.
+			if v, err := strconv.Atoi(scalar(f["version"])); err == nil &&
+				v > 3 {
+				warnAt(item.Line,
+					"节点 %s 是 Snell v%d，内核只支持 v1-v3，连接时会被剔除",
+					name, v)
+			} else if err == nil && v >= 1 && v < 3 &&
+				scalar(f["udp"]) == "true" {
+				warnAt(item.Line,
+					"节点 %s Snell v%d 不支持 UDP，连接时会自动关 UDP",
+					name, v)
+			}
 		}
 		if typ != "direct" && typ != "dns" && typ != "reject" && typ != "rematch" {
 			if scalar(f["server"]) == "" {

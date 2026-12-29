@@ -117,6 +117,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     appendLog("start engine=\(engine)")
     flushLog()
     CoreSetMemoryLimit(memoryLimit())
+    // Every engine completes exactly once and never hangs in
+    // connecting: a start that has not finished in 25 s fails
+    // with an error the app shows immediately. Mihomo has its
+    // own identical watchdog inside startMihomo.
+    let completionHandler: (Error?) -> Void = {
+      if engine == "mihomo" { return completionHandler }
+      let done = DoneFlag()
+      DispatchQueue.global(qos: .utility)
+        .asyncAfter(deadline: .now() + 25) { [weak self] in
+          guard let self, done.claim() else { return }
+          completionHandler(self.problem(
+            "\(engine) 启动超时（25秒未完成，工具页日志看卡在哪一步）"))
+        }
+      return { error in
+        guard done.claim() else {
+          if let error { self.cancelTunnelWithError(error) }
+          return
+        }
+        completionHandler(error)
+      }
+    }()
 
     switch engine {
     case "tsubasa":
@@ -544,8 +565,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // and (log flush throttled) almost no log. Every step
     // logs + flushes so the tool page shows where it stopped.
     let done = DoneFlag()
-    let finish: (Error?) -> Void = { error in
-      guard done.claim() else { return }
+    let finish: (Error?) -> Void = { [weak self] error in
+      guard done.claim() else {
+        // Late failure after the watchdog already completed
+        // the start with an error (or success): cancel the
+        // tunnel so the app drops back to 未连接 with the
+        // error instead of sitting in 连接中.
+        if let error { self?.cancelTunnelWithError(error) }
+        return
+      }
       completionHandler(error)
     }
     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 25) {

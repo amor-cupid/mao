@@ -71,10 +71,58 @@ rules:
 		t.Fatal(err)
 	}
 	y := made["yaml"]
-	for _, want := range []string{"type: snell", "User-Agent", "clash-verge"} {
+	for _, want := range []string{"User-Agent", "clash-verge"} {
 		if !strings.Contains(y, want) {
 			t.Errorf("prepared yaml missing %q\n%s", want, y)
 		}
+	}
+	// Snell v4 cannot be built by the pinned kernel and used
+	// to fail the whole startup; it is dropped and reported.
+	if strings.Contains(y, "sn-1") {
+		t.Errorf("snell v4 node not dropped:\n%s", y)
+	}
+	if made["dropped"] != "sn-1" {
+		t.Errorf("dropped = %q, want sn-1", made["dropped"])
+	}
+}
+
+func TestPrepareMihomoDropsUnsupported(t *testing.T) {
+	yamlText := `
+proxies:
+  - {name: sn4, type: snell, server: 192.0.2.1, port: 443, psk: abc, version: 4, udp: true}
+  - {name: sn2, type: snell, server: 192.0.2.2, port: 443, psk: abc, version: 2, udp: true}
+  - {name: hy-a, type: hy2, server: 192.0.2.3, port: 443, password: abc}
+  - {name: weird, type: nosuchproto, server: 192.0.2.4, port: 443}
+  - {name: chained, type: socks5, server: 192.0.2.5, port: 1080, dialer-proxy: sn4}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [sn4, sn2, hy-a, weird, chained]}
+  - {name: OnlyBad, type: select, proxies: [sn4]}
+rules:
+  - DOMAIN-SUFFIX,example.com,sn4,no-resolve
+  - MATCH,PROXY
+`
+	out, err := PrepareMihomo(yamlText, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var made map[string]string
+	if err := json.Unmarshal([]byte(out), &made); err != nil {
+		t.Fatal(err)
+	}
+	y := made["yaml"]
+	for _, gone := range []string{"sn4", "weird", "nosuchproto", "dialer-proxy"} {
+		if strings.Contains(y, gone) {
+			t.Errorf("prepared yaml still contains %q:\n%s", gone, y)
+		}
+	}
+	for _, want := range []string{"type: hysteria2", "udp: false",
+		"DOMAIN-SUFFIX,example.com,PROXY,no-resolve", "DIRECT"} {
+		if !strings.Contains(y, want) {
+			t.Errorf("prepared yaml missing %q:\n%s", want, y)
+		}
+	}
+	if made["dropped"] != "sn4, weird" {
+		t.Errorf("dropped = %q", made["dropped"])
 	}
 }
 

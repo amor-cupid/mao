@@ -2975,6 +2975,12 @@ final class TunnelModel: ObservableObject {
         if let runtime = made["yaml"], !runtime.isEmpty {
           config = "# mao-prepared\n" + runtime
         }
+        // Nodes the kernel cannot parse (e.g. Snell v4) are
+        // dropped by Prepare so one bad node cannot fail the
+        // whole startup; tell the user which ones.
+        if let dropped = made["dropped"], !dropped.isEmpty {
+          validationWarning = "内核不支持已剔除节点: \(dropped)"
+        }
         if let tomlJSON = made["tsubasa"],
         let tomlData = tomlJSON.data(using: .utf8),
         let map = try? JSONDecoder().decode([String: String].self, from: tomlData),
@@ -3174,13 +3180,29 @@ final class TunnelModel: ObservableObject {
         }
         if connected { error = nil; return }
         if connecting { sawConnecting = true }
+        // Startup error: disconnect and show it immediately,
+        // never sit in 连接中. The extension writes last-error
+        // (cleared above before start) and passes the error to
+        // its completionHandler; either signal ends the attempt
+        // here instead of waiting for the system status or the
+        // 30 s poll timeout.
+        if let extError = lastExtensionError() {
+          manager.connection.stopVPNTunnel()
+          connecting = false
+          statusText = "未连接"
+          error = extError
+          fetchLogs()
+          return
+        }
         // Ignore the initial disconnected before the system picks
-        // the request up; only a fall-back after connecting (or a
-        // last-error file appearing) is a failure.
+        // the request up; only a fall-back after connecting is
+        // a failure.
         if manager.connection.status == .disconnected,
-          sawConnecting || tick >= 4 || lastExtensionError() != nil
+          sawConnecting || tick >= 4
         {
-          error = lastExtensionError() ?? "连接失败，工具页看日志"
+          connecting = false
+          statusText = "未连接"
+          error = "连接失败，工具页看日志"
           fetchLogs()
           return
         }

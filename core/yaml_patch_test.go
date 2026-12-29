@@ -37,7 +37,7 @@ rule-providers:
     path: ./ruleset/ads.list
 ServiceBase: &ServiceStd [sn-1, vl-enc]
 proxies:
-  - {name: sn-1, type: snell, server: 192.0.2.3, port: 443, psk: abc, version: 4, udp: true}
+  - {name: sn-1, type: snell, server: 192.0.2.3, port: 443, psk: abc, version: 3, udp: true}
   - {name: vl-enc, type: vless, server: 192.0.2.4, port: 443, uuid: 00000000-0000-0000-0000-000000000001, network: ws, tls: true, encryption: "mlkem768x25519plus.native.0rtt.example"}
 proxy-groups:
   - {name: PROXY, type: select, proxies: *ServiceStd, use: [Airport1]}

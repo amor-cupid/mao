@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -60,6 +61,18 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 			tsubasa[name] = toml
 		}
 	}
+	// One bad node must not kill the whole config: mihomo's
+	// config parser fails the entire startup on the first
+	// proxy it cannot build ("proxy 25: snell version error: 4"
+	// on device 2026-12-29, tunnel stuck in connecting).
+	// Normalize type aliases the kernel does not know
+	// (hy2/shadowsocks/socks/https), degrade snell v1/v2 UDP
+	// off, and drop nodes the pinned kernel cannot parse at
+	// all (snell version outside 1-3, unknown type), removing
+	// them from groups, rules and dialer-proxy references.
+	// The user's YAML is untouched; dropped names are reported
+	// back so the app can say which nodes will not work.
+	dropped := dropUnsupportedProxies(doc)
 	// type: smart is vernesong/mihomo-only (LightGBM weight
 	// prediction). Upstream mihomo rejects the whole config
 	// with "unsupport group type: smart", so degrade smart
@@ -325,6 +338,7 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 	result, err := json.Marshal(map[string]string{
 		"yaml":    string(out),
 		"tsubasa": string(links),
+		"dropped": strings.Join(dropped, ", "),
 	})
 	return string(result), err
 }
@@ -370,4 +384,161 @@ func InjectTunFD(yamlText string, fd int) (string, error) {
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: fmt.Sprint(fd)})
 	out, err := yaml.Marshal(&doc)
 	return string(out), err
+}
+
+// mihomoProxyTypes mirrors adapter.ParseProxy in the pinned
+// kernel plus our tsubasa outbound. Anything else fails the
+// whole config parse, so Prepare drops it instead.
+var mihomoProxyTypes = map[string]bool{
+	"ss": true, "ssr": true, "socks5": true, "http": true,
+	"vmess": true, "vless": true, "snell": true, "trojan": true,
+	"hysteria": true, "hysteria2": true, "wireguard": true,
+	"tuic": true, "direct": true, "dns": true, "reject": true,
+	"ssh": true, "mieru": true, "anytls": true, "tsubasa": true,
+}
+
+var proxyTypeAliases = map[string]string{
+	"hy2": "hysteria2", "hy1": "hysteria",
+	"shadowsocks": "ss", "socks": "socks5", "https": "http",
+}
+
+// snellSupported reports whether the pinned kernel can build
+// this snell node, degrading v1/v2 UDP off in place (the
+// kernel rejects udp:true below version 3).
+func snellSupported(p map[string]any) bool {
+	v, _ := strconv.Atoi(scalarString(p["version"]))
+	if v == 0 {
+		return true // kernel default version
+	}
+	if v < 1 || v > 3 {
+		return false
+	}
+	if v < 3 {
+		if udp, ok := p["udp"].(bool); ok && udp {
+			p["udp"] = false
+		}
+	}
+	return true
+}
+
+func dropUnsupportedProxies(doc map[string]any) []string {
+	droppedSet := map[string]bool{}
+	var dropped []string
+	filterList := func(list []any) []any {
+		kept := list[:0]
+		for _, raw := range list {
+			p, ok := raw.(map[string]any)
+			if !ok {
+				kept = append(kept, raw)
+				continue
+			}
+			typ := strings.ToLower(scalarString(p["type"]))
+			if alias, ok := proxyTypeAliases[typ]; ok {
+				typ = alias
+				p["type"] = alias
+			}
+			if !mihomoProxyTypes[typ] ||
+				(typ == "snell" && !snellSupported(p)) {
+				if name := scalarString(p["name"]); name != "" &&
+					!droppedSet[name] {
+					droppedSet[name] = true
+					dropped = append(dropped, name)
+				}
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		return kept
+	}
+	if proxies, ok := doc["proxies"].([]any); ok {
+		doc["proxies"] = filterList(proxies)
+	}
+	// Inline provider payloads go through the same kernel
+	// parser; a bad node there fails the provider load.
+	if pp, ok := doc["proxy-providers"].(map[string]any); ok {
+		for _, raw := range pp {
+			prov, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if payload, ok := prov["payload"].([]any); ok {
+				prov["payload"] = filterList(payload)
+			}
+		}
+	}
+	if len(droppedSet) == 0 {
+		return nil
+	}
+	// Remove dropped members from groups; a group left with
+	// no members and no provider/include-all gets DIRECT so
+	// group parsing cannot fail either.
+	if groups, ok := doc["proxy-groups"].([]any); ok {
+		for _, raw := range groups {
+			g, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			members, _ := g["proxies"].([]any)
+			kept := members[:0]
+			for _, m := range members {
+				if !droppedSet[scalarString(m)] {
+					kept = append(kept, m)
+				}
+			}
+			if len(kept) == 0 {
+				_, hasUse := g["use"]
+				includeAll, _ := g["include-all"].(bool)
+				if !hasUse && !includeAll {
+					kept = []any{"DIRECT"}
+				}
+			}
+			if members != nil {
+				g["proxies"] = kept
+			}
+		}
+	}
+	// Rules pointing at a dropped node go to the main group
+	// (or DIRECT) instead of dangling.
+	fallback := "DIRECT"
+	if groups, ok := doc["proxy-groups"].([]any); ok {
+		for _, raw := range groups {
+			if g, ok := raw.(map[string]any); ok &&
+				strings.EqualFold(scalarString(g["name"]), "proxy") {
+				fallback = scalarString(g["name"])
+				break
+			}
+		}
+	}
+	if rules, ok := doc["rules"].([]any); ok {
+		for i, raw := range rules {
+			rule, ok := raw.(string)
+			if !ok {
+				continue
+			}
+			parts := strings.Split(rule, ",")
+			for j := range parts {
+				parts[j] = strings.TrimSpace(parts[j])
+			}
+			target := len(parts) - 1
+			for target > 1 && (parts[target] == "no-resolve" ||
+				parts[target] == "src") {
+				target--
+			}
+			if target >= 1 && droppedSet[parts[target]] {
+				parts[target] = fallback
+				rules[i] = strings.Join(parts, ",")
+			}
+		}
+	}
+	// dialer-proxy chains through a dropped node: drop the
+	// chain reference, keep the node itself.
+	if proxies, ok := doc["proxies"].([]any); ok {
+		for _, raw := range proxies {
+			if p, ok := raw.(map[string]any); ok &&
+				droppedSet[scalarString(p["dialer-proxy"])] {
+				delete(p, "dialer-proxy")
+			}
+		}
+	}
+	return dropped
 }
