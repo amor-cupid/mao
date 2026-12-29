@@ -1337,12 +1337,12 @@ private struct ToolsView: View {
             ToolRow(title: "网速测试", icon: "gauge", color: .teal)
           }
           NavigationLink(destination: IPerfView()) {
-            ToolRow(title: "iPerf 测试", icon: "speedometer",
+            ToolRow(title: "iPerf3 测试", icon: "speedometer",
                     color: .purple)
           }
         } header: { MaoSectionHeader("统计") }
         Section {
-          NavigationLink(destination: DNSLookupView()) {
+          NavigationLink(destination: DNSLookupView(model: model)) {
             ToolRow(title: "DNS 结果", icon: "list.clipboard",
                     color: .green)
           }
@@ -1408,28 +1408,85 @@ private extension Color {
 }
 
 private struct DNSLookupView: View {
+  @ObservedObject var model: TunnelModel
+  @State private var items: [TunnelModel.DNSRecordItem] = []
+  @State private var message = ""
+  @State private var search = ""
   @State private var domain = "www.google.com"
   @State private var result = ""
   @State private var busy = false
+
+  private var filtered: [TunnelModel.DNSRecordItem] {
+    let key = search.trimmingCharacters(in: .whitespaces).lowercased()
+    guard !key.isEmpty else { return items }
+    return items.filter {
+      $0.domain.lowercased().contains(key)
+        || $0.server.lowercased().contains(key)
+        || $0.ips.joined(separator: ",").contains(key)
+    }
+  }
+
   var body: some View {
-    Form {
+    List {
+      if !message.isEmpty {
+        Section {
+          Text(message).font(.caption).foregroundColor(.secondary)
+        }
+      }
+      Section {
+        ForEach(filtered) { item in
+          NavigationLink(destination: DNSRecordDetailView(item: item)) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(item.domain).lineLimit(1)
+              Text(item.ips.isEmpty
+                ? item.answers.first ?? item.rcode
+                : item.ips.joined(separator: ", "))
+                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+              Text("DNS 响应服务器: \(item.cached ? "缓存" : item.server)")
+                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+            }
+          }
+        }
+      }
       Section {
         TextField("域名", text: $domain)
           .autocapitalization(.none)
           .keyboardType(.URL)
-        Button(busy ? "查询中…" : "查询（DoH）") { lookup() }
+        Button(busy ? "查询中…" : "手动查询（DoH）") { lookup() }
           .disabled(busy || domain.isEmpty)
-      } header: { MaoSectionHeader("域名") }
-      if !result.isEmpty {
-        Section {
+        if !result.isEmpty {
           Text(result)
             .font(.system(.caption, design: .monospaced))
             .textSelection(.enabled)
-        } header: { MaoSectionHeader("结果") }
-      }
+        }
+      } header: { MaoSectionHeader("手动查询") }
     }
     .navigationTitle("DNS 结果")
+    .searchable(text: $search, prompt: "搜索")
+    .toolbar {
+      ToolbarItem(placement: .navigationBarTrailing) {
+        Menu {
+          Button("刷新") { Task { await reload() } }
+          Button("清空记录", role: .destructive) {
+            model.clearDNSRecords()
+            items = []
+            message = "已清空"
+          }
+        } label: {
+          Image(systemName: "ellipsis.circle")
+        }
+      }
+    }
+    .task { await reload() }
+    .refreshable { await reload() }
   }
+
+  private func reload() async {
+    let fetched = await model.fetchDNSRecords()
+    items = fetched.items
+    message = fetched.message
+  }
+
   private func lookup() {
     busy = true
     Task {
@@ -1461,6 +1518,56 @@ private struct DNSLookupView: View {
       }
       result = lines.joined(separator: "\n")
     }
+  }
+}
+
+private struct DNSRecordDetailView: View {
+  let item: TunnelModel.DNSRecordItem
+
+  private func timeText(_ epoch: Int64) -> String {
+    guard epoch > 0 else { return "-" }
+    let formatter = DateFormatter()
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+  }
+
+  private var pathText: String {
+    switch item.path {
+    case "policy": return "nameserver-policy"
+    case "fallback": return "fallback"
+    case "cache": return "缓存"
+    default: return "nameserver"
+    }
+  }
+
+  var body: some View {
+    List {
+      Section {
+        LabeledContent("域名", value: item.domain)
+        LabeledContent("类型", value: item.qtype)
+        LabeledContent("来自服务器", value: item.cached ? "缓存" : item.server)
+        LabeledContent("路径", value: pathText)
+        LabeledContent("时间开销", value: item.cached
+          ? "缓存命中" : "\(item.elapsedMs) ms")
+        LabeledContent("查询时间", value: timeText(item.at))
+        LabeledContent("过期时间", value: timeText(item.expireAt))
+        LabeledContent("备注", value: item.rcode == "NOERROR" || item.rcode.isEmpty
+          ? (item.cached ? "缓存结果" : "上游响应") : item.rcode)
+      }
+      Section {
+        if item.answers.isEmpty {
+          Text("无地址记录").foregroundColor(.secondary)
+        } else {
+          ForEach(item.answers, id: \.self) { answer in
+            Text(answer)
+              .font(.system(.caption, design: .monospaced))
+              .textSelection(.enabled)
+          }
+        }
+      } header: { MaoSectionHeader("地址") }
+    }
+    .navigationTitle(item.domain)
+    .navigationBarTitleDisplayMode(.inline)
   }
 }
 

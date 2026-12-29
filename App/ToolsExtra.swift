@@ -558,39 +558,48 @@ struct CloudNotifyView: View {
   }
 }
 
-// MARK: iPerf 吞吐测试
-// Raw TCP bulk transfer against a host:port the user controls
-// (e.g. nc -l / iperf3 server in TCP sink mode is NOT protocol
-// compatible; this measures plain TCP throughput, labelled so).
+// MARK: iPerf3 测试
+// Real iperf3 protocol (core/iperf.go): client against an
+// `iperf3 -s` server, reverse = server sends, plus a local
+// server other iperf3 clients can test against.
 
 struct IPerfView: View {
   @State private var host = ""
   @State private var port = "5201"
+  @State private var reverse = false
   @State private var seconds = 5.0
-  @State private var direction = "up"
   @State private var running = false
   @State private var result = ""
+  @State private var serverOn = false
+  @State private var serverStatus = ""
+
   var body: some View {
     List {
       Section {
-        TextField("主机 IP 或域名", text: $host)
-          .autocapitalization(.none)
-          .font(.system(.footnote, design: .monospaced))
-        TextField("端口", text: $port).keyboardType(.numberPad)
-        Picker("方向", selection: $direction) {
-          Text("上行（发送）").tag("up")
-          Text("下行（接收）").tag("down")
+        HStack {
+          Text("主机")
+          TextField("IP 或域名", text: $host)
+            .autocapitalization(.none)
+            .multilineTextAlignment(.trailing)
+            .font(.system(.footnote, design: .monospaced))
         }
-        .pickerStyle(.segmented)
-        Picker("时长", selection: $seconds) {
+        HStack {
+          Text("端口")
+          TextField("5201", text: $port)
+            .keyboardType(.numberPad)
+            .multilineTextAlignment(.trailing)
+        }
+        Toggle("反向（服务端发送）", isOn: $reverse)
+        Picker("持续时间", selection: $seconds) {
           Text("3 秒").tag(3.0)
           Text("5 秒").tag(5.0)
           Text("10 秒").tag(10.0)
+          Text("30 秒").tag(30.0)
         }
-        .pickerStyle(.segmented)
         Button(running ? "测试中…" : "开始测试") { run() }
+          .buttonStyle(.borderedProminent)
           .disabled(running || host.isEmpty)
-      } header: { MaoSectionHeader("目标") }
+      } header: { MaoSectionHeader("iPerf3 客户端") }
       if !result.isEmpty {
         Section {
           Text(result).font(.system(.footnote, design: .monospaced))
@@ -598,90 +607,56 @@ struct IPerfView: View {
         } header: { MaoSectionHeader("结果") }
       }
       Section {
-        Text("对目标端口做原始 TCP 批量传输测吞吐，不是 iperf3 协议握手。服务端可用 nc -l 端口（上行）或持续发送数据的服务（下行）。经隧道时测的是节点链路。")
+        Toggle("本地服务器", isOn: $serverOn)
+          .onChange(of: serverOn) { on in toggleServer(on) }
+        if !serverStatus.isEmpty {
+          Text(serverStatus).font(.caption).foregroundColor(.secondary)
+        }
+        Text("开启后其他设备可用 iperf3 -c 本机IP -p \(port) 测试；端口与上方共用。连接隧道时客户端测的是节点链路。")
           .font(.caption).foregroundColor(.secondary)
-      }
+      } header: { MaoSectionHeader("本地服务器") }
     }
-    .navigationTitle("iPerf 测试")
+    .navigationTitle("iPerf3 测试")
+    .onAppear { serverStatus = CoreIPerfServerStatus() }
   }
 
   private func run() {
-    guard let portValue = UInt16(port),
-      let nwPort = NWEndpoint.Port(rawValue: portValue)
+    guard let portValue = Int(port), (1...65535).contains(portValue)
     else { result = "端口无效"; return }
     running = true
     result = "连接 \(host):\(port)…"
-    let connection = NWConnection(
-      host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
-    let started = Date()
-    var bytes: Int64 = 0
-    var finished = false
-    func finish(_ note: String) {
-      if finished { return }
-      finished = true
-      connection.cancel()
-      let elapsed = max(Date().timeIntervalSince(started), 0.1)
-      let mbps = Double(bytes) * 8 / elapsed / 1_000_000
-      DispatchQueue.main.async {
+    let targetHost = host
+    let duration = Int(seconds)
+    let isReverse = reverse
+    Task.detached {
+      var error: NSError?
+      let out = CoreIPerfClient(targetHost, portValue, duration, isReverse, &error)
+      await MainActor.run {
         running = false
-        result = "\(note)\n传输 \(fmtBytes(bytes))，用时 "
-          + String(format: "%.1f", elapsed) + " 秒\n吞吐 "
-          + String(format: "%.1f", mbps) + " Mbps"
+        result = error.map { "失败: \($0.localizedDescription)" } ?? out
       }
     }
-    connection.stateUpdateHandler = { state in
-      switch state {
-      case .ready:
-        if direction == "up" {
-          let chunk = Data(repeating: 0x61, count: 65_536)
-          func sendMore() {
-            if finished { return }
-            if Date().timeIntervalSince(started) >= seconds {
-              finish("上行完成")
-              return
-            }
-            connection.send(content: chunk,
-                            completion: .contentProcessed { error in
-              if error != nil {
-                finish("发送中断")
-                return
-              }
-              bytes += Int64(chunk.count)
-              sendMore()
-            })
-          }
-          sendMore()
-        } else {
-          func recvMore() {
-            if finished { return }
-            if Date().timeIntervalSince(started) >= seconds {
-              finish("下行完成")
-              return
-            }
-            connection.receive(minimumIncompleteLength: 1,
-                               maximumLength: 262_144) {
-              data, _, isComplete, error in
-              if let data { bytes += Int64(data.count) }
-              if isComplete || error != nil {
-                finish("下行结束（对端关闭）")
-                return
-              }
-              recvMore()
-            }
-          }
-          recvMore()
-        }
-      case .failed(let error):
-        finish("连接失败: \(error.localizedDescription)")
-      case .cancelled:
-        break
-      default:
-        break
+  }
+
+  private func toggleServer(_ on: Bool) {
+    if on {
+      guard let portValue = Int(port), (1...65535).contains(portValue)
+      else {
+        serverStatus = "端口无效"
+        serverOn = false
+        return
       }
+      var error: NSError?
+      let status = CoreIPerfServerStart(portValue, &error)
+      if let error {
+        serverStatus = "启动失败: \(error.localizedDescription)"
+        serverOn = false
+      } else {
+        serverStatus = status
+      }
+    } else {
+      serverStatus = CoreIPerfServerStop()
     }
-    connection.start(queue: .global(qos: .userInitiated))
-    DispatchQueue.global().asyncAfter(
-      deadline: .now() + seconds + 8) { finish("超时结束") }
   }
 }
 

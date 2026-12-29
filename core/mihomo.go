@@ -16,6 +16,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outbound"
+	mdns "github.com/metacubex/mihomo/dns"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
@@ -311,6 +312,25 @@ func StartMihomo(yamlText, homeDir string) error {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// MihomoDNSRecords returns recorded DNS results as JSON,
+// newest first: domain, qtype, responding server, path
+// (policy/main/fallback/cache), answers, IPs, elapsed ms,
+// query time, expiry time, rcode, cached flag. Recorded by
+// the 0002-dns-records patch in batchExchange and on cache
+// hits; empty array when nothing resolved yet.
+func MihomoDNSRecords() string {
+	data, err := json.Marshal(mdns.Records())
+	if err != nil {
+		return "[]"
+	}
+	return string(data)
+}
+
+// MihomoClearDNSRecords drops recorded DNS results.
+func MihomoClearDNSRecords() {
+	mdns.ClearRecords()
 }
 
 // StopMihomo stops listeners and the tsubasa instance.

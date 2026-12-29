@@ -197,6 +197,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "select": self.selectOutbound(group: request.tag ?? "", member: request.url ?? "", completionHandler: completionHandler)
       case "selfcheck": self.selfCheck(completionHandler: completionHandler)
       case "mitmStats": completionHandler?(CoreMitMStats().data(using: .utf8))
+      case "dnsRecords":
+        completionHandler?((self.engine == "mihomo"
+          ? CoreMihomoDNSRecords() : "[]").data(using: .utf8))
+      case "dnsClear":
+        if self.engine == "mihomo" { CoreMihomoClearDNSRecords() }
+        completionHandler?("ok".data(using: .utf8))
       case "tsubasa":
         self.switchTsubasaProxy(tag: request.tag ?? "")
         completionHandler?("ok".data(using: .utf8))

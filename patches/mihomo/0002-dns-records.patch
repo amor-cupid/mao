@@ -1,0 +1,175 @@
+diff --git a/dns/record.go b/dns/record.go
+new file mode 100644
+index 0000000..e3051b1
+--- /dev/null
++++ b/dns/record.go
+@@ -0,0 +1,106 @@
++package dns
++
++// mao patch: DNS result records for the app DNS page.
++// batchExchange records every successful upstream response
++// (responding server, path, elapsed, expiry); cache hits are
++// recorded in Resolver.ExchangeContext. Bounded ring, newest
++// first on read, deduped by domain+qtype+server.
++
++import (
++	"context"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	D "github.com/miekg/dns"
++)
++
++type Record struct {
++	Domain    string   `json:"domain"`
++	QType     string   `json:"qtype"`
++	Server    string   `json:"server"`
++	Path      string   `json:"path"`
++	Answers   []string `json:"answers"`
++	IPs       []string `json:"ips"`
++	ElapsedMs int64    `json:"elapsedMs"`
++	At        int64    `json:"at"`
++	ExpireAt  int64    `json:"expireAt"`
++	Rcode     string   `json:"rcode"`
++	Cached    bool     `json:"cached"`
++}
++
++type recordPathKey struct{}
++
++func withRecordPath(ctx context.Context, path string) context.Context {
++	return context.WithValue(ctx, recordPathKey{}, path)
++}
++
++func recordPath(ctx context.Context) string {
++	if v, ok := ctx.Value(recordPathKey{}).(string); ok && v != "" {
++		return v
++	}
++	return "main"
++}
++
++var (
++	recordMu      sync.Mutex
++	recordEntries []Record
++)
++
++const recordCap = 300
++
++func recordResponse(msg *D.Msg, server, path string, elapsed time.Duration, expireAt time.Time, cached bool) {
++	if msg == nil || len(msg.Question) == 0 {
++		return
++	}
++	q := msg.Question[0]
++	rec := Record{
++		Domain:    strings.TrimRight(q.Name, "."),
++		QType:     D.Type(q.Qtype).String(),
++		Server:    server,
++		Path:      path,
++		ElapsedMs: elapsed.Milliseconds(),
++		At:        time.Now().Unix(),
++		Rcode:     D.RcodeToString[msg.Rcode],
++		Cached:    cached,
++	}
++	if !expireAt.IsZero() {
++		rec.ExpireAt = expireAt.Unix()
++	}
++	for _, rr := range msg.Answer {
++		rec.Answers = append(rec.Answers, rr.String())
++	}
++	for _, ip := range msgToIP(msg) {
++		rec.IPs = append(rec.IPs, ip.String())
++	}
++	recordMu.Lock()
++	defer recordMu.Unlock()
++	for i, old := range recordEntries {
++		if old.Domain == rec.Domain && old.QType == rec.QType && old.Server == rec.Server {
++			recordEntries = append(recordEntries[:i], recordEntries[i+1:]...)
++			break
++		}
++	}
++	recordEntries = append(recordEntries, rec)
++	if len(recordEntries) > recordCap {
++		recordEntries = recordEntries[len(recordEntries)-recordCap:]
++	}
++}
++
++// Records returns recorded DNS results, newest first.
++func Records() []Record {
++	recordMu.Lock()
++	defer recordMu.Unlock()
++	out := make([]Record, len(recordEntries))
++	copy(out, recordEntries)
++	sort.Slice(out, func(i, j int) bool { return out[i].At > out[j].At })
++	return out
++}
++
++// ClearRecords drops all recorded DNS results.
++func ClearRecords() {
++	recordMu.Lock()
++	defer recordMu.Unlock()
++	recordEntries = nil
++}
+diff --git a/dns/resolver.go b/dns/resolver.go
+index f5f69c5..80755a9 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -173,6 +173,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
+ 		ips := msgToIP(cacheM)
+ 		log.Debugln("[DNS] cache hit %s --> %s %s, expire at %s", domain, ips, qTypeStr, expireTime.Format("2006-01-02 15:04:05"))
+ 		now := time.Now()
++		recordResponse(cacheM, "cache", "cache", 0, expireTime, true)
+ 		msg = cacheM.Copy()
+ 		if expireTime.Before(now) {
+ 			setMsgTTL(msg, uint32(1)) // Continue fetch
+@@ -223,7 +224,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 		}
+ 
+ 		if matched := r.matchPolicy(m); len(matched) != 0 {
+-			result, cache, err = batchExchange(ctx, matched, m)
++			result, cache, err = batchExchange(withRecordPath(ctx, "policy"), matched, m)
+ 			return
+ 		}
+ 		result, cache, err = batchExchange(ctx, r.main, m)
+@@ -308,14 +309,14 @@ func (r *Resolver) shouldOnlyQueryFallback(m *D.Msg) bool {
+ 
+ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+ 	if matched := r.matchPolicy(m); len(matched) != 0 {
+-		res := <-r.asyncExchange(ctx, matched, m)
++		res := <-r.asyncExchange(withRecordPath(ctx, "policy"), matched, m)
+ 		return res.Msg, res.Error
+ 	}
+ 
+ 	onlyFallback := r.shouldOnlyQueryFallback(m)
+ 
+ 	if onlyFallback {
+-		res := <-r.asyncExchange(ctx, r.fallback, m)
++		res := <-r.asyncExchange(withRecordPath(ctx, "fallback"), r.fallback, m)
+ 		return res.Msg, res.Error
+ 	}
+ 
+diff --git a/dns/util.go b/dns/util.go
+index 12dd59b..76f66a6 100644
+--- a/dns/util.go
++++ b/dns/util.go
+@@ -240,6 +240,7 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
+ 		client := client // shadow define client to ensure the value captured by the closure will not be changed in the next loop
+ 		fast.Go(func() (*D.Msg, error) {
+ 			log.Debugln("[DNS] resolve %s %s from %s", domain, qTypeStr, client.Address())
++			start := time.Now()
+ 			m, err := client.ExchangeContext(ctx, m)
+ 			if err != nil {
+ 				return nil, err
+@@ -250,6 +251,12 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
+ 			}
+ 			ips := msgToIP(m)
+ 			log.Debugln("[DNS] %s --> %s %s from %s", domain, ips, qTypeStr, client.Address())
++			ttl := minimalTTL(append(append(m.Answer, m.Ns...), m.Extra...))
++			var expireAt time.Time
++			if ttl > 0 {
++				expireAt = time.Now().Add(time.Duration(ttl) * time.Second)
++			}
++			recordResponse(m, client.Address(), recordPath(ctx), time.Since(start), expireAt, false)
+ 			return m, nil
+ 		})
+ 	}

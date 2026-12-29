@@ -1716,8 +1716,9 @@ struct SpeedTestFullView: View {
   var body: some View {
     List {
       Section {
+        LabeledContent("当前出站", value: model.displayNode?.name ?? "未选")
         Picker("测速出站", selection: $outbound) {
-          Text("当前（\(model.selected?.name ?? "未选")）").tag("")
+          Text("当前（\(model.displayNode?.name ?? "未选")）").tag("")
           ForEach(model.outboundChoices.filter { $0 != "block" }, id: \.self) {
             Text($0).tag($0)
           }
@@ -1726,7 +1727,10 @@ struct SpeedTestFullView: View {
           guard !value.isEmpty else { return }
           // Switch the Proxy selector (live via clash API when
           // connected, saved default otherwise), then test.
-          model.selectGroupMember(groupTag: "Proxy", member: value)
+          let mainGroup = (model.profile?.groups ?? []).first {
+            $0.tag.lowercased() == "proxy"
+          }?.tag ?? "PROXY"
+          model.selectGroupMember(groupTag: mainGroup, member: value)
         }
         Text(model.connected
           ? "经当前隧道测速；切换出站后实时生效，稍等再开始。"
@@ -1734,25 +1738,26 @@ struct SpeedTestFullView: View {
           .font(.caption).foregroundColor(.secondary)
       } header: { MaoSectionHeader("出站") }
       Section {
-        Button(tester.busy ? "测速中… \(tester.phase)" : "开始测速（Cloudflare）") {
+        Button(tester.busy ? "测速中… \(tester.phase)" : "开始测速") {
           Task { await tester.run() }
         }
         .buttonStyle(.borderedProminent)
         .disabled(tester.busy)
       }
-      if !tester.samples.isEmpty {
-        Section {
-          Chart(tester.samples) { sample in
-            LineMark(
-              x: .value("秒", sample.second),
-              y: .value("Mbps", sample.mbps)
-            )
-            .foregroundStyle(by: .value("阶段", sample.phase))
-            .interpolationMethod(.catmullRom)
-          }
-          .frame(height: 180)
-        } header: { MaoSectionHeader("速率曲线 Mbps") }
-      }
+      Section {
+        Chart(tester.samples) { sample in
+          LineMark(
+            x: .value("秒", sample.second),
+            y: .value("Mbps", sample.mbps)
+          )
+          .foregroundStyle(by: .value("阶段", sample.phase))
+          .interpolationMethod(.catmullRom)
+        }
+        .chartForegroundStyleScale([
+          "下载": Color.blue, "上传": Color.green,
+        ])
+        .frame(height: 180)
+      } header: { MaoSectionHeader("速率曲线 Mbps（下载 / 上传）") }
       Section {
         LabeledContent("延迟", value: tester.latencyMs > 0
           ? String(format: "%.0f ms", tester.latencyMs) : "-")
@@ -1762,8 +1767,8 @@ struct SpeedTestFullView: View {
           ? String(format: "%.1f Mbps", tester.downloadMbps) : "-")
         LabeledContent("上传", value: tester.uploadMbps > 0
           ? String(format: "%.1f Mbps", tester.uploadMbps) : "-")
-        LabeledContent("机房 colo", value: tester.colo)
-        LabeledContent("出口 IP", value: tester.exitIP)
+        LabeledContent("服务机房", value: tester.colo)
+        LabeledContent("出口", value: tester.exitIP)
         LabeledContent("网络", value: tester.network)
       } header: { MaoSectionHeader("结果") }
     }

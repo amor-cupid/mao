@@ -2900,6 +2900,54 @@ final class TunnelModel: ObservableObject {
       "member": member, "groups": Array(groupTags)]])
   }
 
+  /// One recorded DNS result from the mihomo kernel
+  /// (0002-dns-records patch): responding server, path,
+  /// elapsed and expiry are real, recorded at resolve time.
+  struct DNSRecordItem: Identifiable, Decodable {
+    var domain: String
+    var qtype: String
+    var server: String
+    var path: String
+    var answers: [String]
+    var ips: [String]
+    var elapsedMs: Int64
+    var at: Int64
+    var expireAt: Int64
+    var rcode: String
+    var cached: Bool
+    var id: String { domain + "|" + qtype + "|" + server }
+  }
+
+  func fetchDNSRecords() async -> (items: [DNSRecordItem], message: String) {
+    guard connected else {
+      return ([], "未连接：连接后这里显示内核实际解析记录")
+    }
+    guard let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "dnsRecords"))
+    else { return ([], "隧道会话不可用") }
+    let reply: Data? = await withCheckedContinuation { cont in
+      do {
+        try session.sendProviderMessage(data) { cont.resume(returning: $0) }
+      } catch {
+        cont.resume(returning: nil)
+      }
+    }
+    guard let reply,
+      let items = try? JSONDecoder().decode([DNSRecordItem].self, from: reply)
+    else { return ([], "扩展没有返回 DNS 记录（旧版扩展？重连后再看）") }
+    if items.isEmpty {
+      return ([], "暂无记录：打开几个网页/App 产生解析后再刷新")
+    }
+    return (items, "共 \(items.count) 条")
+  }
+
+  func clearDNSRecords() {
+    guard let session = manager?.connection as? NETunnelProviderSession,
+      let data = try? JSONEncoder().encode(TunnelRequest(op: "dnsClear"))
+    else { return }
+    try? session.sendProviderMessage(data) { _ in }
+  }
+
   func fetchConnections() async -> (rows: [String], message: String) {
     guard connected else {
       return ([], "先连接节点再看连接列表")
