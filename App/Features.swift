@@ -728,7 +728,7 @@ struct OverridesView: View {
     List {
       Section {
         Text("启用的覆写在连接时合并进配置：规则前置、策略组按名替换、节点追加。片段是 profile JSON 的一部分。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
         if !message.isEmpty { Text(message).font(.caption) }
       }
       Section {
@@ -739,7 +739,7 @@ struct OverridesView: View {
             VStack(alignment: .leading) {
               Text(module.name)
               Text(module.url.isEmpty ? "本地模块" : module.url)
-                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                .font(.footnote).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
             Toggle("", isOn: Binding(
@@ -823,7 +823,7 @@ struct RewritesView: View {
       Section {
         Toggle("HTTP 重写", isOn: $masterOn)
         Text("URL/头部/正文改写与模拟响应。规则在下方测试台真实执行；配合 MitM 主机名使用。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
       ForEach(focusKinds ?? ["url", "header", "body", "mock"], id: \.self) { kind in
         Section {
@@ -831,7 +831,7 @@ struct RewritesView: View {
             HStack {
               VStack(alignment: .leading) {
                 Text(item.pattern).font(.system(.footnote, design: .monospaced))
-                Text(detail(item)).font(.caption).foregroundColor(.secondary)
+                Text(detail(item)).font(.footnote).foregroundColor(.secondary)
               }
               Spacer()
               Toggle("", isOn: Binding(
@@ -937,7 +937,7 @@ private struct RewriteTester: View {
     }
     .disabled(!masterOn)
     if !result.isEmpty {
-      Text(result).font(.system(.caption, design: .monospaced))
+      Text(result).font(.system(.footnote, design: .monospaced))
         .textSelection(.enabled)
     }
   }
@@ -968,7 +968,7 @@ struct MitMView: View {
       Section {
         Toggle("MitM", isOn: $masterOn)
         Text("命中主机名的 HTTPS 流量在隧道内解密，可配合 HTTP 重写规则改请求与响应。改动在下次连接时生效；tsubasa 整机模式不拦截，sing-box 分流模式生效。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
       if focusHosts {
         hostsSection
@@ -1040,7 +1040,7 @@ struct MitMView: View {
             Text("安装证书").foregroundColor(.primary)
             Spacer()
             Image(systemName: "chevron.right")
-              .font(.caption).foregroundColor(.secondary)
+              .font(.footnote).foregroundColor(.secondary)
           }
         }
       } footer: {
@@ -1058,12 +1058,12 @@ struct MitMView: View {
           get: { store.mitmHTTP2 },
           set: { store.mitmHTTP2 = $0; store.save() }))
         Text("使用 HTTP/2 协议进行 MITM 解密，可在高并发下优化性能。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
         Toggle("自动屏蔽 QUIC", isOn: Binding(
           get: { store.mitmBlockQUIC },
           set: { store.mitmBlockQUIC = $0; store.save() }))
         Text("当 QUIC 连接（即 HTTP/3）命中 MITM 主机名列表时，自动阻止该 QUIC 连接，使得连接回退至 HTTP/2 或 HTTP/1.1，以使得其可被 MITM。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("选项") }
         .disabled(!masterOn)
 
@@ -1079,7 +1079,7 @@ struct MitMView: View {
           }
         }
         Text(".p12 含私钥，不要分享给任何人。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
       .disabled(!masterOn)
     }
@@ -1234,7 +1234,7 @@ struct ScriptsView: View {
       Section {
         Toggle("脚本", isOn: $masterOn)
         Text("JavaScriptCore 真运行：$done / $notification / $persistentStore / $httpClient。面板脚本点运行看输出，定时脚本在 App 打开时按间隔跑；关闭总开关后定时脚本暂停。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
       ForEach(["panel", "cron", "rewrite"], id: \.self) { kind in
         Section {
@@ -1255,7 +1255,7 @@ struct ScriptsView: View {
               }
               if !script.lastOutput.isEmpty {
                 Text(script.lastOutput)
-                  .font(.system(.caption, design: .monospaced))
+                  .font(.system(.footnote, design: .monospaced))
                   .foregroundColor(.secondary)
               }
             }
@@ -1328,7 +1328,7 @@ private struct ScriptEditor: View {
           }
           Button("从文件载入") { importing = true }
           if !message.isEmpty {
-            Text(message).font(.caption).foregroundColor(.secondary)
+            Text(message).font(.footnote).foregroundColor(.secondary)
           }
         } header: { MaoSectionHeader("载入") }
         Section {
@@ -1343,7 +1343,7 @@ private struct ScriptEditor: View {
           }
           if !output.isEmpty {
             Text(output)
-              .font(.system(.caption, design: .monospaced))
+              .font(.system(.footnote, design: .monospaced))
               .textSelection(.enabled)
           }
           ShareLink(item: script.code) { Text("导出脚本") }
@@ -1404,12 +1404,12 @@ struct ConnectionsView: View {
           Task { await model.closeAllConnections(); await refresh() }
         }
         if !message.isEmpty {
-          Text(message).font(.caption).foregroundColor(.secondary)
+          Text(message).font(.footnote).foregroundColor(.secondary)
         }
       }
       Section {
         ForEach(rows, id: \.self) {
-          Text($0).font(.system(.caption, design: .monospaced))
+          Text($0).font(.system(.footnote, design: .monospaced))
         }
       } header: { MaoSectionHeader("活动连接 (\(rows.count))") }
     }
@@ -1447,7 +1447,7 @@ struct CaptureRequestsView: View {
     List {
       if !message.isEmpty {
         Section {
-          Text(message).font(.caption).foregroundColor(.secondary)
+          Text(message).font(.footnote).foregroundColor(.secondary)
         }
       }
       Section {
@@ -1457,18 +1457,18 @@ struct CaptureRequestsView: View {
               HStack(spacing: 6) {
                 if item.status == "active" {
                   Text("↓\(speedText(item.downSpeed)) ↑\(speedText(item.upSpeed))")
-                    .font(.caption2).foregroundColor(.secondary)
+                    .font(.footnote).foregroundColor(.secondary)
                 }
                 Text(flag(item)).font(.caption2)
                 Text("P \(item.policy)")
-                  .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                  .font(.footnote).foregroundColor(.secondary).lineLimit(1)
               }
               Text("\(item.host):\(String(item.port))")
                 .font(.body).lineLimit(2)
               HStack(spacing: 6) {
                 statusBadge(item.status)
                 Text("#\(String(item.seq)) \(item.protoLabel) \(timeText(item.start))")
-                  .font(.caption).foregroundColor(.secondary)
+                  .font(.footnote).foregroundColor(.secondary)
               }
             }
             .padding(.vertical, 2)
@@ -1531,9 +1531,8 @@ struct CaptureRequestsView: View {
   }
 
   private func timeText(_ unix: Int64) -> String {
-    let f = DateFormatter()
-    f.dateFormat = "HH:mm:ss"
-    return f.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
+    return MaoDate.time.string(
+      from: Date(timeIntervalSince1970: TimeInterval(unix)))
   }
 
   private func flag(_ item: TunnelModel.RequestItem) -> String {
@@ -1600,9 +1599,8 @@ private struct RequestDetailView: View {
   }
 
   private func fullTime(_ unix: Int64) -> String {
-    let f = DateFormatter()
-    f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    return f.string(from: Date(timeIntervalSince1970: TimeInterval(unix)))
+    return MaoDate.full.string(
+      from: Date(timeIntervalSince1970: TimeInterval(unix)))
   }
 }
 
@@ -1646,7 +1644,7 @@ struct DiagnosticsView: View {
       } header: { MaoSectionHeader("目标") }
       if !output.isEmpty {
         Section {
-          Text(output).font(.system(.caption, design: .monospaced))
+          Text(output).font(.system(.footnote, design: .monospaced))
             .textSelection(.enabled)
         } header: { MaoSectionHeader("结果") }
       }
@@ -1675,7 +1673,7 @@ struct TerminalView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       ScrollView {
-        Text(output).font(.system(.caption, design: .monospaced))
+        Text(output).font(.system(.footnote, design: .monospaced))
           .frame(maxWidth: .infinity, alignment: .leading)
           .textSelection(.enabled)
       }
@@ -1737,11 +1735,11 @@ struct GeoSiteView: View {
         Button("查规则命中") { check() }.disabled(domain.isEmpty)
       } header: { MaoSectionHeader("域名") }
       if !result.isEmpty {
-        Section { Text(result).font(.system(.caption, design: .monospaced)) } header: { MaoSectionHeader("结果") }
+        Section { Text(result).font(.system(.footnote, design: .monospaced)) } header: { MaoSectionHeader("结果") }
       }
       Section {
         Text("按当前配置的 rules 顺序匹配，CN 域名走 geosite-cn/geoip-cn 直连（规则集在核心内）。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
     }
     .navigationTitle("GeoSite 浏览器")
@@ -1863,10 +1861,10 @@ struct ResourcesView: View {
         ForEach(store.resources) { item in
           VStack(alignment: .leading, spacing: 4) {
             Text(item.name)
-            Text(item.url).font(.caption).foregroundColor(.secondary).lineLimit(1)
+            Text(item.url).font(.footnote).foregroundColor(.secondary).lineLimit(1)
             if !item.updatedAt.isEmpty {
               Text("更新 \(item.updatedAt) · 节点 \(item.nodeCount) \(item.traffic)")
-                .font(.caption).foregroundColor(.secondary)
+                .font(.footnote).foregroundColor(.secondary)
             }
             Button("更新") { Task { message = await model.updateResource(item) } }
               .font(.caption).buttonStyle(.bordered)
@@ -1879,7 +1877,7 @@ struct ResourcesView: View {
       }
       Section {
         Text("支持节点链接订阅（base64）和 Clash YAML 订阅（自动转换）。规则集 geosite-cn/geoip-cn 内置本地，不依赖下载。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
     }
     .navigationTitle("远程资源")
@@ -1900,7 +1898,7 @@ struct RemoteControllerView: View {
           .font(.system(.footnote, design: .monospaced))
         SecureField("secret（可选）", text: $secret)
         Text("本机引擎开外部访问后，局域网其他设备也能用本机 IP:9090 控制。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("clash API 地址") }
       Section {
         Button("查版本") { Task { await fetch("/version") } }
@@ -1928,7 +1926,7 @@ struct RemoteControllerView: View {
       } header: { MaoSectionHeader("模式") }
       if !output.isEmpty {
         Section {
-          Text(output).font(.system(.caption, design: .monospaced))
+          Text(output).font(.system(.footnote, design: .monospaced))
             .textSelection(.enabled)
         } header: { MaoSectionHeader("响应") }
       }

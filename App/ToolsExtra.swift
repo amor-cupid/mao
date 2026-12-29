@@ -57,7 +57,7 @@ struct RealtimeStatsView: View {
       Section {
         if samples.count < 2 {
           Text("连接节点后开始采样")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         } else {
           Chart {
             ForEach(Array(samples.enumerated()), id: \.offset) { idx, s in
@@ -71,14 +71,14 @@ struct RealtimeStatsView: View {
           }
           .frame(height: 160)
           Text("单位 KB/s，绿=下载 橙=上传")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
       } header: { MaoSectionHeader("速度曲线（近 60 秒）") }
       Section {
         LabeledContent("App 占用",
                        value: appMemoryMB >= 0 ? "\(appMemoryMB) MB" : "未知")
         Text("扩展: \(extensionMemoryLine)")
-          .font(.system(.caption, design: .monospaced))
+          .font(.system(.footnote, design: .monospaced))
           .foregroundColor(.secondary)
       } header: { MaoSectionHeader("内存") }
     }
@@ -128,24 +128,24 @@ struct TrafficStatsView: View {
         HStack {
           VStack(alignment: .leading) {
             Text("\(totalReq)").font(.title3).fontWeight(.semibold)
-            Text("请求数").font(.caption).foregroundColor(.secondary)
+            Text("请求数").font(.footnote).foregroundColor(.secondary)
           }
           Spacer()
           VStack(alignment: .leading) {
             Text(fmtBytes(totalDown)).font(.title3).fontWeight(.semibold)
-            Text("下载").font(.caption).foregroundColor(.secondary)
+            Text("下载").font(.footnote).foregroundColor(.secondary)
           }
           Spacer()
           VStack(alignment: .leading) {
             Text(fmtBytes(totalUp)).font(.title3).fontWeight(.semibold)
-            Text("上传").font(.caption).foregroundColor(.secondary)
+            Text("上传").font(.footnote).foregroundColor(.secondary)
           }
         }
       }
       Section {
         if rows.isEmpty {
           Text("暂无数据。连接节点并打开首页停留几秒开始记录，数据保存在本机约 70 天。")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
         ForEach(rows.prefix(100), id: \.name) { row in
           VStack(alignment: .leading, spacing: 3) {
@@ -157,7 +157,7 @@ struct TrafficStatsView: View {
               Spacer()
               Text(fmtBytes(row.up + row.down)).fontWeight(.medium)
             }
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
           }
         }
       } header: { MaoSectionHeader(groupName) }
@@ -260,10 +260,7 @@ struct EventsView: View {
   }
 
   private static func chineseDate(_ date: Date) -> String {
-    let f = DateFormatter()
-    f.locale = Locale(identifier: "zh_CN")
-    f.dateFormat = "yyyy年M月d日 ah:mm:ss"
-    return f.string(from: date)
+    return MaoDate.chinese.string(from: date)
   }
 
   private static func parseAppEvent(_ row: String,
@@ -304,8 +301,7 @@ struct EventsView: View {
     if line.hasPrefix("["),
        let close = line.firstIndex(of: "]") {
       let stamp = String(line[line.index(after: line.startIndex)..<close])
-      let f = ISO8601DateFormatter()
-      date = f.date(from: stamp)
+      date = MaoDate.iso.date(from: stamp)
       rest = String(line[line.index(after: close)...])
         .trimmingCharacters(in: .whitespaces)
     }
@@ -370,14 +366,14 @@ struct TempRulesView: View {
     List {
       Section {
         if store.activeTempRules.isEmpty {
-          Text("暂无临时规则").font(.caption).foregroundColor(.secondary)
+          Text("暂无临时规则").font(.footnote).foregroundColor(.secondary)
         }
         ForEach(store.activeTempRules) { rule in
           VStack(alignment: .leading, spacing: 2) {
             Text("\(rule.kind),\(rule.value),\(rule.outbound)")
               .font(.system(.footnote, design: .monospaced))
             Text("到期 \(rule.expiresAt)")
-              .font(.caption).foregroundColor(.secondary)
+              .font(.footnote).foregroundColor(.secondary)
           }
         }
         .onDelete { offsets in
@@ -423,7 +419,7 @@ struct TempRulesView: View {
       } header: { MaoSectionHeader("添加") }
       Section {
         Text("临时规则在连接时排在全部规则最前面，优先命中；到期自动失效。添加/删除后重连生效。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
     }
     .navigationTitle("临时规则")
@@ -453,12 +449,12 @@ struct SavedCapturesView: View {
           get: { store.captureAutoDelete7 },
           set: { store.setCaptureAutoDelete7($0) }))
         Text("收藏的会话不自动删除。备份开启后已保存捕获同步到 iCloud。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
       if store.savedCaptures.isEmpty {
         Section {
           Text("暂无会话。在「最近请求」页点保存快照，把当前捕获存下来。")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
       }
       if !favorites.isEmpty {
@@ -504,7 +500,7 @@ struct SavedCapturesView: View {
         VStack(alignment: .leading, spacing: 2) {
           Text(capture.name)
           Text("\(capture.rows.count) 条 · \(capture.createdAt)")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
         Spacer()
         Button {
@@ -531,7 +527,7 @@ private struct SavedCaptureDetail: View {
   var body: some View {
     List {
       ForEach(Array(capture.rows.enumerated()), id: \.offset) { _, row in
-        Text(row).font(.system(.caption, design: .monospaced))
+        Text(row).font(.system(.footnote, design: .monospaced))
           .textSelection(.enabled)
       }
     }
@@ -553,12 +549,12 @@ struct WiFiTimelineView: View {
       Section {
         LabeledContent("当前接口", value: store.currentInterface)
         Text("网络切换时自动记录；Wi-Fi 名称能读到时一并记下（系统不给时只记接口类型）。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
       Section {
         if store.wifiTimeline.isEmpty {
           Text("暂无记录，切换 Wi-Fi/蜂窝后回来看看")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
         ForEach(Array(store.wifiTimeline.reversed().enumerated()),
                 id: \.offset) { _, row in
@@ -627,7 +623,7 @@ struct RouteTableView: View {
           }
         }
         Text("CN 域名/IP 另有内置 geosite-cn/geoip-cn 直连规则集。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("规则 (\(model.profile?.rules?.count ?? 0))") }
     }
     .navigationTitle("路由表")
@@ -660,7 +656,7 @@ struct CloudNotifyView: View {
           .disabled(bodyText.isEmpty)
         Button("检查云端新通知") { checkCloud(manual: true) }
         Text("走 iCloud 键值同步，同一 Apple ID 的设备打开 mao 时收到并弹出本地通知；没有自建推送服务器，不是即时推送。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("云通知（iCloud 同步）") }
       if !message.isEmpty {
         Section { Text(message).font(.caption) }
@@ -795,10 +791,10 @@ struct IPerfView: View {
         Toggle("本地服务器", isOn: $serverOn)
           .onChange(of: serverOn) { on in toggleServer(on) }
         if !serverStatus.isEmpty {
-          Text(serverStatus).font(.caption).foregroundColor(.secondary)
+          Text(serverStatus).font(.footnote).foregroundColor(.secondary)
         }
         Text("开启后其他设备可用 iperf3 -c 本机IP -p \(port) 测试；端口与上方共用。连接隧道时客户端测的是节点链路。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("本地服务器") }
     }
     .navigationTitle("iPerf3 测试")
@@ -1043,10 +1039,10 @@ struct PiPView: View {
           }
         }
         if !message.isEmpty {
-          Text(message).font(.caption).foregroundColor(.secondary)
+          Text(message).font(.footnote).foregroundColor(.secondary)
         }
         Text("浮窗每秒刷新速度和连接数，切到其他 App 也在。连接节点时数据才有值。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
     }
     .navigationTitle("实时浮窗")

@@ -21,6 +21,24 @@ struct MaoSectionHeader: View {
 /// SF Symbol fallback: a name newer than the running iOS renders as
 /// a blank (dot.scope on iOS 16.6, 2026-12-29真机). Validate at
 /// runtime so no icon slot can ever show an empty block again.
+/// Shared date formatters: creating DateFormatter per row is a
+/// known scroll hitch; reuse these everywhere.
+enum MaoDate {
+  static let time: DateFormatter = {
+    let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
+  }()
+  static let full: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f
+  }()
+  static let chinese: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "zh_CN")
+    f.dateFormat = "yyyy年M月d日 ah:mm:ss"; return f
+  }()
+  static let iso = ISO8601DateFormatter()
+}
+
 func maoSymbol(_ name: String) -> String {
   UIImage(systemName: name) != nil ? name : "circle.fill"
 }
@@ -56,9 +74,9 @@ private struct Card<Content: View>: View {
       .padding(16)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(Color.secondary.opacity(0.10))
-      .cornerRadius(18)
+      .cornerRadius(20)
       .overlay(
-        RoundedRectangle(cornerRadius: 18)
+        RoundedRectangle(cornerRadius: 20)
           .stroke(Color.secondary.opacity(0.15), lineWidth: 1))
   }
 }
@@ -625,7 +643,7 @@ private struct LocalDNSHostsView: View {
         }
         .buttonStyle(.borderedProminent)
         if !message.isEmpty {
-          Text(message).font(.caption).foregroundColor(.secondary)
+          Text(message).font(.footnote).foregroundColor(.secondary)
         }
       } footer: {
         Text("映射在连接时编译进 DNS hosts 服务器，优先于上游解析。")
@@ -654,7 +672,7 @@ private struct MeshView: View {
     List {
       Section {
         Text("选中节点后回首页连接，走 tsubasa 内核（FEC 纠错隧道）。mesh 出口由服务端组网决定。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
         LabeledContent("状态", value: model.statusText)
         LabeledContent("当前节点", value: model.selected?.name ?? "无")
       }
@@ -675,7 +693,7 @@ private struct MeshView: View {
       if manual.isEmpty, profileNodes.isEmpty {
         Section {
           Text("还没有 tsubasa 节点，粘贴 tsubasa:// 链接加入。")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
       }
       Section {
@@ -688,7 +706,7 @@ private struct MeshView: View {
         }
         .disabled(pasted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         if let error = model.error {
-          Text(error).font(.caption).foregroundColor(.red)
+          Text(error).font(.footnote).foregroundColor(.red)
         }
       } header: { MaoSectionHeader("加入 mesh") }
     }
@@ -701,7 +719,7 @@ private struct MeshView: View {
       VStack(alignment: .leading, spacing: 2) {
         Text(node.name).foregroundColor(.primary)
         Text("\(node.server):\(String(node.port))")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
       Spacer()
       if model.selected?.id == node.id {
@@ -807,7 +825,7 @@ private struct GroupsView: View {
                   VStack(alignment: .leading, spacing: 2) {
                     Text(group.tag).font(.headline)
                     Text("\(model.groupCurrent(group) ?? "") · \(model.groupMembers(group).count) 个成员")
-                      .font(.caption).foregroundColor(.secondary)
+                      .font(.footnote).foregroundColor(.secondary)
                   }
                 }
                 .padding(.vertical, 6)
@@ -832,7 +850,7 @@ private struct GroupsView: View {
           .onDelete { model.delete(at: $0) }
           if model.nodes.isEmpty {
             Text("点右上 + 粘贴链接添加（tsubasa / Hy2 / AnyTLS / Reality）")
-              .font(.caption).foregroundColor(.secondary)
+              .font(.footnote).foregroundColor(.secondary)
           }
         } header: { MaoSectionHeader("手动节点") }
       }
@@ -861,13 +879,13 @@ private struct GroupsView: View {
               .buttonStyle(.bordered)
             }
             if !scanMessage.isEmpty {
-              Text(scanMessage).font(.caption).foregroundColor(.red)
+              Text(scanMessage).font(.footnote).foregroundColor(.red)
             }
             TextEditor(text: $pasted)
               .font(.system(.footnote, design: .monospaced))
               .border(Color.secondary.opacity(0.3))
             Text("支持 tsubasa://、hysteria2://、anytls://、vless://、vmess://、trojan://、ss://、snell://、tuic:// 等，一行一条；扫码/相册二维码同理")
-              .font(.caption).foregroundColor(.secondary)
+              .font(.footnote).foregroundColor(.secondary)
           }
           .sheet(isPresented: $scanning) {
             NavigationView {
@@ -941,7 +959,7 @@ private struct GroupsView: View {
       VStack(alignment: .leading) {
         Text(node.name).foregroundColor(.primary)
         Text("\(node.protocolName) · \(node.server):\(String(node.port))")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
       Spacer()
       if let tag { delayLabel(model, tag: tag) }
@@ -993,7 +1011,7 @@ private struct GroupDetailView: View {
             VStack(alignment: .leading, spacing: 2) {
               Text(group.tag).font(.headline)
               Text(current ?? "")
-                .font(.caption).foregroundColor(.secondary)
+                .font(.footnote).foregroundColor(.secondary)
                 .lineLimit(1)
             }
             Spacer()
@@ -1027,12 +1045,12 @@ private struct GroupDetailView: View {
           Text(group.type == "urltest"
             ? "自动测速选最快 · \(members.count) 个成员 · 点卡片测速，长按更多 · 右上可切手动"
             : "点卡片切换 · \(members.count) 个成员 · 长按更多")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
           if members.isEmpty {
             Text(model.connected
               ? "组内暂无节点，机场订阅可能还没拉到，看工具页日志 provider 行"
               : "组内暂无节点，先拉取机场订阅或连接后查看")
-              .font(.caption).foregroundColor(.secondary)
+              .font(.footnote).foregroundColor(.secondary)
           }
           LazyVGrid(
             columns: [GridItem(.flexible(), spacing: 12),
@@ -1046,7 +1064,7 @@ private struct GroupDetailView: View {
           }
           if !model.delayStatus.isEmpty {
             Text(model.delayStatus)
-              .font(.caption).foregroundColor(.secondary)
+              .font(.footnote).foregroundColor(.secondary)
           }
         }
         .padding()
@@ -1135,7 +1153,7 @@ private struct NodeStatsPreview: View {
     VStack(alignment: .leading, spacing: 8) {
       Text(member).font(.headline).lineLimit(2)
       Text(model.memberTypeLabel(member))
-        .font(.caption).foregroundColor(.secondary)
+        .font(.footnote).foregroundColor(.secondary)
       if let stats {
         row("流量", "↑\(formatBytes(stats.upload)) ↓\(formatBytes(stats.download))")
         row("当前速度", "\(formatBytes(stats.speed))/s")
@@ -1145,7 +1163,7 @@ private struct NodeStatsPreview: View {
         HStack(spacing: 8) {
           ProgressView()
           Text(model.connected ? "采样中…" : "未连接，无实时流量")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
       }
       if let delay = model.delays[member] {
@@ -1159,7 +1177,7 @@ private struct NodeStatsPreview: View {
 
   private func row(_ title: String, _ value: String) -> some View {
     HStack {
-      Text(title).font(.caption).foregroundColor(.secondary)
+      Text(title).font(.footnote).foregroundColor(.secondary)
       Spacer()
       Text(value).font(.caption.weight(.semibold))
     }
@@ -1220,7 +1238,7 @@ private struct NodeDetailSheet: View {
           Button("延迟测试") { model.testDelay(tag: member) }
           if !model.delayStatus.isEmpty {
             Text(model.delayStatus)
-              .font(.caption).foregroundColor(.secondary)
+              .font(.footnote).foregroundColor(.secondary)
           }
         }
       }
@@ -1430,7 +1448,7 @@ private struct DNSLookupView: View {
     List {
       if !message.isEmpty {
         Section {
-          Text(message).font(.caption).foregroundColor(.secondary)
+          Text(message).font(.footnote).foregroundColor(.secondary)
         }
       }
       Section {
@@ -1441,9 +1459,9 @@ private struct DNSLookupView: View {
               Text(item.ips.isEmpty
                 ? item.answers.first ?? item.rcode
                 : item.ips.joined(separator: ", "))
-                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                .font(.footnote).foregroundColor(.secondary).lineLimit(1)
               Text("DNS 响应服务器: \(item.cached ? "缓存" : item.server)")
-                .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                .font(.footnote).foregroundColor(.secondary).lineLimit(1)
             }
           }
         }
@@ -1456,7 +1474,7 @@ private struct DNSLookupView: View {
           .disabled(busy || domain.isEmpty)
         if !result.isEmpty {
           Text(result)
-            .font(.system(.caption, design: .monospaced))
+            .font(.system(.footnote, design: .monospaced))
             .textSelection(.enabled)
         }
       } header: { MaoSectionHeader("手动查询") }
@@ -1526,9 +1544,8 @@ private struct DNSRecordDetailView: View {
 
   private func timeText(_ epoch: Int64) -> String {
     guard epoch > 0 else { return "-" }
-    let formatter = DateFormatter()
-    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epoch)))
+    return MaoDate.full.string(
+      from: Date(timeIntervalSince1970: TimeInterval(epoch)))
   }
 
   private var pathText: String {
@@ -1560,7 +1577,7 @@ private struct DNSRecordDetailView: View {
         } else {
           ForEach(item.answers, id: \.self) { answer in
             Text(answer)
-              .font(.system(.caption, design: .monospaced))
+              .font(.system(.footnote, design: .monospaced))
               .textSelection(.enabled)
           }
         }
@@ -1655,7 +1672,7 @@ private struct ConfigView: View {
         .buttonStyle(.bordered)
       }
       Text("Clash YAML 配置：proxies 节点、proxy-groups 策略组、rules 分流、dns、sniffer 嗅探、tun、log-level 都可直接改，保存校验后重连生效。")
-        .font(.caption).foregroundColor(.secondary)
+        .font(.footnote).foregroundColor(.secondary)
     }
     .padding()
     .navigationTitle("配置文件")
@@ -1693,7 +1710,7 @@ private struct LogsView: View {
   var body: some View {
     ScrollView {
       Text(model.logs.isEmpty ? "点右上刷新拉取核心日志" : model.logs)
-        .font(.system(.caption, design: .monospaced))
+        .font(.system(.footnote, design: .monospaced))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
         .textSelection(.enabled)
@@ -1730,7 +1747,7 @@ private struct OnDemandView: View {
             Image(systemName: "wifi.slash").foregroundColor(.secondary)
             Text(ssid)
             Spacer()
-            Text("排除").font(.caption).foregroundColor(.secondary)
+            Text("排除").font(.footnote).foregroundColor(.secondary)
           }
         }
         .onDelete { offsets in
@@ -1820,7 +1837,7 @@ private struct SettingsView: View {
               Spacer()
               Text(model.keepRunning ? "保持运行"
                 : (model.onDemandEnabled ? "已启用" : "已关闭"))
-                .font(.caption).foregroundColor(.secondary)
+                .font(.footnote).foregroundColor(.secondary)
             }
           }
         } header: { MaoSectionHeader("隧道") }
@@ -1849,7 +1866,7 @@ private struct SettingsView: View {
             get: { model.externalAccess },
             set: { model.setExternalAccess($0) }))
           Text("开启后局域网设备可用本机 IP:7890 做代理，9090 为 clash API。重连生效。")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         } header: { MaoSectionHeader("外部访问") }
         Section {
           TextField("订阅链接 https://…", text: $model.subscriptionURL)
@@ -1857,13 +1874,13 @@ private struct SettingsView: View {
             .font(.footnote)
           Button("更新订阅") { Task { await model.updateSubscription() } }
           Text("规则集 geosite-cn / geoip-cn 内置本地；远程规则集经代理下载更新。")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         } header: { MaoSectionHeader("资源") }
         Section {
           LabeledContent("应用", value: "mao")
           LabeledContent("引擎", value: model.engineDisplay)
           Text("个人自用。默认 Mihomo 内核，tsubasa 为原生出站类型。tsubasa/yamabiko 为 PolyForm Noncommercial，Mihomo 为 GPL-3.0。")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         } header: { MaoSectionHeader("关于") }
       }
       .navigationTitle("设置")
@@ -1901,7 +1918,7 @@ private struct SyncView: View {
           }
         }
         Text("走 iCloud 键值存储，同一 Apple ID 设备间同步。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("iCloud 同步") }
       Section {
         ShareLink(item: model.yamlText) { Text("导出当前配置（YAML）") }

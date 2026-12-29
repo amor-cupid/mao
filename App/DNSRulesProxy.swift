@@ -55,7 +55,7 @@ struct KeyValueListEditor: View {
           VStack(alignment: .leading, spacing: 2) {
             Text(key).font(.system(.footnote, design: .monospaced))
             Text((pairs[key] ?? []).joined(separator: ", "))
-              .font(.caption).foregroundColor(.secondary)
+              .font(.footnote).foregroundColor(.secondary)
           }
           Spacer()
           Button(role: .destructive) {
@@ -148,7 +148,7 @@ struct DNSSettingsView: View {
             .autocapitalization(.none)
         }
         Text("遵守规则时 nameserver 连接走代理出站；proxy-server-nameserver 负责解析节点服务器域名防环路。listen 在 iOS 上由隧道劫持 DNS 代替，写入 YAML 供其他客户端用。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("基本") }
       Section {
         HStack {
@@ -204,7 +204,7 @@ struct DNSSettingsView: View {
             .multilineTextAlignment(.trailing).autocapitalization(.none)
         }
         Text("Mihomo 原生处理 fallback-filter 双路竞速；domain 列表直达 fallback。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("fallback-filter") }
       StringListEditor(title: "fallback-filter ipcidr",
                        placeholder: "240.0.0.0/4", values: $ffIPCIDR)
@@ -214,10 +214,10 @@ struct DNSSettingsView: View {
         Button("保存 DNS 设置（写回 YAML）") { save() }
           .buttonStyle(.borderedProminent)
         if !savedNote.isEmpty {
-          Text(savedNote).font(.caption).foregroundColor(.secondary)
+          Text(savedNote).font(.footnote).foregroundColor(.secondary)
         }
         Text("纯 IP 的 nameserver 是 UDP DNS（Clash 语义）；防泄露请用 https:// DoH 条目。保存后断开重连生效。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
     }
     .navigationTitle("DNS 设置")
@@ -335,7 +335,7 @@ struct RulesListView: View {
             VStack(alignment: .leading, spacing: 2) {
               Text("哪个应用走哪个节点")
               Text("点应用选策略组或节点，自动生成规则")
-                .font(.caption).foregroundColor(.secondary)
+                .font(.footnote).foregroundColor(.secondary)
             }
           }
         }
@@ -346,7 +346,7 @@ struct RulesListView: View {
             Image(systemName: "globe").foregroundColor(.green)
             VStack(alignment: .leading, spacing: 2) {
               Text("DNS 设置")
-              Text(dnsSummary).font(.caption).foregroundColor(.secondary)
+              Text(dnsSummary).font(.footnote).foregroundColor(.secondary)
             }
           }
         }
@@ -384,7 +384,7 @@ struct RulesListView: View {
       } header: { MaoSectionHeader("分流规则（\(rules.count) 条，点按编辑，左滑删除）") }
       Section {
         Text("规则写回 Clash YAML 的 rules；PROCESS-NAME/UID 可写可保留，但 iOS 隧道拿不到来源应用、不生效，应用分流请用域名/GEOSITE。改完断开重连生效。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
     }
     .navigationTitle("规则")
@@ -422,7 +422,7 @@ struct RulesListView: View {
   private func builtinRow(_ match: String) -> some View {
     HStack {
       ruleRow(match, "direct")
-      Text("内置").font(.caption2).foregroundColor(.secondary)
+      Text("内置").font(.footnote).foregroundColor(.secondary)
     }
   }
 
@@ -465,7 +465,7 @@ struct ServiceSplitView: View {
               VStack(alignment: .leading, spacing: 2) {
                 Text(service.name)
                 Text(service.matchLabel)
-                  .font(.caption).foregroundColor(.secondary).lineLimit(1)
+                  .font(.footnote).foregroundColor(.secondary).lineLimit(1)
               }
               Spacer()
               Text(model.serviceOutbound(service) ?? "跟随默认")
@@ -529,11 +529,11 @@ struct ServiceRoutePickerView: View {
       if groups.isEmpty && nodes.isEmpty {
         Section {
           Text("配置里还没有策略组和节点，先导入配置或添加节点。")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
       }
       if !saved.isEmpty {
-        Section { Text(saved).font(.caption).foregroundColor(.green) }
+        Section { Text(saved).font(.footnote).foregroundColor(.green) }
       }
     }
     .navigationTitle(service.name)
@@ -568,7 +568,7 @@ struct ServiceRoutePickerView: View {
         VStack(alignment: .leading, spacing: 2) {
           Text(title).foregroundColor(.primary)
           if !detail.isEmpty {
-            Text(detail).font(.caption).foregroundColor(.secondary)
+            Text(detail).font(.footnote).foregroundColor(.secondary)
               .lineLimit(1)
           }
         }
@@ -631,7 +631,7 @@ struct RuleEditorView: View {
           }
         }
         Text("保存即写回 YAML，断开重连生效。多个值逗号分隔。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
     }
     .navigationTitle(index == nil ? "添加规则" : "编辑规则")
@@ -788,7 +788,7 @@ struct ProxyListView: View {
       }
       Section {
         Text("填机场订阅链接添加：节点自动进 Proxy 组，并按名称正则分到 HK/JP/US/SG/KR/DE/UK 地区自动测速组，filter 可在配置文件 proxy-groups 里改。规则里把域名指向地区组即可按地区分流，如 DOMAIN-SUFFIX,example.jp,JP 日本。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
         TextField("机场名", text: $airportName).autocapitalization(.none)
         TextField("订阅链接 https://…", text: $airportURL)
           .autocapitalization(.none).font(.footnote)
@@ -815,7 +815,7 @@ struct ProxyListView: View {
             .foregroundColor(.secondary)
         }
         if !message.isEmpty {
-          Text(message).font(.caption).foregroundColor(.secondary)
+          Text(message).font(.footnote).foregroundColor(.secondary)
         }
       } header: { MaoSectionHeader("机场订阅（proxy-providers）") }
       Section {
@@ -833,7 +833,7 @@ struct ProxyListView: View {
         }
         .disabled(pasteLink.isEmpty)
         if !message.isEmpty {
-          Text(message).font(.caption).foregroundColor(.secondary)
+          Text(message).font(.footnote).foregroundColor(.secondary)
         }
       } header: { MaoSectionHeader("粘贴链接添加") }
     }
@@ -900,10 +900,10 @@ struct ProxyListView: View {
         HStack(spacing: 6) {
           protocolBadge(node.protocolName)
           Text(node.server)
-            .font(.caption).foregroundColor(.secondary).lineLimit(1)
+            .font(.footnote).foregroundColor(.secondary).lineLimit(1)
         }
         if let remark = model.profile?.node_meta?[tag]?.remark, !remark.isEmpty {
-          Text(remark).font(.caption2).foregroundColor(.secondary)
+          Text(remark).font(.footnote).foregroundColor(.secondary)
         }
       }
       Spacer()
@@ -919,7 +919,7 @@ struct ProxyListView: View {
           editingNode = node
         } label: {
           Image(systemName: "chevron.right")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
         .buttonStyle(.borderless)
       }
@@ -1048,7 +1048,7 @@ struct AddProxyView: View {
           .buttonStyle(.borderedProminent)
           .disabled(name.isEmpty || (type != "DIRECT" && server.isEmpty))
         if !message.isEmpty {
-          Text(message).font(.caption).foregroundColor(.red)
+          Text(message).font(.footnote).foregroundColor(.red)
         }
       }
     }
@@ -1087,7 +1087,7 @@ struct AddProxyView: View {
       switch type {
       case "DIRECT":
         Text("直连出站，无服务器字段。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       case "HTTP", "SOCKS5":
         TextField("用户名", text: $username).autocapitalization(.none)
         SecureField("密码", text: $password)
@@ -1735,7 +1735,7 @@ struct SpeedTestFullView: View {
         Text(model.connected
           ? "经当前隧道测速；切换出站后实时生效，稍等再开始。"
           : "未连接时测的是本地网络；先连接隧道再测节点速度。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("出站") }
       Section {
         Button(tester.busy ? "测速中… \(tester.phase)" : "开始测速") {
@@ -1793,7 +1793,7 @@ struct ConfigListView: View {
       Section {
         if model.profiles.isEmpty {
           Text("还没有保存的配置，用下面方式创建或导入。")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.footnote).foregroundColor(.secondary)
         }
         ForEach(model.profiles) { entry in
           HStack(spacing: 10) {
@@ -1805,7 +1805,7 @@ struct ConfigListView: View {
               Text(entry.name)
               Text("更新于 \(formatted(entry.updatedAt))"
                 + (entry.sourceURL != nil ? " · 订阅" : ""))
-                .font(.caption).foregroundColor(.secondary)
+                .font(.footnote).foregroundColor(.secondary)
             }
             Spacer()
             if entry.sourceURL != nil {
@@ -1959,14 +1959,14 @@ struct ConfigTextEditorView: View {
         .font(.system(.footnote, design: .monospaced))
         .border(Color.secondary.opacity(0.3))
       if !message.isEmpty {
-        Text(message).font(.caption).foregroundColor(.secondary)
+        Text(message).font(.footnote).foregroundColor(.secondary)
       }
       if let error = model.error {
-        Text(error).font(.caption).foregroundColor(.red)
+        Text(error).font(.footnote).foregroundColor(.red)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
       if let warning = model.validationWarning {
-        Text(warning).font(.caption).foregroundColor(.orange)
+        Text(warning).font(.footnote).foregroundColor(.orange)
           .frame(maxWidth: .infinity, alignment: .leading)
       }
       HStack {
@@ -2026,7 +2026,7 @@ struct VisualEditorView: View {
       } header: { MaoSectionHeader("结构化编辑") }
       Section {
         Text("可视化编辑保存即写回 YAML；YAML 锚点/注释在结构化编辑后会被重新生成覆盖，纯文本编辑则完整保留。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       }
     }
     .navigationTitle("可视化编辑器")
@@ -2055,14 +2055,14 @@ struct NetworkSettingsView: View {
           get: { model.externalAccess },
           set: { model.setExternalAccess($0) }))
         Text("混合端口同时提供 HTTP/SOCKS5 代理入站；局域网访问开启时监听 0.0.0.0 并开放 clash API 9090。重连生效。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("混合端口") }
       Section {
         Toggle("切换时打断连接", isOn: Binding(
           get: { model.switchBreaksConnections },
           set: { model.setSwitchBreaksConnections($0) }))
         Text("开启后切换节点会断开全部现有连接，流量立即走新节点；关闭则旧连接继续走旧节点直到自然结束。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("节点切换") }
       Section {
         Picker("测试方法", selection: Binding(
@@ -2079,7 +2079,7 @@ struct NetworkSettingsView: View {
         Button("测试全部节点延迟") { model.testAllDelays() }
           .disabled(!model.connected)
         if !model.connected {
-          Text("连接后可测速。").font(.caption).foregroundColor(.secondary)
+          Text("连接后可测速。").font(.footnote).foregroundColor(.secondary)
         }
       } header: { MaoSectionHeader("延迟测试") }
       Section {
@@ -2107,7 +2107,7 @@ struct NetworkSettingsView: View {
           get: { model.profile?.ipv6 ?? true },
           set: { on in model.mutateProfile { $0["ipv6"] = on } }))
         Text("嗅探识别 TLS/HTTP 域名用于分流；拒绝 AAAA 让应用只走 IPv4；Happy Eyeballs 双栈竞速拨号（prefer IPv4 + 300ms fallback）。改后重连生效。")
-          .font(.caption).foregroundColor(.secondary)
+          .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("嗅探与协议") }
     }
     .navigationTitle("网络设置")
