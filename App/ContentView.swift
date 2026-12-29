@@ -44,9 +44,11 @@ func maoSymbol(_ name: String) -> String {
 }
 
 /// Stash-style shell: 首页 / 策略组 / 工具 / 设置。覆写/改写/
-/// MitM/脚本均为真实功能页 (Features.swift)，不放占位入口。
+/// 脚本为真实功能页 (Features.swift)，不放占位入口。
 struct ContentView: View {
   @StateObject private var model = TunnelModel()
+  @ObservedObject private var store = FeatureStore.shared
+  @Environment(\.scenePhase) private var scenePhase
   @AppStorage("appearance.theme") private var theme = "system"
 
   var body: some View {
@@ -61,6 +63,25 @@ struct ContentView: View {
         .tabItem { Label("设置", systemImage: "gearshape.fill") }
     }
     .task { await model.load() }
+    .task {
+      // App-level recording poll (was home-only: capture and
+      // traffic stats silently stopped on other tabs).
+      var tick = 0
+      while !Task.isCancelled {
+        if scenePhase == .active {
+          await model.fetchStats()
+          if model.connected, tick % 2 == 0 {
+            let items = await model.fetchConnectionItems()
+            store.recordTraffic(items)
+            if store.captureOn {
+              store.recordCaptured(items.map(\.row))
+            }
+          }
+          tick += 1
+        }
+        try? await Task.sleep(nanoseconds: 5_000_000_000)
+      }
+    }
     .tint(Color(red: 0.0, green: 0.72, blue: 0.72))
     // 白天/黑夜/跟随系统, persisted via @AppStorage above.
     .preferredColorScheme(theme == "dark" ? .dark : (theme == "light" ? .light : nil))
@@ -102,9 +123,7 @@ private func modeName(_ mode: String) -> String {
 private struct HomeView: View {
   @ObservedObject var model: TunnelModel
   @ObservedObject var store = FeatureStore.shared
-  @AppStorage("feature.mitm") private var mitmOn = true
   @AppStorage("feature.script") private var scriptOn = true
-  @AppStorage("feature.rewrite") private var rewriteOn = true
   @State private var exitCity = ""
   @State private var exitISP = ""
   @State private var exitIP = ""
@@ -123,9 +142,8 @@ private struct HomeView: View {
           dnsCard
           modulesCard
           captureCard
-          mitmCard
           scriptCard
-          rewriteCard
+          adBlockCard
           meshCard
           subscriptionCard
           exitCard
@@ -138,25 +156,6 @@ private struct HomeView: View {
         .padding()
       }
       .navigationBarHidden(true)
-      .task {
-        // Stats every 5 s, full connection list every 10 s, and
-        // nothing while backgrounded.
-        var tick = 0
-        while !Task.isCancelled {
-          if scenePhase == .active {
-            await model.fetchStats()
-            if model.connected, tick % 2 == 0 {
-              let items = await model.fetchConnectionItems()
-              store.recordTraffic(items)
-              if store.captureOn {
-                store.recordCaptured(items.map(\.row))
-              }
-            }
-            tick += 1
-          }
-          try? await Task.sleep(nanoseconds: 5_000_000_000)
-        }
-      }
     }
   }
 
@@ -298,7 +297,7 @@ private struct HomeView: View {
   private var modulesCard: some View {
     ModuleCard(icon: "puzzlepiece.extension.fill", title: "模块",
                color: .purple,
-               desc: "模块是一系列设置的集合，可用于覆盖当前配置的部分设定。已启用 \(store.overrides.filter(\.enabled).count) / 共 \(store.overrides.count) 个，连接时合并进配置",
+               desc: "模块里的规则连接时排在分流规则前面生效。已启用 \(store.overrides.filter(\.enabled).count) / 共 \(store.overrides.count) 个，连接时合并进配置",
                toggle: nil) {
       ModuleButtons {
         ModuleLink("模块") { OverridesView() }
@@ -318,21 +317,10 @@ private struct HomeView: View {
     }
   }
 
-  private var mitmCard: some View {
-    ModuleCard(icon: "lock.slash.fill", title: "MitM", color: .pink,
-               desc: "解密命中主机名的 HTTPS 流量，配合 HTTP 重写改请求与响应。主机名 \(store.mitmHosts.count) 个，证书\(store.caCertPEM.isEmpty ? "未生成" : "已生成")",
-               toggle: $mitmOn) {
-      ModuleButtons {
-        ModuleLink("配置") { MitMView() }
-        ModuleLink("主机名") { MitMView(focusHosts: true) }
-      }
-    }
-  }
-
   private var scriptCard: some View {
     ModuleCard(icon: "chevron.left.forwardslash.chevron.right",
                title: "脚本", color: .purple,
-               desc: "使用 JavaScript 扩展 mao 的各项功能，或修改网络请求与响应。共 \(store.scripts.count) 个脚本，定时脚本\(scriptOn ? "运行中" : "已暂停")",
+               desc: "JavaScript 脚本编辑、手动执行与定时运行。共 \(store.scripts.count) 个脚本，定时脚本\(scriptOn ? "运行中" : "已暂停")",
                toggle: $scriptOn) {
       ModuleButtons {
         ModuleLink("编辑器") { ScriptsView(openEditorOnAppear: true) }
@@ -341,16 +329,16 @@ private struct HomeView: View {
     }
   }
 
-  private var rewriteCard: some View {
-    ModuleCard(icon: "arrow.uturn.right", title: "HTTP 重写",
-               color: .orange,
-               desc: "重定向 HTTP 请求或者修改请求或响应的 Header 和 Body。共 \(store.rewrites.count) 条规则",
-               toggle: $rewriteOn) {
+  private var adBlockCard: some View {
+    ModuleCard(icon: "hand.raised.fill", title: "拦截广告",
+               color: .red,
+               desc: store.adBlockOn
+                 ? "已开启，广告域名连接时命中 REJECT，白名单 \(store.adWhitelist.count) 个。重连生效"
+                 : "域名级广告拦截，不用解密。开启后重连生效",
+               toggle: Binding(get: { store.adBlockOn },
+                               set: { store.adBlockOn = $0; store.save() })) {
       ModuleButtons {
-        ModuleLink("Mock") { RewritesView(focusKinds: ["mock"]) }
-        ModuleLink("重写规则") {
-          RewritesView(focusKinds: ["url", "header", "body"])
-        }
+        ModuleLink("设置") { AdBlockView(model: model) }
       }
     }
   }
@@ -360,7 +348,7 @@ private struct HomeView: View {
       + model.profileNodes.filter { !$0.isSingBox }.count
     return ModuleCard(icon: "globe", title: "tsubasa mesh",
                color: .orange,
-               desc: "tsubasa 节点组成的私有 Mesh 网络，FEC 纠错隧道互联。共 \(tsubasaCount) 个节点，选中即走 tsubasa 内核",
+               desc: "tsubasa 节点组成的私有 Mesh 网络，FEC 纠错隧道互联。共 \(tsubasaCount) 个节点，在策略组里像普通节点一样选",
                toggle: nil) {
       ModuleButtons {
         ModuleLink("配置") { MeshView(model: model) }
@@ -705,7 +693,7 @@ private struct MeshView: View {
   var body: some View {
     List {
       Section {
-        Text("选中节点后回首页连接，走 tsubasa 内核（FEC 纠错隧道）。mesh 出口由服务端组网决定。")
+        Text("tsubasa 节点在策略组里像普通节点一样选，连接后走 FEC 纠错隧道。mesh 出口由服务端组网决定。")
           .font(.footnote).foregroundColor(.secondary)
         LabeledContent("状态", value: model.statusText)
         LabeledContent("当前节点", value: model.selected?.name ?? "无")
@@ -1366,7 +1354,7 @@ private struct ToolsView: View {
                     color: .brown)
           }
           NavigationLink(destination: ConnectionsView(model: model)) {
-            ToolRow(title: "数据包会话", icon: "camera.viewfinder",
+            ToolRow(title: "连接列表", icon: "camera.viewfinder",
                     color: .red)
           }
           NavigationLink(destination: CaptureSettingsView()) {
@@ -1408,7 +1396,7 @@ private struct ToolsView: View {
             ToolRow(title: "WiFi 时间轴", icon: "wifi", color: .cyan)
           }
           NavigationLink(destination: RouteTableView(model: model)) {
-            ToolRow(title: "路由表", icon: "tablecells", color: .indigo)
+            ToolRow(title: "路由概览", icon: "tablecells", color: .indigo)
           }
           NavigationLink(destination: LogsView(model: model)) {
             ToolRow(title: "日志簿", icon: "doc.text.magnifyingglass",
@@ -1424,7 +1412,7 @@ private struct ToolsView: View {
                     color: .indigo)
           }
           NavigationLink(destination: GeoSiteView(model: model)) {
-            ToolRow(title: "GeoSite 浏览器",
+            ToolRow(title: "规则命中查询",
                     icon: "magnifyingglass.circle.fill", color: .blue)
           }
         } header: { MaoSectionHeader("规则") }
@@ -1835,13 +1823,10 @@ private struct SettingsView: View {
         } header: { MaoSectionHeader("配置文件") }
         Section {
           NavigationLink(destination: OverridesView()) {
-            ToolRow(title: "覆写", icon: "star.fill", color: .purple)
+            ToolRow(title: "模块", icon: "star.fill", color: .purple)
           }
-          NavigationLink(destination: RewritesView()) {
-            ToolRow(title: "HTTP 改写", icon: "hammer.fill", color: .purple)
-          }
-          NavigationLink(destination: MitMView()) {
-            ToolRow(title: "MitM CA", icon: "lock.fill", color: .blue)
+          NavigationLink(destination: AdBlockView(model: model)) {
+            ToolRow(title: "拦截广告", icon: "hand.raised.fill", color: .red)
           }
           NavigationLink(destination: ScriptsView()) {
             ToolRow(title: "脚本", icon: "function", color: .blue)
@@ -1891,17 +1876,7 @@ private struct SettingsView: View {
           Toggle("Fake-IP", isOn: Binding(
             get: { model.profile?.dns?.fake_ip ?? true },
             set: { model.setFakeIP($0) }))
-          Toggle("国内域名直连解析", isOn: Binding(
-            get: { model.profile?.dns?.cn_direct ?? true },
-            set: { model.setCNDirect($0) }))
         } header: { MaoSectionHeader("网络") }
-        Section {
-          Toggle("局域网代理/API（7890/9090）", isOn: Binding(
-            get: { model.externalAccess },
-            set: { model.setExternalAccess($0) }))
-          Text("开启后局域网设备可用本机 IP:7890 做代理，9090 为 clash API。重连生效。")
-            .font(.footnote).foregroundColor(.secondary)
-        } header: { MaoSectionHeader("外部访问") }
         Section {
           TextField("订阅链接 https://…", text: $model.subscriptionURL)
             .autocapitalization(.none)

@@ -22,7 +22,7 @@ on 127.0.0.1:9090 for the dashboard). tsubasa nodes start from the
 node list on the yamabiko engine.
 
 UI (Stash-style, 2026-12-28): 首页 (config name + mode menu, big
-connect card, 覆写/改写/MitM/脚本 tiles, subscription card, exit-IP
+connect card, 模块/拦截广告/脚本 tiles, subscription card, exit-IP
 card, network rates) / 策略组 (group cards with icons, member pick +
 delay test, profile + manual nodes) / 工具 (日志, DNS lookup, speed
 test, 规则与 DNS, system info) / 设置 (配置文件 editor import/export,
@@ -53,21 +53,15 @@ Done (2026-12-28 大补齐, 真机确认 pending):
       use 组并按 interval 定时更新; PROCESS-NAME/UID 规则保留
       映射但 iOS 拿不到来源应用不生效 (导入明示, 用域名分流)
 - [x] 连接列表/请求日志 (clash API connections, 断开全部),
-      规则命中检视 (GeoSite 浏览器)
-- [x] 覆写 (Override 本地/远程模块, 启用/禁用, 搜索,
-      连接时合并进配置)
-- [x] MitM HTTPS 解密 (Surge 式: 证书行+系统信任状态, 安装证书
-      本地 HTTP 服务浏览器下载 mobileconfig, 跳过服务端验证/
-      HTTP2/自动屏蔽 QUIC 选项, 导出 .crt/.p12, 主机名列表含
-      -排除; 扩展内真实拦截引擎 core/mitm.go: sing-box 规则
-      把命中主机名 TCP 80/443 重定向 loopback MitM 服务,
-      CA 伪造叶子证书解密, 改写规则作用真实流量, 上游经
-      sing-box mixed 入站 CONNECT 回原分流)
-- [x] HTTP 改写 (URL/头部/正文/模拟响应 + 测试台真实执行)
+      规则命中查询
+- [x] 模块 (Surge [Rule] 链接/文件/新建, 启用/禁用/删除/编辑,
+      连接时规则前置; 脚本/解密/改写段明示不支持)
+- [x] 拦截广告 (category-ads-all 规则集 + 本地后缀兜底 REJECT,
+      白名单放行, 最近请求阻止统计)
 - [x] 脚本/面板/定时脚本 (JavaScriptCore, $done/$notification/
       $persistentStore/$httpClient)
-- [x] 工具: 连接列表, 终端, 网络诊断, GeoSite 浏览器,
-      远程控制器, DNS 检视, 网速, 日志, 系统信息
+- [x] 工具: 连接列表, 终端, 网络诊断, 规则命中查询,
+      远程控制器, DNS 结果, 网速, 日志, 系统信息
 - [x] 按需连接 (NEOnDemandRule, 指定 SSID), 外观主题,
       外部访问 (局域网 7890 代理 + 9090 API)
 
@@ -94,8 +88,7 @@ Done (2026-12-28 DNS/规则/代理/配置/测速, 真机确认 pending):
       延迟/抖动/下载/上传/机房 colo/出口 IP/网络 AS
 
 Remaining gap:
-- [ ] 脚本改写作用于隧道内真实流量 (MitM/改写已接真实流量;
-      脚本 $request/$response 拦截未接)
+- [ ] 脚本/改写作用于隧道内真实流量 (需解密拦截, 不做; 入口已删)
 - [ ] 应用图标定制, iPerf
 
 Layout:

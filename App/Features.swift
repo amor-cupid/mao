@@ -7,6 +7,7 @@ import Security
 import UIKit
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 // Real feature modules (覆写 / 改写 / MitM / 脚本 / 工具), persisted
 // in UserDefaults as JSON. Every entry here does work: overrides are
@@ -124,6 +125,8 @@ final class FeatureStore: ObservableObject {
   /// metadata (host/chains/bytes from the clash API, fetched via
   /// the extension) into capturedRequests. This is connection
   /// capture, not raw packet capture — the kernel has no pcap.
+  @Published var adBlockOn = false
+  @Published var adWhitelist: [String] = []
   @Published var captureOn = false
   @Published var capturedRequests: [String] = []
   @Published var captureLimit = 300
@@ -158,6 +161,8 @@ final class FeatureStore: ObservableObject {
     trafficAgg = decode(d.data(forKey: "feat.trafficAgg")) ?? [:]
     events = d.stringArray(forKey: "feat.events") ?? []
     wifiTimeline = d.stringArray(forKey: "feat.wifiTimeline") ?? []
+    adBlockOn = d.bool(forKey: "feat.adBlock")
+    adWhitelist = d.stringArray(forKey: "feat.adWhitelist") ?? []
     captureOn = d.object(forKey: "feature.capture") == nil
       || d.bool(forKey: "feature.capture")
     capturedRequests = Array(
@@ -166,6 +171,16 @@ final class FeatureStore: ObservableObject {
     wifiTimeline = Array(wifiTimeline.suffix(200))
     savedCaptures = Array(savedCaptures.suffix(20))
     captureBackupOn = d.bool(forKey: "feat.captureBackup")
+    // Restore the iCloud backup (write-only before: reinstall
+    // lost everything despite the backup switch being on).
+    if captureBackupOn,
+      let data = NSUbiquitousKeyValueStore.default
+        .data(forKey: "mao.savedCaptures"),
+      let remote: [SavedCapture] = decode(data) {
+      let known = Set(savedCaptures.map(\.id))
+      savedCaptures += remote.filter { !known.contains($0.id) }
+      savedCaptures = Array(savedCaptures.suffix(20))
+    }
     captureAutoDelete7 = d.object(forKey: "feat.captureAutoDelete7") == nil
       || d.bool(forKey: "feat.captureAutoDelete7")
     pruneOldCaptures()
@@ -221,6 +236,8 @@ final class FeatureStore: ObservableObject {
     d.set(try? JSONEncoder().encode(rewrites), forKey: "feat.rewrites")
     d.set(try? JSONEncoder().encode(scripts), forKey: "feat.scripts")
     d.set(try? JSONEncoder().encode(resources), forKey: "feat.resources")
+    d.set(adBlockOn, forKey: "feat.adBlock")
+    d.set(adWhitelist, forKey: "feat.adWhitelist")
     d.set(mitmHosts, forKey: "feat.mitmHosts")
     d.set(caCertPEM, forKey: "feat.caCert")
     d.set(caName, forKey: "feat.caName")
@@ -250,6 +267,13 @@ final class FeatureStore: ObservableObject {
   func clearEvents() {
     events = []
     UserDefaults.standard.set(events, forKey: "feat.events")
+    // Watermark: log-derived events older than this stay cleared
+    // instead of reappearing on the next refresh.
+    UserDefaults.standard.set(Date().timeIntervalSince1970,
+                              forKey: "feat.eventsClearedAt")
+  }
+  var eventsClearedAt: Double {
+    UserDefaults.standard.double(forKey: "feat.eventsClearedAt")
   }
 
   /// Live temp rules, expired ones pruned. TunnelModel prepends
@@ -506,8 +530,33 @@ final class FeatureStore: ObservableObject {
 
   /// Enabled override fragments as a JSON array for CoreApplyOverrides.
   var enabledOverridesJSON: String {
+    // Only JSON-fragment modules use the sing-box merge path;
+    // Surge [Rule] modules are prepended in the Mihomo path.
     let bodies = overrides.filter(\.enabled).map(\.body)
+      .filter { $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        .hasPrefix("{") && $0.trimmingCharacters(
+          in: .whitespacesAndNewlines) != "{}" }
     return "[" + bodies.joined(separator: ",") + "]"
+  }
+
+  /// Parse one module body via the Go core.
+  func parseModule(_ body: String) -> (rules: [String],
+                                        skipped: [String],
+                                        unsupported: [String],
+                                        name: String) {
+    let json = CoreModuleRules(body)
+    guard let data = json.data(using: .utf8),
+      let doc = (try? JSONSerialization.jsonObject(with: data))
+        as? [String: Any] else { return ([], [], [], "") }
+    return (doc["rules"] as? [String] ?? [],
+            doc["skipped"] as? [String] ?? [],
+            doc["unsupported"] as? [String] ?? [],
+            doc["name"] as? String ?? "")
+  }
+
+  /// Enabled module rule lines, in module order.
+  var enabledModuleRules: [String] {
+    overrides.filter(\.enabled).flatMap { parseModule($0.body).rules }
   }
 
   func updateOverride(_ module: OverrideModule) async -> String {
@@ -557,8 +606,10 @@ final class FeatureStore: ObservableObject {
   /// hostname; TunnelModel checks this before injecting the
   /// mitm section into the profile at start.
   var mitmReady: Bool {
-    mitmMasterOn && !caCertPEM.isEmpty && !caKeyPEM.isEmpty
-      && !mitmHosts.isEmpty
+    // MitM 入口已删除 (2026-12-29 用户: 选项点都没反应
+    // 是不是假的; 不支持就不做)。旧存档主机名/CA 不得
+    // 再触发拦截或 sing-box 回退。
+    false
   }
 
   /// Profile mitm section for CoreBuildProfile (route rules).
@@ -680,6 +731,11 @@ enum ScriptRunner {
     ctx.setObject(doneFn, forKeyedSubscript: "$done" as NSString)
     let notify: @convention(block) (String, String, String) -> Void = { t, s, b in
       lines.append("通知 \(t) \(s) \(b)")
+      let content = UNMutableNotificationContent()
+      content.title = t; content.subtitle = s; content.body = b
+      UNUserNotificationCenter.current().add(
+        UNNotificationRequest(identifier: UUID().uuidString,
+                              content: content, trigger: nil))
     }
     ctx.setObject(["post": notify], forKeyedSubscript: "$notification" as NSString)
     let read: @convention(block) (String) -> String? = {
@@ -707,7 +763,37 @@ enum ScriptRunner {
       _ = sem.wait(timeout: .now() + 15)
       callback.call(withArguments: [NSNull(), ["status": status], result])
     }
-    ctx.setObject(["get": httpGet, "post": httpGet],
+    let httpPost: @convention(block) (JSValue, JSValue) -> Void = { arg, callback in
+      // $httpClient.post(url, cb) or post({url, body, headers}, cb)
+      var url = arg.toString() ?? ""
+      var body = ""
+      var headers: [String: String] = [:]
+      if arg.isObject {
+        url = arg.objectForKeyedSubscript("url")?.toString() ?? ""
+        body = arg.objectForKeyedSubscript("body")?.toString() ?? ""
+        if let h = arg.objectForKeyedSubscript("headers")?.toDictionary() {
+          for (k, v) in h { headers["\(k)"] = "\(v)" }
+        }
+      }
+      guard let u = URL(string: url) else {
+        callback.call(withArguments: ["bad url", NSNull(), ""])
+        return
+      }
+      var req = URLRequest(url: u)
+      req.httpMethod = "POST"
+      req.httpBody = body.data(using: .utf8)
+      for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+      let sem = DispatchSemaphore(value: 0)
+      var result = ""; var status = 0
+      URLSession.shared.dataTask(with: req) { data, response, _ in
+        if let data { result = String(data: data, encoding: .utf8) ?? "" }
+        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        sem.signal()
+      }.resume()
+      _ = sem.wait(timeout: .now() + 15)
+      callback.call(withArguments: [NSNull(), ["status": status], result])
+    }
+    ctx.setObject(["get": httpGet, "post": httpPost],
                   forKeyedSubscript: "$httpClient" as NSString)
     ctx.setObject(["url": requestURL], forKeyedSubscript: "$request" as NSString)
     ctx.setObject(["body": responseBody], forKeyedSubscript: "$response" as NSString)
@@ -717,28 +803,52 @@ enum ScriptRunner {
   }
 }
 
-// MARK: 覆写
+// MARK: 模块
 
+/// Surge-style modules: [Rule] lines from enabled modules are
+/// prepended to the runtime rules at connect (after temp rules
+/// and ad-block, before user rules). [Script]/[MITM]/rewrite
+/// sections are not executed and are reported on import.
 struct OverridesView: View {
   @ObservedObject var store = FeatureStore.shared
   @State private var search = ""
   @State private var editing: OverrideModule?
+  @State private var link = ""
   @State private var message = ""
+  @State private var importing = false
   var body: some View {
     List {
       Section {
-        Text("启用的覆写在连接时合并进配置：规则前置、策略组按名替换、节点追加。片段是 profile JSON 的一部分。")
+        Text("模块里的规则在连接时排在你的分流规则前面生效，禁用即不生效，改动重连后生效。只执行 [Rule] 段规则；脚本/解密/改写段不支持，导入时会明示忽略。")
           .font(.footnote).foregroundColor(.secondary)
-        if !message.isEmpty { Text(message).font(.caption) }
+        if !message.isEmpty {
+          Text(message).font(.footnote).foregroundColor(.secondary)
+        }
       }
+      Section {
+        HStack {
+          TextField("模块链接 https://…", text: $link)
+            .autocapitalization(.none).font(.footnote)
+          Button("粘贴") {
+            link = UIPasteboard.general.string ?? link
+          }.font(.footnote)
+          Button("添加") { addFromLink() }
+            .font(.footnote)
+            .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+        Button("导入文件") { importing = true }
+        Button("新建模块") {
+          editing = OverrideModule(name: "新模块", body: "[Rule]\n")
+        }
+      } header: { MaoSectionHeader("添加模块") }
       Section {
         ForEach(store.overrides.filter {
           search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
         }) { module in
           HStack {
-            VStack(alignment: .leading) {
+            VStack(alignment: .leading, spacing: 2) {
               Text(module.name)
-              Text(module.url.isEmpty ? "本地模块" : module.url)
+              Text(moduleSummary(module))
                 .font(.footnote).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
@@ -754,13 +864,24 @@ struct OverridesView: View {
           .onTapGesture { editing = module }
         }
         .onDelete { store.overrides.remove(atOffsets: $0); store.save() }
-      } header: { MaoSectionHeader("已启用 (\(store.overrides.filter(\.enabled).count)) / 共 \(store.overrides.count)") }
+      } header: { MaoSectionHeader("已启用 (\(store.overrides.filter(\.enabled).count)) / 共 \(store.overrides.count)（左滑删除，点行编辑）") }
     }
-    .searchable(text: $search, prompt: "搜索覆写")
-    .navigationTitle("覆写")
-    .toolbar {
-      Button { editing = OverrideModule(name: "新覆写") } label: {
-        Image(systemName: "plus")
+    .searchable(text: $search, prompt: "搜索模块")
+    .navigationTitle("模块")
+    .fileImporter(isPresented: $importing,
+                  allowedContentTypes: [.text, .plainText, .data]) { result in
+      switch result {
+      case .success(let url):
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        if let text = try? String(contentsOf: url, encoding: .utf8) {
+          addModule(body: text, url: "",
+                    fallbackName: url.deletingPathExtension().lastPathComponent)
+        } else {
+          message = "文件读不了（要 UTF-8 文本）"
+        }
+      case .failure(let error):
+        message = "导入失败: \(error.localizedDescription)"
       }
     }
     .sheet(item: $editing) { module in
@@ -771,7 +892,70 @@ struct OverridesView: View {
           store.overrides.append(saved)
         }
         store.save()
+        message = report(for: saved)
         editing = nil
+      }
+    }
+  }
+
+  private func moduleSummary(_ module: OverrideModule) -> String {
+    let parsed = store.parseModule(module.body)
+    if !parsed.rules.isEmpty {
+      return "\(parsed.rules.count) 条规则" +
+        (module.url.isEmpty ? " · 本地" : " · \(URL(string: module.url)?.host ?? "远程")")
+    }
+    return module.url.isEmpty ? "本地模块" : module.url
+  }
+
+  private func report(for module: OverrideModule) -> String {
+    let parsed = store.parseModule(module.body)
+    var parts = ["「\(module.name)」\(parsed.rules.count) 条规则已保存，重连生效"]
+    if !parsed.skipped.isEmpty {
+      parts.append("跳过 \(parsed.skipped.count) 行不支持的规则: " +
+                   parsed.skipped.prefix(3).joined(separator: "；"))
+    }
+    if !parsed.unsupported.isEmpty {
+      parts.append("不支持的段已忽略: " +
+                   parsed.unsupported.map { "[\($0)]" }.joined(separator: " "))
+    }
+    return parts.joined(separator: "。")
+  }
+
+  private func addModule(body: String, url: String, fallbackName: String) {
+    let parsed = store.parseModule(body)
+    let module = OverrideModule(
+      name: parsed.name.isEmpty ? fallbackName : parsed.name,
+      url: url, body: body)
+    store.overrides.append(module)
+    store.save()
+    message = report(for: module)
+  }
+
+  private func addFromLink() {
+    let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: text),
+      url.scheme?.hasPrefix("http") == true else {
+      message = "模块链接无效，要以 http:// 或 https:// 开头"
+      return
+    }
+    message = "正在下载模块…"
+    Task {
+      do {
+        let (data, response) = try await URLSession.shared.data(from: url)
+        if let http = response as? HTTPURLResponse,
+          !(200..<300).contains(http.statusCode) {
+          message = "下载失败: HTTP \(http.statusCode)"
+          return
+        }
+        guard let body = String(data: data, encoding: .utf8) else {
+          message = "下载内容不是文本"
+          return
+        }
+        addModule(body: body, url: text,
+                  fallbackName: url.host ?? "远程模块")
+        link = ""
+      } catch {
+        message = "下载失败: \(error.localizedDescription)"
       }
     }
   }
@@ -795,11 +979,11 @@ private struct OverrideEditor: View {
         Section {
           TextEditor(text: $module.body)
             .font(.system(.footnote, design: .monospaced))
-            .frame(minHeight: 160)
-        } header: { MaoSectionHeader("片段 JSON") }
-        if !message.isEmpty { Text(message).font(.caption) }
+            .frame(minHeight: 200)
+        } header: { MaoSectionHeader("模块内容（[Rule] 段规则）") }
+        if !message.isEmpty { Text(message).font(.footnote) }
       }
-      .navigationTitle("覆写模块")
+      .navigationTitle("模块")
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           Button("保存") { onSave(module) }
@@ -809,413 +993,63 @@ private struct OverrideEditor: View {
   }
 }
 
-// MARK: 改写
+// MARK: 拦截广告
 
-struct RewritesView: View {
+struct AdBlockView: View {
+  @ObservedObject var model: TunnelModel
   @ObservedObject var store = FeatureStore.shared
-  /// Home HTTP重写 card: Mock button opens mock-only, 重写规则
-  /// opens url/header/body. nil shows everything (设置页入口).
-  var focusKinds: [String]? = nil
-  @AppStorage("feature.rewrite") private var masterOn = true
-  @State private var editing: RewriteItem?
+  @State private var newDomain = ""
+  @State private var blockedCount: Int?
   var body: some View {
     List {
       Section {
-        Toggle("HTTP 重写", isOn: $masterOn)
-        Text("URL/头部/正文改写与模拟响应。规则在下方测试台真实执行；配合 MitM 主机名使用。")
+        Toggle("拦截广告", isOn: Binding(
+          get: { store.adBlockOn },
+          set: { store.adBlockOn = $0; store.save() }))
+        Text("开启后连接时广告域名规则（category-ads-all 规则集 + 常用广告域名）排在分流规则前面命中 REJECT；关闭即不生效。改动重连后生效。规则集下载失败不卡启动，本地域名兜底仍拦。")
+          .font(.footnote).foregroundColor(.secondary)
+        Text("边界：这是域名级拦截，不用解密。App 内嵌同域名广告、加密内容里的广告拦不了。")
           .font(.footnote).foregroundColor(.secondary)
       }
-      ForEach(focusKinds ?? ["url", "header", "body", "mock"], id: \.self) { kind in
-        Section {
-          ForEach(store.rewrites.filter { $0.type == kind }) { item in
-            HStack {
-              VStack(alignment: .leading) {
-                Text(item.pattern).font(.system(.footnote, design: .monospaced))
-                Text(detail(item)).font(.footnote).foregroundColor(.secondary)
-              }
-              Spacer()
-              Toggle("", isOn: Binding(
-                get: { item.enabled },
-                set: { on in
-                  if let i = store.rewrites.firstIndex(where: { $0.id == item.id }) {
-                    store.rewrites[i].enabled = on; store.save()
-                  }
-                })).labelsHidden()
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { editing = item }
-          }
-          .onDelete { offsets in
-            let ids = store.rewrites.filter { $0.type == kind }
-              .enumerated().filter { offsets.contains($0.offset) }.map(\.element.id)
-            store.rewrites.removeAll { ids.contains($0.id) }
+      Section {
+        if let blockedCount {
+          LabeledContent("最近请求中被阻止", value: "\(blockedCount) 条")
+        } else {
+          Text(model.connected ? "正在统计…" : "未连接，连接后统计被阻止的请求")
+            .font(.footnote).foregroundColor(.secondary)
+        }
+        Text("被拦的请求在工具页「最近请求」里显示「阻止」状态。")
+          .font(.footnote).foregroundColor(.secondary)
+      } header: { MaoSectionHeader("拦截统计") }
+      Section {
+        ForEach(store.adWhitelist, id: \.self) { domain in
+          Text(domain)
+        }
+        .onDelete {
+          store.adWhitelist.remove(atOffsets: $0); store.save()
+        }
+        HStack {
+          TextField("放行域名，如 example.com", text: $newDomain)
+            .autocapitalization(.none).font(.footnote)
+          Button("添加") {
+            let domain = newDomain.trimmingCharacters(in: .whitespaces)
+              .lowercased()
+            guard domain.contains("."), !store.adWhitelist.contains(domain)
+            else { return }
+            store.adWhitelist.append(domain)
             store.save()
-          }
-          Button("添加\(kindName(kind))") {
-            var item = RewriteItem(); item.type = kind; editing = item
-          }
-        } header: { MaoSectionHeader(kindName(kind)) }
-      }
-      Section { RewriteTester() } header: { MaoSectionHeader("测试台") }
-    }
-    .navigationTitle("HTTP 改写")
-    .sheet(item: $editing) { item in
-      RewriteEditor(item: item) { saved in
-        if let i = store.rewrites.firstIndex(where: { $0.id == saved.id }) {
-          store.rewrites[i] = saved
-        } else {
-          store.rewrites.append(saved)
+            newDomain = ""
+          }.disabled(newDomain.trimmingCharacters(in: .whitespaces).isEmpty)
         }
-        store.save()
-        editing = nil
-      }
-    }
-  }
-  private func kindName(_ kind: String) -> String {
-    ["url": "URL 改写", "header": "头部改写", "body": "正文改写",
-     "mock": "模拟响应"][kind] ?? kind
-  }
-  private func detail(_ item: RewriteItem) -> String {
-    switch item.type {
-    case "url": return "→ \(item.replacement)"
-    case "header": return "\(item.header): \(item.value)"
-    case "body": return "\(item.replacement) → \(item.value)"
-    default: return "状态 \(String(item.status))"
-    }
-  }
-}
-
-private struct RewriteEditor: View {
-  @State var item: RewriteItem
-  var onSave: (RewriteItem) -> Void
-  var body: some View {
-    NavigationView {
-      Form {
-        TextField("匹配正则（URL）", text: $item.pattern)
-          .autocapitalization(.none)
-        if item.type == "url" {
-          TextField("替换为", text: $item.replacement).autocapitalization(.none)
-        }
-        if item.type == "header" {
-          TextField("头部名", text: $item.header).autocapitalization(.none)
-          TextField("头部值（空=删除）", text: $item.value)
-        }
-        if item.type == "body" {
-          TextField("查找文本", text: $item.replacement)
-          TextField("替换文本", text: $item.value)
-        }
-        if item.type == "mock" {
-          Stepper("状态码 \(String(item.status))", value: $item.status, in: 100...599)
-          Section { TextEditor(text: $item.body).frame(minHeight: 100) } header: { MaoSectionHeader("响应正文") }
-        }
-      }
-      .navigationTitle("改写规则")
-      .toolbar {
-        ToolbarItem(placement: .confirmationAction) {
-          Button("保存") { onSave(item) }
-        }
-      }
-    }
-  }
-}
-
-private struct RewriteTester: View {
-  @AppStorage("feature.rewrite") private var masterOn = true
-  @State private var url = "http://www.example.com/"
-  @State private var bodyText = ""
-  @State private var result = ""
-  var body: some View {
-    TextField("测试 URL", text: $url).autocapitalization(.none)
-    TextField("测试正文", text: $bodyText)
-    Button(masterOn ? "执行改写" : "HTTP 重写已关闭") {
-      let store = FeatureStore.shared
-      let rules = (try? JSONEncoder().encode(store.rewrites)) ?? Data()
-      var err: NSError?
-      let out = CoreApplyRewrite(String(data: rules, encoding: .utf8) ?? "[]",
-                                 url, "{}", bodyText, &err)
-      result = err?.localizedDescription ?? out
-    }
-    .disabled(!masterOn)
-    if !result.isEmpty {
-      Text(result).font(.system(.footnote, design: .monospaced))
-        .textSelection(.enabled)
-    }
-  }
-}
-
-// MARK: MitM
-
-/// Surge HTTPS 解密 page: certificate row with system trust
-/// state, generate, install (loopback HTTP server + browser
-/// download of the mobileconfig, which triggers the system
-/// profile install flow), the three Surge options, crt/p12
-/// export, and the hostname list. Interception itself runs in
-/// the extension (core/mitm.go); changes apply on next connect.
-struct MitMView: View {
-  @ObservedObject var store = FeatureStore.shared
-  /// Home MitM card: 主机名 button puts the hosts section first.
-  var focusHosts = false
-  @AppStorage("feature.mitm") private var masterOn = true
-  @State private var newHost = ""
-  @State private var message = ""
-  @State private var trustState = ""
-  @State private var confirmRegenerate = false
-  @State private var crtFile: URL?
-  @State private var p12File: URL?
-
-  var body: some View {
-    List {
-      Section {
-        Toggle("MitM", isOn: $masterOn)
-        Text("命中主机名的 HTTPS 流量在隧道内解密，可配合 HTTP 重写规则改请求与响应。改动在下次连接时生效；tsubasa 整机模式不拦截，sing-box 分流模式生效。")
+        Text("白名单域名排在广告规则前面走 DIRECT（直连），误拦时加这里。左滑删除。")
           .font(.footnote).foregroundColor(.secondary)
-      }
-      if focusHosts {
-        hostsSection
-        caSections
-      } else {
-        caSections
-        hostsSection
-      }
+      } header: { MaoSectionHeader("白名单（放行）") }
     }
-    .navigationTitle("HTTPS 解密")
-    .onAppear {
-      trustState = store.caTrustState()
-      prepareExports()
-    }
-    .confirmationDialog("生成新的 CA 证书？", isPresented: $confirmRegenerate) {
-      Button("生成新的 CA 证书", role: .destructive) {
-        message = store.generateCA()
-        trustState = store.caTrustState()
-        prepareExports()
-      }
-      Button("取消", role: .cancel) {}
-    } message: {
-      Text("旧证书立即失效，需要重新安装并信任新证书。")
-    }
-  }
-
-  @ViewBuilder private var caSections: some View {
-    Section {
-      if store.caCertPEM.isEmpty {
-        Button("生成 CA 证书") {
-          message = store.generateCA()
-          trustState = store.caTrustState()
-          prepareExports()
-        }
-      } else {
-        HStack(spacing: 12) {
-          Image(systemName: "doc.text.fill")
-            .font(.title2).foregroundColor(.blue)
-          VStack(alignment: .leading, spacing: 2) {
-            Text("\(store.caName) \(String(store.caSerial.prefix(8)))")
-            Text(trustState)
-              .font(.caption)
-              .foregroundColor(trustState == "系统已信任" ? .green : .orange)
-          }
-          Spacer()
-          Button("刷新") { trustState = store.caTrustState() }
-            .font(.caption)
-        }
-      }
-      if !message.isEmpty { Text(message).font(.caption) }
-    } header: { MaoSectionHeader("证书") }
-      .disabled(!masterOn)
-
-    if !store.caCertPEM.isEmpty {
-      Section {
-        Button("生成新的 CA 证书") { confirmRegenerate = true }
-          .foregroundColor(.primary)
-      } footer: {
-        Text("序列号 \(store.caSerial)")
-          .font(.caption2)
-      }
-      .disabled(!masterOn)
-
-      Section {
-        Button {
-          installCertificate()
-        } label: {
-          HStack {
-            Text("安装证书").foregroundColor(.primary)
-            Spacer()
-            Image(systemName: "chevron.right")
-              .font(.footnote).foregroundColor(.secondary)
-          }
-        }
-      } footer: {
-        Text(trustState == "系统已信任"
-          ? "CA 证书已安装且已被信任，不需要再次进行安装。"
-          : "点开后在浏览器下载描述文件，再到 设置→通用→VPN与设备管理 安装，然后在 设置→通用→关于本机→证书信任设置 打开完全信任。")
-      }
-      .disabled(!masterOn)
-
-      Section {
-        Toggle("跳过服务端证书验证", isOn: Binding(
-          get: { store.mitmSkipVerify },
-          set: { store.mitmSkipVerify = $0; store.save() }))
-        Toggle("MITM over HTTP/2", isOn: Binding(
-          get: { store.mitmHTTP2 },
-          set: { store.mitmHTTP2 = $0; store.save() }))
-        Text("使用 HTTP/2 协议进行 MITM 解密，可在高并发下优化性能。")
-          .font(.footnote).foregroundColor(.secondary)
-        Toggle("自动屏蔽 QUIC", isOn: Binding(
-          get: { store.mitmBlockQUIC },
-          set: { store.mitmBlockQUIC = $0; store.save() }))
-        Text("当 QUIC 连接（即 HTTP/3）命中 MITM 主机名列表时，自动阻止该 QUIC 连接，使得连接回退至 HTTP/2 或 HTTP/1.1，以使得其可被 MITM。")
-          .font(.footnote).foregroundColor(.secondary)
-      } header: { MaoSectionHeader("选项") }
-        .disabled(!masterOn)
-
-      Section {
-        if let crtFile {
-          ShareLink(item: crtFile) {
-            Text("将证书导出至 .crt 文件").foregroundColor(.primary)
-          }
-        }
-        if let p12File {
-          ShareLink(item: p12File) {
-            Text("将证书导出至 .p12 文件").foregroundColor(.primary)
-          }
-        }
-        Text(".p12 含私钥，不要分享给任何人。")
-          .font(.footnote).foregroundColor(.secondary)
-      }
-      .disabled(!masterOn)
-    }
-  }
-
-  private var hostsSection: some View {
-    Section {
-      ForEach(store.mitmHosts, id: \.self) { Text($0) }
-        .onDelete { store.mitmHosts.remove(atOffsets: $0); store.save() }
-      HStack {
-        TextField("*.example.com", text: $newHost).autocapitalization(.none)
-        Button("添加") {
-          let host = newHost.trimmingCharacters(in: .whitespaces)
-          if !host.isEmpty && !store.mitmHosts.contains(host) {
-            store.mitmHosts.append(host); store.save(); newHost = ""
-          }
-        }
-      }
-    } header: { MaoSectionHeader("MitM 主机名") } footer: {
-      Text("*.example.com 匹配子域名，-*.example.com 排除。只解密列表内主机名，其余流量不拦截。")
-    }
-    .disabled(!masterOn)
-  }
-
-  /// Surge 安装证书: serve the mobileconfig from a loopback
-  /// HTTP server and open it in the browser; Safari handing a
-  /// downloaded profile to the system is what starts install.
-  private func installCertificate() {
-    var err: NSError?
-    let profile = CoreMobileConfig(store.caCertPEM, store.caName, &err)
-    if let err {
-      message = err.localizedDescription
-      return
-    }
-    CertInstallServer.shared.serve(profile: profile) { url in
-      DispatchQueue.main.async {
-        if let url {
-          message = "已在浏览器打开描述文件下载"
-          UIApplication.shared.open(url)
-        } else {
-          message = "本地安装服务启动失败"
-        }
-      }
-    }
-  }
-
-  private func prepareExports() {
-    crtFile = nil
-    p12File = nil
-    guard !store.caCertPEM.isEmpty else { return }
-    let dir = FileManager.default.temporaryDirectory
-    let crt = dir.appendingPathComponent("mao-mitm-ca.crt")
-    if (try? store.caCertPEM.write(to: crt, atomically: true,
-                                   encoding: .utf8)) != nil {
-      crtFile = crt
-    }
-    var err: NSError?
-    let p12 = CoreExportP12(store.caCertPEM, store.caKeyPEM,
-                            store.caName, &err)
-    if err == nil, let data = Data(base64Encoded: p12) {
-      let file = dir.appendingPathComponent("mao-mitm-ca.p12")
-      if (try? data.write(to: file)) != nil {
-        p12File = file
-      }
-    }
-  }
-}
-
-/// One-shot loopback HTTP server for the CA profile download.
-/// Listens on an ephemeral 127.0.0.1 port, answers any GET
-/// with the mobileconfig, and stops after the download or
-/// two minutes. Loopback only: the CA profile never leaves
-/// the device over the network.
-final class CertInstallServer {
-  static let shared = CertInstallServer()
-  private var listener: NWListener?
-  private var profile = ""
-  private let queue = DispatchQueue(label: "mao.cert-install")
-
-  func serve(profile: String, ready: @escaping (URL?) -> Void) {
-    self.profile = profile
-    listener?.cancel()
-    let params = NWParameters.tcp
-    params.allowLocalEndpointReuse = true
-    params.requiredLocalEndpoint = NWEndpoint.hostPort(
-      host: NWEndpoint.Host("127.0.0.1"), port: .any)
-    guard let listener = try? NWListener(using: params) else {
-      ready(nil)
-      return
-    }
-    self.listener = listener
-    var answered = false
-    listener.stateUpdateHandler = { [weak self] state in
-      switch state {
-      case .ready:
-        if !answered, let port = listener.port {
-          answered = true
-          ready(URL(string:
-            "http://127.0.0.1:\(port.rawValue)/mao-mitm.mobileconfig"))
-        }
-      case .failed, .cancelled:
-        if !answered {
-          answered = true
-          ready(nil)
-        }
-        self?.listener = nil
-      default:
-        break
-      }
-    }
-    listener.newConnectionHandler = { [weak self] connection in
-      self?.handle(connection)
-    }
-    listener.start(queue: queue)
-    queue.asyncAfter(deadline: .now() + 120) { [weak self] in
-      self?.listener?.cancel()
-      self?.listener = nil
-    }
-  }
-
-  private func handle(_ connection: NWConnection) {
-    connection.start(queue: queue)
-    connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) {
-      [weak self] _, _, _, _ in
-      guard let self else { connection.cancel(); return }
-      let body = Data(self.profile.utf8)
-      let head = "HTTP/1.1 200 OK\r\n"
-        + "Content-Type: application/x-apple-aspen-config\r\n"
-        + "Content-Disposition: attachment; filename=\"mao-mitm.mobileconfig\"\r\n"
-        + "Content-Length: \(body.count)\r\n"
-        + "Connection: close\r\n\r\n"
-      var response = Data(head.utf8)
-      response.append(body)
-      connection.send(content: response, completion: .contentProcessed { _ in
-        connection.cancel()
-      })
+    .navigationTitle("拦截广告")
+    .task {
+      guard model.connected else { return }
+      let fetched = await model.fetchRequestHistory()
+      blockedCount = fetched.items.filter { $0.status == "blocked" }.count
     }
   }
 }
@@ -1236,7 +1070,7 @@ struct ScriptsView: View {
         Text("JavaScriptCore 真运行：$done / $notification / $persistentStore / $httpClient。面板脚本点运行看输出，定时脚本在 App 打开时按间隔跑；关闭总开关后定时脚本暂停。")
           .font(.footnote).foregroundColor(.secondary)
       }
-      ForEach(["panel", "cron", "rewrite"], id: \.self) { kind in
+      ForEach(["panel", "cron"], id: \.self) { kind in
         Section {
           ForEach(store.scripts.filter { $0.kind == kind }) { script in
             VStack(alignment: .leading, spacing: 4) {
@@ -1294,7 +1128,7 @@ struct ScriptsView: View {
     }
   }
   private func kindName(_ kind: String) -> String {
-    ["panel": "面板", "cron": "定时脚本", "rewrite": "脚本改写"][kind] ?? kind
+    ["panel": "面板", "cron": "定时脚本", "rewrite": "面板"][kind] ?? kind
   }
 }
 
@@ -1312,7 +1146,6 @@ private struct ScriptEditor: View {
         Picker("类型", selection: $script.kind) {
           Text("面板").tag("panel")
           Text("定时脚本").tag("cron")
-          Text("脚本改写").tag("rewrite")
         }
         if script.kind == "cron" {
           Stepper("间隔 \(String(script.intervalMinutes)) 分钟",
@@ -1413,7 +1246,7 @@ struct ConnectionsView: View {
         }
       } header: { MaoSectionHeader("活动连接 (\(rows.count))") }
     }
-    .navigationTitle("数据包会话")
+    .navigationTitle("连接列表")
     .task { await refresh() }
   }
   private func refresh() async {
@@ -1700,7 +1533,7 @@ struct TerminalView: View {
       var result = ""
       switch parts.first ?? "" {
       case "help":
-        result = "ping <host> / dns <host> / curl <url> / ip / date / echo <text> / clear"
+        result = "ping <host>（TCP 443 连通测试，非 ICMP）/ dns <host> / curl <url> / ip / date / echo <text> / clear"
       case "ping":
         result = await NetTools.tcpPing(host: parts.count > 1 ? parts[1] : "1.1.1.1", port: 443)
       case "dns":
@@ -1738,11 +1571,11 @@ struct GeoSiteView: View {
         Section { Text(result).font(.system(.footnote, design: .monospaced)) } header: { MaoSectionHeader("结果") }
       }
       Section {
-        Text("按当前配置的 rules 顺序匹配，CN 域名走 geosite-cn/geoip-cn 直连（规则集在核心内）。")
+        Text("按当前配置的 rules 顺序匹配域名类规则（DOMAIN/SUFFIX/KEYWORD）；GEOSITE/GEOIP/IP 类规则不在此测试范围，实际命中以最近请求的命中规则为准。")
           .font(.footnote).foregroundColor(.secondary)
       }
     }
-    .navigationTitle("GeoSite 浏览器")
+    .navigationTitle("规则命中查询")
   }
   private func check() {
     let host = domain.lowercased()
@@ -1759,7 +1592,7 @@ struct GeoSiteView: View {
       }
     }
     if lines.isEmpty {
-      lines.append("未命中自定义规则 → FINAL \(model.profile?.final ?? "Proxy")（CN 域名另有 geosite-cn 直连）")
+      lines.append("未命中域名类规则 → 继续按配置顺序走 GEOSITE/GEOIP 等规则，最后 FINAL \(model.profile?.final ?? "Proxy")")
     }
     result = lines.joined(separator: "\n")
   }
@@ -1893,8 +1726,8 @@ struct ResourcesView: View {
 }
 
 struct RemoteControllerView: View {
-  @State private var base = "http://127.0.0.1:9090"
-  @State private var secret = ""
+  @AppStorage("remote.base") private var base = "http://127.0.0.1:9090"
+  @AppStorage("remote.secret") private var secret = ""
   @State private var group = "Proxy"
   @State private var member = ""
   @State private var output = ""
@@ -1905,7 +1738,7 @@ struct RemoteControllerView: View {
           .autocapitalization(.none)
           .font(.system(.footnote, design: .monospaced))
         SecureField("secret（可选）", text: $secret)
-        Text("本机引擎开外部访问后，局域网其他设备也能用本机 IP:9090 控制。")
+        Text("控制其他设备上的 clash API。本机 Mihomo 的 9090 只听本机、App 内直打不可靠，本机切换请用策略组页；这里适合填局域网其他设备的地址。")
           .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("clash API 地址") }
       Section {

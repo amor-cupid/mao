@@ -105,3 +105,29 @@ func TestPatchClashYAMLKeepsAnchorsAndUnknown(t *testing.T) {
 		t.Errorf("groupMembers did not add to both groups\n%s", patched2)
 	}
 }
+
+func TestPatchClashYAMLNetworkSettings(t *testing.T) {
+	patched, err := PatchClashYAML(openClashLike,
+		`{"ipv6":false,"mixed-port":7891,"sniffer":false}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ipv6: false", "mixed-port: 7891", "enable: false"} {
+		if !strings.Contains(patched, want) {
+			t.Errorf("patched missing %q\n%s", want, patched)
+		}
+	}
+}
+
+func TestPatchClashYAMLPrependRules(t *testing.T) {
+	patched, err := PatchClashYAML(openClashLike,
+		`{"prependRules":["DOMAIN-SUFFIX,temp.example,DIRECT"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := strings.Index(patched, "temp.example")
+	j := strings.Index(patched, "rules:")
+	if i < 0 || j < 0 || i < j {
+		t.Errorf("temp rule not at rules head\n%s", patched)
+	}
+}

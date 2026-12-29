@@ -18,11 +18,13 @@ import (
 // Patch JSON, all fields optional:
 //
 //	{"mode":"global"}
+//	{"ipv6":true} {"mixed-port":7890} {"sniffer":true}
 //	{"dns":{...clash dns fields merged...}}
 //	{"addProxy":{...proxy mapping, replace same name...}}
 //	{"removeProxy":"name"}
 //	{"groupMembers":{"member":"x","groups":["PROXY","YouTube"]}}
 //	{"joinMainGroups":"x"}
+//	{"prependRules":["DOMAIN-SUFFIX,x.com,DIRECT"]}
 func PatchClashYAML(yamlText, patchJSON string) (string, error) {
 	var patch map[string]any
 	if err := json.Unmarshal([]byte(patchJSON), &patch); err != nil {
@@ -38,6 +40,38 @@ func PatchClashYAML(yamlText, patchJSON string) (string, error) {
 	root := doc.Content[0]
 	if mode, ok := patch["mode"].(string); ok && mode != "" {
 		setMapValue(root, "mode", scalarNode(mode))
+	}
+	// Top-level scalars the network-settings page edits. Without
+	// these, mutateProfile only changed the internal JSON and
+	// the authoritative YAML (Mihomo path) never saw the toggle
+	// (入口审计 2026-12-29: 开关点了没生效).
+	if v, ok := patch["ipv6"].(bool); ok {
+		setMapValue(root, "ipv6", anyNode(v))
+	}
+	if v, ok := patch["mixed-port"].(float64); ok {
+		setMapValue(root, "mixed-port", anyNode(int(v)))
+	}
+	if v, ok := patch["sniffer"].(bool); ok {
+		node := mapValue(root, "sniffer")
+		if node == nil || node.Kind != yaml.MappingNode {
+			node = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			setMapValue(root, "sniffer", node)
+		}
+		setMapValue(node, "enable", anyNode(v))
+	}
+	if rules, ok := patch["prependRules"].([]any); ok && len(rules) > 0 {
+		seq := mapValue(root, "rules")
+		if seq == nil || seq.Kind != yaml.SequenceNode {
+			seq = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			setMapValue(root, "rules", seq)
+		}
+		var head []*yaml.Node
+		for _, r := range rules {
+			if str, ok := r.(string); ok && str != "" {
+				head = append(head, scalarNode(str))
+			}
+		}
+		seq.Content = append(head, seq.Content...)
 	}
 	if dns, ok := patch["dns"].(map[string]any); ok {
 		node := mapValue(root, "dns")

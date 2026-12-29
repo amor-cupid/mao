@@ -203,8 +203,10 @@ struct EventsView: View {
     for (i, row) in store.events.enumerated() {
       out.append(Self.parseAppEvent(row, index: i))
     }
+    let clearedAt = store.eventsClearedAt
     for (i, line) in model.logs.split(separator: "\n").enumerated() {
-      if let e = Self.humanizeLogLine(String(line), index: i) {
+      if let e = Self.humanizeLogLine(String(line), index: i),
+        (e.date?.timeIntervalSince1970 ?? .infinity) > clearedAt {
         out.append(e)
       }
     }
@@ -245,7 +247,7 @@ struct EventsView: View {
     .navigationTitle("事件")
     .toolbar {
       Button("刷新") { model.fetchLogs() }
-      if !store.events.isEmpty {
+      if !events.isEmpty {
         Button("清空", role: .destructive) { store.clearEvents() }
       }
     }
@@ -620,8 +622,10 @@ struct RouteTableView: View {
         LabeledContent("出站模式", value: model.mode)
         LabeledContent("当前节点", value: model.selected?.name ?? "无")
         LabeledContent("当前接口", value: store.currentInterface)
-        LabeledContent("tun 地址", value: "172.19.0.1/30")
-        LabeledContent("tun 地址 v6", value: "fdfe:dcba:9876::1/126")
+        LabeledContent("引擎", value: model.engineDisplay)
+        LabeledContent("tun 地址",
+                       value: model.connectedEngine == "singbox"
+                         ? "172.19.0.1/30" : "198.18.0.1/30")
         LabeledContent("兜底 FINAL",
                        value: model.profile?.final ?? "Proxy")
       } header: { MaoSectionHeader("隧道") }
@@ -663,7 +667,7 @@ struct RouteTableView: View {
           .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("规则 (\(model.profile?.rules?.count ?? 0))") }
     }
-    .navigationTitle("路由表")
+    .navigationTitle("路由概览")
   }
 }
 

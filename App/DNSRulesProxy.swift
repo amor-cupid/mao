@@ -130,7 +130,6 @@ struct DNSSettingsView: View {
           Text("Redir-Host").tag("redir-host")
         }
         Toggle("IPv6", isOn: $ipv6)
-        Toggle("国内域名直连解析", isOn: $cnDirect)
         Toggle("遵守规则 respect-rules", isOn: $respectRules)
         Toggle("跳过证书验证 skip-cert-verify", isOn: $skipCertVerify)
         HStack {
@@ -353,9 +352,6 @@ struct RulesListView: View {
         Toggle("Fake-IP", isOn: Binding(
           get: { model.profile?.dns?.fake_ip ?? true },
           set: { model.setEnhancedMode($0 ? "fake-ip" : "redir-host") }))
-        Toggle("国内域名直连解析", isOn: Binding(
-          get: { model.profile?.dns?.cn_direct ?? true },
-          set: { model.setCNDirect($0) }))
       } header: { MaoSectionHeader("DNS") }
       Section {
         if showBuiltinGeosite {
@@ -1733,7 +1729,7 @@ struct SpeedTestFullView: View {
           model.selectGroupMember(groupTag: mainGroup, member: value)
         }
         Text(model.connected
-          ? "经当前隧道测速；切换出站后实时生效，稍等再开始。"
+          ? "经当前隧道测速；切换出站会真切换 PROXY 组选择并保存，测完不会自动切回。"
           : "未连接时测的是本地网络；先连接隧道再测节点速度。")
           .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("出站") }
@@ -2051,10 +2047,7 @@ struct NetworkSettingsView: View {
             .frame(width: 90)
             .onSubmit { saveMixedPort() }
         }
-        Toggle("局域网访问（allow-lan）", isOn: Binding(
-          get: { model.externalAccess },
-          set: { model.setExternalAccess($0) }))
-        Text("混合端口同时提供 HTTP/SOCKS5 代理入站；局域网访问开启时监听 0.0.0.0 并开放 clash API 9090。重连生效。")
+        Text("混合端口写回配置；扩展内不开放局域网监听（Mihomo 路径只听本机）。重连生效。")
           .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("混合端口") }
       Section {
@@ -2096,17 +2089,11 @@ struct NetworkSettingsView: View {
       Section {
         Toggle("域名嗅探（sniffer）", isOn: Binding(
           get: { model.profile?.sniffer ?? true },
-          set: { on in model.mutateProfile { $0["sniffer"] = on } }))
-        Toggle("拒绝 AAAA 查询", isOn: Binding(
-          get: { model.profile?.reject_aaaa ?? false },
-          set: { on in model.mutateProfile { $0["reject_aaaa"] = on } }))
-        Toggle("Happy Eyeballs", isOn: Binding(
-          get: { model.profile?.happy_eyeballs ?? true },
-          set: { on in model.mutateProfile { $0["happy_eyeballs"] = on } }))
+          set: { model.setSniffer($0) }))
         Toggle("IPv6", isOn: Binding(
           get: { model.profile?.ipv6 ?? true },
-          set: { on in model.mutateProfile { $0["ipv6"] = on } }))
-        Text("嗅探识别 TLS/HTTP 域名用于分流；拒绝 AAAA 让应用只走 IPv4；Happy Eyeballs 双栈竞速拨号（prefer IPv4 + 300ms fallback）。改后重连生效。")
+          set: { model.setIPv6($0) }))
+        Text("嗅探识别 TLS/HTTP 域名用于分流；IPv6 关闭后内核只走 IPv4。改后重连生效。")
           .font(.footnote).foregroundColor(.secondary)
       } header: { MaoSectionHeader("嗅探与协议") }
     }
@@ -2118,6 +2105,6 @@ struct NetworkSettingsView: View {
 
   private func saveMixedPort() {
     let port = Int(mixedPortText) ?? 0
-    model.mutateProfile { $0["mixed_port"] = port }
+    model.setMixedPort(port)
   }
 }

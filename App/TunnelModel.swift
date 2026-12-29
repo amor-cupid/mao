@@ -358,7 +358,6 @@ final class TunnelModel: ObservableObject {
     useSingBoxEngine && !yamlText.isEmpty
       && !FeatureStore.shared.mitmReady
       && FeatureStore.shared.enabledOverridesJSON == "[]"
-      && FeatureStore.shared.activeTempRules.isEmpty
   }
   @Published var connected = false
   @Published var connecting = false
@@ -1837,8 +1836,23 @@ final class TunnelModel: ObservableObject {
     mutateProfile { doc in
       var dns = doc["dns"] as? [String: Any] ?? [:]
       dns["fake_ip"] = on
+      dns["enhanced_mode"] = on ? "fake-ip" : "redir-host"
       doc["dns"] = dns
     }
+    // Mirror into authoritative YAML or Mihomo never sees it.
+    patchYAML(["dns": ["enhanced-mode": on ? "fake-ip" : "redir-host"]])
+  }
+  func setSniffer(_ on: Bool) {
+    mutateProfile { $0["sniffer"] = on }
+    patchYAML(["sniffer": on])
+  }
+  func setIPv6(_ on: Bool) {
+    mutateProfile { $0["ipv6"] = on }
+    patchYAML(["ipv6": on])
+  }
+  func setMixedPort(_ port: Int) {
+    mutateProfile { $0["mixed_port"] = port }
+    patchYAML(["mixed-port": port])
   }
   func setCNDirect(_ on: Bool) {
     mutateProfile { doc in
@@ -1864,7 +1878,21 @@ final class TunnelModel: ObservableObject {
         as? [String: Any],
       let dns = doc["dns"] as? [String: Any]
     else { return }
-    var clashDNS: [String: Any] = ["enable": true]
+    var clashDNS: [String: Any] = [:]
+    if let v = dns["enable"] { clashDNS["enable"] = v }
+    if let v = dns["ipv6"] { clashDNS["ipv6"] = v }
+    if let v = dns["use_hosts"] { clashDNS["use-hosts"] = v }
+    if let v = dns["use_system_hosts"] { clashDNS["use-system-hosts"] = v }
+    if let v = dns["respect_rules"] { clashDNS["respect-rules"] = v }
+    if let v = dns["skip_cert_verify"] { clashDNS["skip-cert-verify"] = v }
+    if let v = dns["direct_nameserver_follow_policy"] {
+      clashDNS["direct-nameserver-follow-policy"] = v
+    }
+    if let v = dns["fake_ip_filter_mode"] {
+      clashDNS["fake-ip-filter-mode"] = v
+    }
+    if let v = dns["listen"] { clashDNS["listen"] = v }
+    if let v = dns["user_agent"] { clashDNS["user-agent"] = v }
     if let v = dns["enhanced_mode"] { clashDNS["enhanced-mode"] = v }
     if let v = dns["fake_ip_range"] { clashDNS["fake-ip-range"] = v }
     if let v = dns["fake_ip_filter"] { clashDNS["fake-ip-filter"] = v }
@@ -2998,7 +3026,9 @@ final class TunnelModel: ObservableObject {
     }
     guard let reply,
       let items = try? JSONDecoder().decode([RequestItem].self, from: reply)
-    else { return ([], "扩展没有返回请求记录（旧版扩展？重连后再看）") }
+    else { return ([], connectedEngine == "singbox"
+        ? "当前是 sing-box 回退引擎，不记录最近请求；切回 Mihomo 后有记录"
+        : "扩展没有返回请求记录，重连后再看") }
     if items.isEmpty {
       return ([], "暂无记录：打开几个网页/App 产生流量后再看")
     }
@@ -3114,8 +3144,46 @@ final class TunnelModel: ObservableObject {
       // the kernel untouched. The extension injects tun + fd
       // via CorePrepareMihomo; here we only derive tsubasa keys
       // (64 MiB derivation belongs in the app process).
+      // 临时规则 inject into the runtime YAML copy only (never
+      // persisted): prepended so they win, engine stays Mihomo.
+      var effectiveYAML = yamlText
+      // Prepend order: temp rules > ad whitelist > ad block >
+      // module rules > user rules. Runtime copy only.
+      var lines: [String] = []
+      lines += FeatureStore.shared.activeTempRules.map { rule in
+        let target = rule.outbound == "direct" ? "DIRECT"
+          : (rule.outbound == "block" ? "REJECT" : rule.outbound)
+        return "\(rule.kind),\(rule.value),\(target)"
+      }
+      if FeatureStore.shared.adBlockOn {
+        lines += FeatureStore.shared.adWhitelist.map {
+          "DOMAIN-SUFFIX,\($0),DIRECT"
+        }
+        // category-ads-all via Prepare's GEOSITE->.mrs rewrite
+        // (async provider load: download failure never blocks
+        // start), plus local suffix fallback.
+        lines.append("GEOSITE,category-ads-all,REJECT")
+        for suffix in ["doubleclick.net", "googlesyndication.com",
+                       "googleadservices.com", "adservice.google.com",
+                       "ads.yahoo.com", "advertising.com",
+                       "adnxs.com", "criteo.com", "taboola.com",
+                       "outbrain.com", "scorecardresearch.com",
+                       "amazon-adsystem.com"] {
+          lines.append("DOMAIN-SUFFIX,\(suffix),REJECT")
+        }
+      }
+      lines += FeatureStore.shared.enabledModuleRules
+      if !lines.isEmpty {
+        if let data = try? JSONSerialization.data(
+             withJSONObject: ["prependRules": lines]),
+          let json = String(data: data, encoding: .utf8) {
+          var patchErr: NSError?
+          let patched = CorePatchClashYAML(yamlText, json, &patchErr)
+          if patchErr == nil, !patched.isEmpty { effectiveYAML = patched }
+        }
+      }
       var prepError: NSError?
-      let prepared = CorePrepareMihomo(yamlText, 0, &prepError)
+      let prepared = CorePrepareMihomo(effectiveYAML, 0, &prepError)
       if let prepError {
         error = prepError.localizedDescription
         return
@@ -3126,7 +3194,7 @@ final class TunnelModel: ObservableObject {
       // CoreInjectTunFD instead of re-running full prepare
       // in the extension, where a stall left 连接中 with
       // only "start engine=mihomo" logged (真机 2026-12-29).
-      config = yamlText
+      config = effectiveYAML
       if let data = prepared.data(using: .utf8),
         let made = try? JSONDecoder().decode([String: String].self, from: data)
       {
