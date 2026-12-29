@@ -189,35 +189,57 @@ struct TrafficStatsView: View {
 struct EventsView: View {
   @ObservedObject var model: TunnelModel
   @ObservedObject var store = FeatureStore.shared
-  private var extensionEvents: [String] {
-    let keys = ["stop reason", "selfcheck", "error", "failed",
-                "memory available", "select "]
-    return model.logs.split(separator: "\n").map(String.init)
-      .filter { line in keys.contains { line.contains($0) } }
-      .suffix(100).reversed()
+
+  struct MaoEvent: Identifiable {
+    let id: String
+    let date: Date?
+    let level: String
+    let text: String
   }
+
+  private var events: [MaoEvent] {
+    var out: [MaoEvent] = []
+    for (i, row) in store.events.enumerated() {
+      out.append(Self.parseAppEvent(row, index: i))
+    }
+    for (i, line) in model.logs.split(separator: "\n").enumerated() {
+      if let e = Self.humanizeLogLine(String(line), index: i) {
+        out.append(e)
+      }
+    }
+    return out.sorted {
+      ($0.date ?? .distantPast) > ($1.date ?? .distantPast)
+    }.prefix(200).map { $0 }
+  }
+
   var body: some View {
     List {
       Section {
-        if store.events.isEmpty {
-          Text("连接/断开/模式切换等事件会记录在这里")
-            .font(.caption).foregroundColor(.secondary)
+        if events.isEmpty {
+          Text("连接/断开/切换节点等事件会记录在这里")
+            .font(.subheadline).foregroundColor(.secondary)
         }
-        ForEach(Array(store.events.reversed().enumerated()),
-                id: \.offset) { _, row in
-          Text(row).font(.system(.caption, design: .monospaced))
+        ForEach(events) { event in
+          VStack(alignment: .leading, spacing: 4) {
+            Text(event.text).font(.body)
+            HStack(spacing: 6) {
+              Text(event.level)
+                .font(.caption2.bold())
+                .foregroundColor(.white)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Self.levelColor(event.level))
+                .cornerRadius(4)
+              if let date = event.date {
+                Text(Self.chineseDate(date))
+                  .font(.subheadline).foregroundColor(.secondary)
+              }
+            }
+          }
+          .padding(.vertical, 2)
         }
-      } header: { MaoSectionHeader("应用事件 (\(store.events.count))") }
-      Section {
-        if extensionEvents.isEmpty {
-          Text("暂无，点右上刷新拉取扩展日志")
-            .font(.caption).foregroundColor(.secondary)
-        }
-        ForEach(Array(extensionEvents.enumerated()),
-                id: \.offset) { _, row in
-          Text(row).font(.system(.caption, design: .monospaced))
-        }
-      } header: { MaoSectionHeader("扩展事件") }
+      } footer: {
+        Text("原始日志在工具页「日志簿」里。")
+      }
     }
     .navigationTitle("事件")
     .toolbar {
@@ -227,6 +249,103 @@ struct EventsView: View {
       }
     }
     .onAppear { model.fetchLogs() }
+  }
+
+  private static func levelColor(_ level: String) -> Color {
+    switch level {
+    case "ERROR": return .red
+    case "WARN": return .orange
+    default: return .green
+    }
+  }
+
+  private static func chineseDate(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "zh_CN")
+    f.dateFormat = "yyyy年M月d日 ah:mm:ss"
+    return f.string(from: date)
+  }
+
+  private static func parseAppEvent(_ row: String,
+                                    index: Int) -> MaoEvent {
+    if let bar = row.firstIndex(of: "|"),
+       let epoch = Double(row[..<bar]) {
+      return MaoEvent(id: "app\(index)",
+                      date: Date(timeIntervalSince1970: epoch),
+                      level: "INFO",
+                      text: String(row[row.index(after: bar)...]))
+    }
+    // Old rows: localized stamp + text, e.g.
+    // "29/12/2026, 11:50:44 AM 隧道已断开".
+    let parts = row.split(separator: " ", maxSplits: 3)
+    if parts.count == 4 {
+      let stamp = parts[0...2].joined(separator: " ")
+      for fmt in ["dd/MM/yyyy, h:mm:ss a", "M/d/yy, h:mm:ss a",
+                  "yyyy/M/d, h:mm:ss a"] {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = fmt
+        if let date = f.date(from: stamp) {
+          return MaoEvent(id: "app\(index)", date: date,
+                          level: "INFO", text: String(parts[3]))
+        }
+      }
+    }
+    return MaoEvent(id: "app\(index)", date: nil,
+                    level: "INFO", text: row)
+  }
+
+  // Extension log lines become plain-language events; routine
+  // lines are dropped here and stay available in the logbook.
+  private static func humanizeLogLine(_ line: String,
+                                      index: Int) -> MaoEvent? {
+    var rest = line
+    var date: Date?
+    if line.hasPrefix("["),
+       let close = line.firstIndex(of: "]") {
+      let stamp = String(line[line.index(after: line.startIndex)..<close])
+      let f = ISO8601DateFormatter()
+      date = f.date(from: stamp)
+      rest = String(line[line.index(after: close)...])
+        .trimmingCharacters(in: .whitespaces)
+    }
+    func event(_ level: String, _ text: String) -> MaoEvent {
+      MaoEvent(id: "ext\(index)", date: date, level: level, text: text)
+    }
+    if rest.hasPrefix("select "), rest.contains(" -> ") {
+      let body = rest.dropFirst(7)
+      let sides = body.components(separatedBy: " -> ")
+      if sides.count == 2 {
+        let target = sides[1].components(separatedBy: " ").first ?? sides[1]
+        return event("INFO", "策略组 \(sides[0]) 已切换到 \(target)。")
+      }
+    }
+    if rest.hasPrefix("provider "), rest.contains(" nodes") {
+      let name = rest.dropFirst(9)
+        .components(separatedBy: ":").first ?? ""
+      let count = rest.components(separatedBy: ": ").last?
+        .components(separatedBy: " ").first ?? ""
+      return event("INFO", "机场订阅 \(name) 已更新，共 \(count) 个节点。")
+    }
+    if rest.hasPrefix("stop reason") {
+      if let m = rest.range(of: "memory available "),
+         let mb = rest[m.upperBound...]
+           .components(separatedBy: " ").first {
+        return event("INFO", "隧道已停止，扩展内存可用 \(mb) MB。")
+      }
+      return event("INFO", "隧道已停止。")
+    }
+    if rest.hasPrefix("start engine") || rest == "started" {
+      return event("INFO", "隧道引擎已启动。")
+    }
+    let lower = rest.lowercased()
+    if lower.contains("error") || lower.contains("failed") {
+      return event("ERROR", "隧道出错：\(rest)")
+    }
+    if lower.contains("warn") {
+      return event("WARN", rest)
+    }
+    return nil
   }
 }
 

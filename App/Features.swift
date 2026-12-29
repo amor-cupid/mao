@@ -240,9 +240,9 @@ final class FeatureStore: ObservableObject {
   // saved captures 20 snapshots.
 
   func recordEvent(_ text: String) {
-    let stamp = DateFormatter.localizedString(
-      from: Date(), dateStyle: .short, timeStyle: .medium)
-    events.append("\(stamp) \(text)")
+    // Epoch prefix so the events page can render a Chinese date;
+    // old localized-stamp rows are still parsed there.
+    events.append("\(Int(Date().timeIntervalSince1970))|\(text)")
     if events.count > 300 { events.removeFirst(events.count - 300) }
     UserDefaults.standard.set(events, forKey: "feat.events")
   }
