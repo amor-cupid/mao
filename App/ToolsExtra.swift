@@ -350,6 +350,54 @@ struct EventsView: View {
 struct TempRulesView: View {
   @ObservedObject var model: TunnelModel
   @ObservedObject var store = FeatureStore.shared
+  @State private var showAdd = false
+  var body: some View {
+    List {
+      Section {
+        Button {
+          showAdd = true
+        } label: {
+          HStack(spacing: 12) {
+            Image(systemName: "plus.circle.fill")
+              .foregroundColor(.green)
+              .font(.title3)
+            Text("新增...").foregroundColor(.accentColor)
+          }
+        }
+      }
+      Section {
+        if store.activeTempRules.isEmpty {
+          Text("无项目").foregroundColor(.secondary)
+        } else {
+          ForEach(store.activeTempRules) { rule in
+            VStack(alignment: .leading, spacing: 2) {
+              Text("\(rule.kind),\(rule.value),\(rule.outbound)")
+                .font(.system(.body, design: .monospaced))
+              Text("到期 \(rule.expiresAt)")
+                .font(.footnote).foregroundColor(.secondary)
+            }
+          }
+          .onDelete { offsets in
+            let ids = offsets.map { store.activeTempRules[$0].id }
+            store.tempRules.removeAll { ids.contains($0.id) }
+            store.save()
+          }
+        }
+      } footer: {
+        Text("临时规则不会写入到配置，将在 mao 停止后消失。连接时排在全部规则最前面，优先命中；添加/删除后重连生效。")
+      }
+    }
+    .navigationTitle("临时规则")
+    .sheet(isPresented: $showAdd) {
+      TempRuleAddView(model: model)
+    }
+  }
+}
+
+struct TempRuleAddView: View {
+  @ObservedObject var model: TunnelModel
+  @ObservedObject var store = FeatureStore.shared
+  @Environment(\.dismiss) private var dismiss
   @State private var kind = "DOMAIN-SUFFIX"
   @State private var value = ""
   @State private var outbound = "direct"
@@ -363,66 +411,54 @@ struct TempRulesView: View {
     return list
   }
   var body: some View {
-    List {
-      Section {
-        if store.activeTempRules.isEmpty {
-          Text("暂无临时规则").font(.footnote).foregroundColor(.secondary)
-        }
-        ForEach(store.activeTempRules) { rule in
-          VStack(alignment: .leading, spacing: 2) {
-            Text("\(rule.kind),\(rule.value),\(rule.outbound)")
-              .font(.system(.footnote, design: .monospaced))
-            Text("到期 \(rule.expiresAt)")
-              .font(.footnote).foregroundColor(.secondary)
+    NavigationView {
+      Form {
+        Section {
+          Picker("类型", selection: $kind) {
+            Text("DOMAIN-SUFFIX").tag("DOMAIN-SUFFIX")
+            Text("DOMAIN").tag("DOMAIN")
+            Text("DOMAIN-KEYWORD").tag("DOMAIN-KEYWORD")
+            Text("IP-CIDR").tag("IP-CIDR")
+          }
+          TextField("值，如 example.com", text: $value)
+            .autocapitalization(.none)
+            .font(.system(.body, design: .monospaced))
+          Picker("出站", selection: $outbound) {
+            ForEach(outbounds, id: \.self) { Text($0).tag($0) }
+          }
+          Picker("有效期", selection: $hours) {
+            Text("10 分钟").tag(1.0 / 6)
+            Text("1 小时").tag(1.0)
+            Text("6 小时").tag(6.0)
+            Text("24 小时").tag(24.0)
           }
         }
-        .onDelete { offsets in
-          let ids = offsets.map { store.activeTempRules[$0].id }
-          store.tempRules.removeAll { ids.contains($0.id) }
-          store.save()
+      }
+      .navigationTitle("新增临时规则")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("取消") { dismiss() }
         }
-      } header: { MaoSectionHeader("生效中 (\(store.activeTempRules.count))") }
-      Section {
-        Picker("类型", selection: $kind) {
-          Text("DOMAIN-SUFFIX").tag("DOMAIN-SUFFIX")
-          Text("DOMAIN").tag("DOMAIN")
-          Text("DOMAIN-KEYWORD").tag("DOMAIN-KEYWORD")
-          Text("IP-CIDR").tag("IP-CIDR")
+        ToolbarItem(placement: .confirmationAction) {
+          Button("添加") {
+            let v = value.trimmingCharacters(in: .whitespaces)
+            guard !v.isEmpty else { return }
+            var rule = TempRule()
+            rule.kind = kind
+            rule.value = v
+            rule.outbound = outbound
+            rule.expiresAt = ISO8601DateFormatter().string(
+              from: Date().addingTimeInterval(hours * 3600))
+            store.tempRules.append(rule)
+            store.save()
+            store.recordEvent("添加临时规则 \(kind),\(v),\(outbound)")
+            dismiss()
+          }
+          .disabled(value.trimmingCharacters(in: .whitespaces).isEmpty)
         }
-        TextField("值，如 example.com", text: $value)
-          .autocapitalization(.none)
-          .font(.system(.footnote, design: .monospaced))
-        Picker("出站", selection: $outbound) {
-          ForEach(outbounds, id: \.self) { Text($0).tag($0) }
-        }
-        Picker("有效期", selection: $hours) {
-          Text("10 分钟").tag(1.0 / 6)
-          Text("1 小时").tag(1.0)
-          Text("6 小时").tag(6.0)
-          Text("24 小时").tag(24.0)
-        }
-        Button("添加临时规则") {
-          let v = value.trimmingCharacters(in: .whitespaces)
-          guard !v.isEmpty else { return }
-          var rule = TempRule()
-          rule.kind = kind
-          rule.value = v
-          rule.outbound = outbound
-          rule.expiresAt = ISO8601DateFormatter().string(
-            from: Date().addingTimeInterval(hours * 3600))
-          store.tempRules.append(rule)
-          store.save()
-          store.recordEvent("添加临时规则 \(kind),\(v),\(outbound)")
-          value = ""
-        }
-        .disabled(value.trimmingCharacters(in: .whitespaces).isEmpty)
-      } header: { MaoSectionHeader("添加") }
-      Section {
-        Text("临时规则在连接时排在全部规则最前面，优先命中；到期自动失效。添加/删除后重连生效。")
-          .font(.footnote).foregroundColor(.secondary)
       }
     }
-    .navigationTitle("临时规则")
   }
 }
 
