@@ -2347,6 +2347,23 @@ final class TunnelModel: ObservableObject {
     let types = UserDefaults.standard.dictionary(
       forKey: "groupTypes.v1") as? [String: String] ?? [:]
     if let t = types[group.tag] { return t }
+    if let live = liveProxies[group.tag]?.type.lowercased(), !live.isEmpty {
+      switch live {
+      case "selector": return "select"
+      case "urltest": return "url-test"
+      case "fallback": return "fallback"
+      case "loadbalance": return "load-balance"
+      case "smart": return "smart"
+      default: break
+      }
+    }
+    if let raw = yamlProxyType(group.tag)?.lowercased() {
+      switch raw {
+      case "select", "url-test", "fallback", "load-balance", "smart":
+        return raw
+      default: break
+      }
+    }
     return group.type == "urltest" ? "url-test" : "select"
   }
   func mutateProfile(_ change: (inout [String: Any]) -> Void) {
@@ -3342,6 +3359,16 @@ final class TunnelModel: ObservableObject {
           var patchErr: NSError?
           let patched = CorePatchClashYAML(effectiveYAML, json, &patchErr)
           if patchErr == nil, !patched.isEmpty { effectiveYAML = patched }
+        }
+      }
+      let geoURL = (UserDefaults.standard.string(forKey: "geoip.customURL") ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let geoAuto = UserDefaults.standard.bool(forKey: "geoip.autoUpdate")
+      if !geoURL.isEmpty || geoAuto {
+        var geoError: NSError?
+        let withGeo = CoreApplyMihomoGeoIP(effectiveYAML, geoURL, geoAuto, &geoError)
+        if geoError == nil && !withGeo.isEmpty {
+          effectiveYAML = withGeo
         }
       }
       var prepError: NSError?

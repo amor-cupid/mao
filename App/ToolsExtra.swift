@@ -5,10 +5,9 @@ import Core
 import Network
 import SwiftUI
 import UIKit
-import UserNotifications
 
 // Surge-style tools: 实时统计 / 流量统计 / 事件 / 临时规则 /
-// 已保存捕获 / WiFi 时间轴 / 路由表 / 云通知 / iPerf / 实时浮窗.
+// 已保存捕获 / WiFi 时间轴 / 路由表 / iPerf / 实时浮窗.
 // Everything here reads real state or records real data; lists
 // are capped in FeatureStore for memory.
 
@@ -668,115 +667,6 @@ struct RouteTableView: View {
       } header: { MaoSectionHeader("规则 (\(model.profile?.rules?.count ?? 0))") }
     }
     .navigationTitle("路由概览")
-  }
-}
-
-// MARK: 云通知
-// Local notification permission + iCloud key-value relay: sending
-// writes title/body/timestamp to iCloud; another device with the
-// same Apple ID opening this page (or the app) picks it up and
-// posts a local notification. No push server of our own exists,
-// so delivery is on-open, stated in the UI.
-
-struct CloudNotifyView: View {
-  @State private var title = "mao"
-  @State private var bodyText = ""
-  @State private var message = ""
-  @State private var authStatus = "未查询"
-  var body: some View {
-    List {
-      Section {
-        LabeledContent("状态", value: authStatus)
-        Button("请求通知权限") { requestAuth() }
-        Button("发一条本地通知") { postLocal(title: title, body: bodyText) }
-      } header: { MaoSectionHeader("通知权限") }
-      Section {
-        TextField("标题", text: $title)
-        TextField("内容", text: $bodyText)
-        Button("发送到我的其他设备") { sendCloud() }
-          .disabled(bodyText.isEmpty)
-        Button("检查云端新通知") { checkCloud(manual: true) }
-        Text("走 iCloud 键值同步，同一 Apple ID 的设备打开 mao 时收到并弹出本地通知；没有自建推送服务器，不是即时推送。")
-          .font(.footnote).foregroundColor(.secondary)
-      } header: { MaoSectionHeader("云通知（iCloud 同步）") }
-      if !message.isEmpty {
-        Section { Text(message).font(.caption) }
-      }
-    }
-    .navigationTitle("云通知")
-    .onAppear {
-      refreshAuth()
-      checkCloud(manual: false)
-    }
-  }
-
-  private func refreshAuth() {
-    UNUserNotificationCenter.current()
-      .getNotificationSettings { settings in
-        DispatchQueue.main.async {
-          switch settings.authorizationStatus {
-          case .authorized, .provisional: authStatus = "已授权"
-          case .denied: authStatus = "已拒绝（系统设置里打开）"
-          default: authStatus = "未请求"
-          }
-        }
-      }
-  }
-
-  private func requestAuth() {
-    UNUserNotificationCenter.current()
-      .requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
-        DispatchQueue.main.async { refreshAuth() }
-      }
-  }
-
-  private func postLocal(title: String, body: String) {
-    let content = UNMutableNotificationContent()
-    content.title = title.isEmpty ? "mao" : title
-    content.body = body.isEmpty ? "测试通知" : body
-    content.sound = .default
-    let request = UNNotificationRequest(
-      identifier: UUID().uuidString, content: content,
-      trigger: UNTimeIntervalNotificationTrigger(
-        timeInterval: 1, repeats: false))
-    UNUserNotificationCenter.current().add(request) { error in
-      DispatchQueue.main.async {
-        message = error == nil
-          ? "已排队，1 秒后弹出" : "发送失败: \(error!.localizedDescription)"
-      }
-    }
-  }
-
-  private func sendCloud() {
-    let store = NSUbiquitousKeyValueStore.default
-    store.set(title, forKey: "mao.notify.title")
-    store.set(bodyText, forKey: "mao.notify.body")
-    store.set(Date().timeIntervalSince1970, forKey: "mao.notify.at")
-    store.set(UIDevice.current.name, forKey: "mao.notify.from")
-    let ok = store.synchronize()
-    message = ok ? "已写入 iCloud，其他设备打开 mao 时收到"
-      : "已排队同步（iCloud 未就绪）"
-    FeatureStore.shared.recordEvent("发送云通知: \(bodyText)")
-  }
-
-  private func checkCloud(manual: Bool) {
-    let store = NSUbiquitousKeyValueStore.default
-    store.synchronize()
-    let at = store.double(forKey: "mao.notify.at")
-    let seen = UserDefaults.standard.double(forKey: "notify.seenAt")
-    guard at > 0, at > seen else {
-      if manual { message = "没有新通知" }
-      return
-    }
-    UserDefaults.standard.set(at, forKey: "notify.seenAt")
-    let from = store.string(forKey: "mao.notify.from") ?? ""
-    if from == UIDevice.current.name {
-      if manual { message = "最新一条是本机发的" }
-      return
-    }
-    postLocal(title: store.string(forKey: "mao.notify.title") ?? "mao",
-              body: store.string(forKey: "mao.notify.body") ?? "")
-    message = "收到来自 \(from) 的云通知，已弹出"
   }
 }
 

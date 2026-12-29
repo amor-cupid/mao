@@ -1778,48 +1778,111 @@ struct ConfigListView: View {
   @State private var renaming: ProfileEntry?
   @State private var renameText = ""
   @State private var importURL = ""
+  @State private var showURLImport = false
+  @State private var showCreateEmpty = false
+  @State private var showPasteSheet = false
   @State private var pasteText = ""
   @State private var importingFile = false
   @State private var scanning = false
   @State private var busy = false
+  @State private var openTextEditor = false
+  @State private var openVisualEditor = false
+
+  private static let isoFormatter = ISO8601DateFormatter()
+  private static let relativeFormatter: RelativeDateTimeFormatter = {
+    let f = RelativeDateTimeFormatter()
+    f.locale = Locale(identifier: "zh_CN")
+    f.unitsStyle = .full
+    return f
+  }()
+
+  private func hasRemoteSource(_ entry: ProfileEntry) -> Bool {
+    guard let url = entry.sourceURL else { return false }
+    return !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private func switchIfNeeded(_ entry: ProfileEntry) -> Bool {
+    if model.currentProfileID == entry.id { return true }
+    model.switchProfile(entry)
+    let ok = model.currentProfileID == entry.id
+    message = ok
+      ? "已切换到 \(entry.name)，重连生效"
+      : (model.error ?? "切换失败，配置未通过校验")
+    return ok
+  }
+
+  private func refreshAllSubscriptions() {
+    let subs = model.profiles.filter { hasRemoteSource($0) }
+    guard !subs.isEmpty else {
+      message = "没有可更新的订阅配置"
+      return
+    }
+    Task {
+      busy = true
+      var okCount = 0
+      var lastMsg = ""
+      for entry in subs {
+        let res = await model.updateProfile(entry)
+        lastMsg = res
+        if !res.contains("失败") { okCount += 1 }
+      }
+      busy = false
+      message = subs.count == 1
+        ? lastMsg
+        : "已刷新 \(okCount)/\(subs.count) 个订阅配置"
+    }
+  }
+
+  private func rowIcon(_ systemName: String, color: Color) -> some View {
+    Image(systemName: systemName)
+      .font(.system(size: 14, weight: .semibold))
+      .foregroundColor(.white)
+      .frame(width: 28, height: 28)
+      .background(color)
+      .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+  }
+
+  private func actionRow(_ title: String, icon: String, color: Color) -> some View {
+    HStack(spacing: 12) {
+      rowIcon(icon, color: color)
+      Text(title)
+        .foregroundColor(.accentColor)
+      Spacer()
+    }
+    .contentShape(Rectangle())
+  }
 
   var body: some View {
     List {
+      // MARK: - 配置文件
       Section {
         if model.profiles.isEmpty {
           Text("还没有保存的配置，用下面方式创建或导入。")
             .font(.footnote).foregroundColor(.secondary)
         }
         ForEach(model.profiles) { entry in
+          let isCurrent = entry.id == model.currentProfileID
+          let isSub = hasRemoteSource(entry)
           HStack(spacing: 10) {
-            Image(systemName: entry.id == model.currentProfileID
-              ? "checkmark.circle.fill" : "circle")
-              .foregroundColor(entry.id == model.currentProfileID
-                ? .green : .secondary)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
               Text(entry.name)
-              Text("更新于 \(formatted(entry.updatedAt))"
-                + (entry.sourceURL != nil ? " · 订阅" : ""))
-                .font(.footnote).foregroundColor(.secondary)
+                .font(.body)
+                .foregroundColor(.primary)
+                .lineLimit(1)
+              Text((isSub ? "最后更新：" : "最后修改：") + formattedRelative(entry.updatedAt))
+                .font(.footnote)
+                .foregroundColor(.secondary)
             }
             Spacer()
-            if entry.sourceURL != nil {
-              Button("更新") {
-                Task {
-                  busy = true
-                  message = await model.updateProfile(entry)
-                  busy = false
-                }
-              }
-              .font(.caption).buttonStyle(.borderless).disabled(busy)
+            if isCurrent {
+              Image(systemName: "checkmark")
+                .font(.body.weight(.semibold))
+                .foregroundColor(.accentColor)
             }
           }
           .contentShape(Rectangle())
           .onTapGesture {
-            model.switchProfile(entry)
-            message = model.currentProfileID == entry.id
-              ? "已切换到 \(entry.name)，重连生效"
-              : (model.error ?? "切换失败，配置未通过校验")
+            _ = switchIfNeeded(entry)
           }
           .swipeActions(edge: .trailing) {
             Button("删除", role: .destructive) {
@@ -1834,76 +1897,190 @@ struct ConfigListView: View {
           }
           .contextMenu {
             Button {
+              if switchIfNeeded(entry) { openTextEditor = true }
+            } label: {
+              Label("编辑", systemImage: "pencil")
+            }
+            Button {
+              if switchIfNeeded(entry) { openVisualEditor = true }
+            } label: {
+              Label("可视化编辑器", systemImage: "face.smiling")
+            }
+            Button {
+              renaming = entry
+              renameText = entry.name
+            } label: {
+              Label("重命名", systemImage: "character.cursor.ibeam")
+            }
+            if isSub {
+              Button {
+                Task {
+                  busy = true
+                  message = await model.updateProfile(entry)
+                  busy = false
+                }
+              } label: {
+                Label("更新订阅", systemImage: "arrow.clockwise")
+              }
+            }
+            Button {
               model.duplicateProfile(entry)
-            } label: { Label("复制配置", systemImage: "doc.on.doc") }
+            } label: {
+              Label("复制", systemImage: "doc.on.doc")
+            }
             ShareLink(item: entry.text) {
               Label("导出 YAML", systemImage: "square.and.arrow.up")
             }
-            if entry.sourceURL != nil {
-              Button {
-                Task { message = await model.updateProfile(entry) }
-              } label: { Label("更新订阅", systemImage: "arrow.clockwise") }
+            Divider()
+            Button(role: .destructive) {
+              model.deleteProfile(entry)
+            } label: {
+              Label("删除", systemImage: "trash")
             }
           }
         }
-      } header: { MaoSectionHeader("全部配置（\(model.profiles.count)）") }
-      Section {
-        TextField("新配置名称", text: $newName)
-        Button("创建空配置") {
-          model.createEmptyProfile(name: newName)
-          newName = ""
-          message = "空配置已创建并切换，用可视化编辑器加节点"
-        }
-        Button("保存当前为新配置") {
-          model.saveCurrentAsProfile(name: newName)
-          newName = ""
-          message = "已保存"
-        }
-      } header: { MaoSectionHeader("创建") }
-      Section {
-        TextField("https://… 订阅或配置 URL", text: $importURL)
-          .autocapitalization(.none).font(.footnote)
-        Button(busy ? "下载中…" : "从 URL 导入") {
-          Task {
-            busy = true
-            message = await model.importFromURL(importURL, name: newName)
-            busy = false
-          }
-        }
-        .disabled(importURL.isEmpty || busy)
-      } header: { MaoSectionHeader("订阅链接创建 / URL 导入") }
+      } header: {
+        MaoSectionHeader("配置文件")
+      }
+
+      // MARK: - 导入
       Section {
         Button {
-          importingFile = true
-        } label: { Label("文件导入（YAML / JSON）", systemImage: "folder") }
+          importURL = ""
+          newName = ""
+          showURLImport = true
+        } label: {
+          actionRow("从 URL 下载", icon: "arrow.down.doc.fill", color: .indigo)
+        }
         Button {
           scanning = true
-        } label: { Label("二维码导入（节点或配置 URL）", systemImage: "qrcode.viewfinder") }
-        TextEditor(text: $pasteText)
-          .font(.system(.footnote, design: .monospaced))
-          .frame(minHeight: 90)
-        Button("粘贴导入并切换") {
-          message = model.importAny(pasteText, name: newName)
-          pasteText = ""
+        } label: {
+          actionRow("从二维码下载", icon: "qrcode.viewfinder", color: .indigo)
         }
-        .disabled(pasteText.isEmpty)
-      } header: { MaoSectionHeader("导入") }
+        Button {
+          importingFile = true
+        } label: {
+          actionRow("从文件中导入", icon: "square.and.arrow.down.fill", color: .indigo)
+        }
+        Button {
+          pasteText = ""
+          newName = ""
+          showPasteSheet = true
+        } label: {
+          actionRow("粘贴导入", icon: "doc.on.clipboard.fill", color: .purple)
+        }
+      } header: {
+        MaoSectionHeader("导入")
+      }
+
+      // MARK: - 编辑
       Section {
         NavigationLink(destination: ConfigTextEditorView(model: model)) {
-          Label("文本编辑（YAML）", systemImage: "doc.text")
+          actionRow("编辑", icon: "square.and.pencil", color: .blue)
         }
         NavigationLink(destination: VisualEditorView(model: model)) {
-          Label("可视化编辑器", systemImage: "slider.horizontal.3")
+          actionRow("可视化编辑器", icon: "face.smiling.fill", color: .blue)
         }
+      } header: {
+        MaoSectionHeader("编辑")
+      }
+
+      // MARK: - 创建
+      Section {
+        Button {
+          importURL = ""
+          newName = ""
+          showURLImport = true
+        } label: {
+          actionRow("从服务提供商链接创建", icon: "link.badge.plus", color: .teal)
+        }
+        Button {
+          newName = ""
+          showCreateEmpty = true
+        } label: {
+          actionRow("创建一个空的配置文件", icon: "doc.badge.plus", color: .teal)
+        }
+        Button {
+          model.saveCurrentAsProfile(name: "")
+          message = "已复制当前配置"
+        } label: {
+          actionRow("复制当前配置", icon: "plus.square.on.square.fill", color: .green)
+        }
+      } header: {
+        MaoSectionHeader("创建")
+      }
+
+      // MARK: - 导出
+      Section {
         ShareLink(item: model.yamlText) {
-          Label("导出当前配置（YAML）", systemImage: "square.and.arrow.up")
+          actionRow("导出", icon: "square.and.arrow.up.fill", color: .orange)
         }
-      } header: { MaoSectionHeader("编辑当前配置") }
+      } header: {
+        MaoSectionHeader("导出")
+      }
+
       if !message.isEmpty {
-        Section { Text(message).font(.caption) }
+        Section {
+          Text(message)
+            .font(.caption)
+            .foregroundColor(.secondary)
+        }
       }
     }
-    .navigationTitle("配置文件")
+    .navigationTitle("配置列表")
+    .toolbar {
+      ToolbarItem(placement: .navigationBarTrailing) {
+        Button {
+          refreshAllSubscriptions()
+        } label: {
+          if busy {
+            ProgressView()
+          } else {
+            Image(systemName: "arrow.clockwise")
+          }
+        }
+        .disabled(busy)
+        .accessibilityLabel("更新全部订阅配置")
+      }
+    }
+    .background(
+      Group {
+        NavigationLink(
+          destination: ConfigTextEditorView(model: model),
+          isActive: $openTextEditor
+        ) { EmptyView() }
+        NavigationLink(
+          destination: VisualEditorView(model: model),
+          isActive: $openVisualEditor
+        ) { EmptyView() }
+      }
+      .hidden()
+    )
+    .alert("从 URL 下载配置", isPresented: $showURLImport) {
+      TextField("https://… 订阅或配置链接", text: $importURL)
+        .autocapitalization(.none)
+      TextField("配置名称（可选）", text: $newName)
+      Button("下载") {
+        let url = importURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return }
+        Task {
+          busy = true
+          message = await model.importFromURL(url, name: name)
+          busy = false
+        }
+      }
+      Button("取消", role: .cancel) {}
+    }
+    .alert("创建空配置", isPresented: $showCreateEmpty) {
+      TextField("配置名称（可选）", text: $newName)
+      Button("创建") {
+        model.createEmptyProfile(name: newName)
+        newName = ""
+        message = "空配置已创建并切换，可用可视化编辑器加节点"
+      }
+      Button("取消", role: .cancel) {}
+    }
     .alert("重命名配置", isPresented: Binding(
       get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
       TextField("名称", text: $renameText)
@@ -1914,6 +2091,37 @@ struct ConfigListView: View {
         renaming = nil
       }
       Button("取消", role: .cancel) { renaming = nil }
+    }
+    .sheet(isPresented: $showPasteSheet) {
+      NavigationView {
+        Form {
+          Section {
+            TextField("配置名称（可选）", text: $newName)
+          }
+          Section {
+            TextEditor(text: $pasteText)
+              .font(.system(.footnote, design: .monospaced))
+              .frame(minHeight: 240)
+          } header: {
+            Text("YAML 或 JSON 内容")
+          }
+        }
+        .navigationTitle("粘贴导入")
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("取消") { showPasteSheet = false }
+          }
+          ToolbarItem(placement: .confirmationAction) {
+            Button("导入") {
+              message = model.importAny(pasteText, name: newName)
+              pasteText = ""
+              newName = ""
+              showPasteSheet = false
+            }
+            .disabled(pasteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          }
+        }
+      }
     }
     .fileImporter(isPresented: $importingFile,
                   allowedContentTypes: [.json, .plainText, .yaml]) { result in
@@ -1932,7 +2140,11 @@ struct ConfigListView: View {
           scanning = false
           let text = code.trimmingCharacters(in: .whitespacesAndNewlines)
           if text.hasPrefix("http://") || text.hasPrefix("https://") {
-            Task { message = await model.importFromURL(text, name: newName) }
+            Task {
+              busy = true
+              message = await model.importFromURL(text, name: newName)
+              busy = false
+            }
           } else if text.contains("://") {
             message = model.addProfileNode(link: text, meta: [:])
               ? "扫码节点已加入当前配置" : (model.error ?? "节点添加失败")
@@ -1950,13 +2162,11 @@ struct ConfigListView: View {
     }
   }
 
-  private func formatted(_ iso: String) -> String {
-    guard let date = ISO8601DateFormatter().date(from: iso) else {
+  private func formattedRelative(_ iso: String) -> String {
+    guard let date = Self.isoFormatter.date(from: iso) else {
       return iso.isEmpty ? "未知" : iso
     }
-    let formatter = DateFormatter()
-    formatter.dateFormat = "yyyy-MM-dd HH:mm"
-    return formatter.string(from: date)
+    return Self.relativeFormatter.localizedString(for: date, relativeTo: Date())
   }
 }
 

@@ -130,35 +130,96 @@ private struct HomeView: View {
   @State private var exitError = ""
   @State private var fetchingExit = false
   @State private var exitForNode = ""
+  @State private var homeTab = 0
   @Environment(\.scenePhase) private var scenePhase
 
   var body: some View {
     NavigationView {
-      ScrollView {
-        LazyVStack(spacing: 10) {
-          header
-          connectCard
-          outboundModeCard
-          dnsCard
-          modulesCard
-          captureCard
-          mitmCard
-          rewriteCard
-          adBlockCard
-          meshCard
-          subscriptionCard
-          exitCard
-          networkCard
-          if let error = model.error {
-            Text(error).font(.footnote).foregroundColor(.red)
-              .frame(maxWidth: .infinity, alignment: .leading)
-          }
+      VStack(spacing: 0) {
+        header
+          .padding(.horizontal, 14)
+          .padding(.top, 10)
+          .padding(.bottom, 6)
+        homeTabBar
+        Divider()
+        TabView(selection: $homeTab) {
+          generalTabPage.tag(0)
+          captureTabPage.tag(1)
+          modifyTabPage.tag(2)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .tabViewStyle(.page(indexDisplayMode: .never))
       }
       .background(Color(uiColor: .systemGroupedBackground))
       .navigationBarHidden(true)
+    }
+  }
+
+  private var homeTabBar: some View {
+    let titles = ["通用", "捕获", "修改"]
+    return HStack(spacing: 22) {
+      ForEach(titles.indices, id: \.self) { idx in
+        Button {
+          withAnimation(.easeInOut(duration: 0.2)) { homeTab = idx }
+        } label: {
+          VStack(spacing: 7) {
+            Text(titles[idx])
+              .font(.subheadline.weight(homeTab == idx ? .semibold : .regular))
+              .foregroundColor(homeTab == idx ? .accentColor : .secondary)
+            Rectangle()
+              .fill(homeTab == idx ? Color.accentColor : Color.clear)
+              .frame(height: 2)
+          }
+          .fixedSize(horizontal: true, vertical: false)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+      Spacer()
+    }
+    .padding(.horizontal, 16)
+    .padding(.top, 4)
+  }
+
+  private var generalTabPage: some View {
+    ScrollView {
+      LazyVStack(spacing: 10) {
+        connectCard
+        outboundModeCard
+        dnsCard
+        meshCard
+        subscriptionCard
+        exitCard
+        networkCard
+        if let error = model.error {
+          Text(error).font(.footnote).foregroundColor(.red)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 10)
+    }
+  }
+
+  private var captureTabPage: some View {
+    ScrollView {
+      LazyVStack(spacing: 10) {
+        captureCard
+        mitmCard
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 10)
+    }
+  }
+
+  private var modifyTabPage: some View {
+    ScrollView {
+      LazyVStack(spacing: 10) {
+        rewriteCard
+        modulesCard
+        adBlockCard
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 10)
     }
   }
 
@@ -229,18 +290,14 @@ private struct HomeView: View {
     ModuleCard(icon: "arrow.triangle.branch", title: "出站模式",
                color: .blue, desc: nil, toggle: nil) {
       VStack(alignment: .leading, spacing: 0) {
-        modeRow("direct", "直接连接", "所有请求直连，不走代理")
+        modeRow("direct", "直接连接")
         Button { model.setGlobalProxy() } label: {
           HStack(spacing: 12) {
             Image(systemName: "checkmark")
               .font(.headline).foregroundColor(.primary)
               .opacity(model.mode == "global" ? 1 : 0)
               .frame(width: 22)
-            VStack(alignment: .leading, spacing: 2) {
-              Text("全局代理").font(.title3).foregroundColor(.primary)
-              Text("所有请求走 \(model.globalOutbound) 组")
-                .font(.subheadline).foregroundColor(.secondary)
-            }
+            Text("全局代理").font(.title3).foregroundColor(.primary)
             Spacer()
           }
           .padding(.vertical, 10)
@@ -251,7 +308,7 @@ private struct HomeView: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        modeRow("rule", "规则模式", "使用规则系统决定如何处理请求")
+        modeRow("rule", "规则模式")
       }
       ModuleButtons {
         ModuleLink("代理服务器") { ProxyListView(model: model) }
@@ -260,20 +317,14 @@ private struct HomeView: View {
     }
   }
 
-  private func modeRow(_ mode: String, _ title: String,
-                       _ desc: String) -> some View {
+  private func modeRow(_ mode: String, _ title: String) -> some View {
     Button { model.setMode(mode) } label: {
       HStack(spacing: 12) {
         Image(systemName: "checkmark")
           .font(.headline).foregroundColor(.primary)
           .opacity(model.mode == mode ? 1 : 0)
           .frame(width: 22)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(title).font(.title3)
-          if model.mode == mode {
-            Text(desc).font(.subheadline).foregroundColor(.secondary)
-          }
-        }
+        Text(title).font(.title3)
         Spacer()
       }
       .padding(.vertical, 10)
@@ -1053,6 +1104,7 @@ private struct GroupDetailView: View {
   let groupTag: String
   @State private var detailMember: String?
   @State private var editMember: String?
+  @State private var isExpanded = true
   var group: ProfileDoc.Group? {
     model.profile?.groups?.first { $0.tag == groupTag }
   }
@@ -1063,14 +1115,27 @@ private struct GroupDetailView: View {
         let current = model.groupCurrent(group)
         VStack(alignment: .leading, spacing: 12) {
           HStack(spacing: 10) {
-            GroupIconView(model: model, tag: group.tag, size: 36)
-            VStack(alignment: .leading, spacing: 2) {
-              Text(group.tag).font(.headline)
-              Text(current ?? "")
-                .font(.footnote).foregroundColor(.secondary)
-                .lineLimit(1)
+            Button {
+              withAnimation(.easeInOut(duration: 0.2)) { isExpanded.toggle() }
+            } label: {
+              HStack(spacing: 10) {
+                GroupIconView(model: model, tag: group.tag, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                  HStack(spacing: 6) {
+                    Text(group.tag).font(.headline).foregroundColor(.primary)
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                      .font(.caption.weight(.semibold))
+                      .foregroundColor(.secondary)
+                  }
+                  Text(current ?? "")
+                    .font(.footnote).foregroundColor(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+              }
+              .contentShape(Rectangle())
             }
-            Spacer()
+            .buttonStyle(.plain)
             Menu {
               ForEach(
                 [("select", "手动选择"), ("url-test", "自动测速"),
@@ -1090,9 +1155,9 @@ private struct GroupDetailView: View {
                 }
               }
             } label: {
-              Text(["select": "手动", "url-test": "自动",
-                    "fallback": "故障转移", "load-balance": "负载均衡",
-                    "smart": "Smart"][model.yamlGroupType(group)] ?? "手动")
+              Text(["select": "Selector", "url-test": "URLTest",
+                    "fallback": "Fallback", "load-balance": "LoadBalance",
+                    "smart": "Smart"][model.yamlGroupType(group)] ?? "Selector")
                 .font(.caption)
             }
             .buttonStyle(.bordered)
@@ -1104,24 +1169,31 @@ private struct GroupDetailView: View {
             .buttonStyle(.bordered)
             .accessibilityLabel("全部测速")
           }
-          Text(group.type == "urltest"
-            ? "自动测速选最快 · \(members.count) 个成员 · 点卡片测速，长按更多 · 右上可切手动"
-            : "点卡片切换 · \(members.count) 个成员 · 长按更多")
-            .font(.footnote).foregroundColor(.secondary)
-          if members.isEmpty {
-            Text(model.connected
-              ? "组内暂无节点，机场订阅可能还没拉到，看工具页日志 provider 行"
-              : "组内暂无节点，先拉取机场订阅或连接后查看")
+          if isExpanded {
+            let groupKind = model.yamlGroupType(group)
+            Text(groupKind == "fallback"
+              ? "故障转移按顺序 · \(members.count) 个成员 · 点卡片测速，长按更多 · 右上可切手动"
+              : (groupKind == "load-balance"
+                ? "负载均衡分流 · \(members.count) 个成员 · 点卡片测速，长按更多 · 右上可切手动"
+                : (group.type == "urltest"
+                  ? "自动测速选最快 · \(members.count) 个成员 · 点卡片测速，长按更多 · 右上可切手动"
+                  : "点卡片切换 · \(members.count) 个成员 · 长按更多")))
               .font(.footnote).foregroundColor(.secondary)
-          }
-          LazyVGrid(
-            columns: [GridItem(.flexible(), spacing: 12),
-                      GridItem(.flexible(), spacing: 12)],
-            spacing: 12
-          ) {
-            ForEach(members, id: \.self) { member in
-              memberCard(group: group, member: member,
-                         isCurrent: current == member)
+            if members.isEmpty {
+              Text(model.connected
+                ? "组内暂无节点，机场订阅可能还没拉到，看工具页日志 provider 行"
+                : "组内暂无节点，先拉取机场订阅或连接后查看")
+                .font(.footnote).foregroundColor(.secondary)
+            }
+            LazyVGrid(
+              columns: [GridItem(.flexible(), spacing: 12),
+                        GridItem(.flexible(), spacing: 12)],
+              spacing: 12
+            ) {
+              ForEach(Array(members.enumerated()), id: \.offset) { _, member in
+                memberCard(group: group, member: member,
+                           isCurrent: current == member)
+              }
             }
           }
           if !model.delayStatus.isEmpty {
@@ -1460,10 +1532,6 @@ private struct ToolsView: View {
                     icon: "antenna.radiowaves.left.and.right",
                     color: .purple)
           }
-          NavigationLink(destination: CloudNotifyView()) {
-            ToolRow(title: "云通知（iCloud）", icon: "icloud.and.arrow.up.fill",
-                    color: .sky)
-          }
           NavigationLink(destination: EventsView(model: model)) {
             ToolRow(title: "事件", icon: "bell.badge.fill", color: .pink)
           }
@@ -1767,16 +1835,114 @@ private struct ConfigView: View {
 
 private struct LogsView: View {
   @ObservedObject var model: TunnelModel
+  @State private var query = ""
+  @State private var level = "ALL"
+  @State private var copied = false
+  private let levels = ["ALL", "DEBUG", "INFO", "WARN", "ERROR"]
+
+  private var filteredLines: [String] {
+    let raw = model.logs
+      .split(separator: "\n", omittingEmptySubsequences: true)
+      .map(String.init)
+      .reversed()
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return raw.filter { line in
+      let upper = line.uppercased()
+      let levelOK: Bool
+      if level == "ALL" {
+        levelOK = true
+      } else if level == "WARN" {
+        levelOK = upper.contains("WARN") || upper.contains("WARNING")
+      } else if level == "ERROR" {
+        levelOK = upper.contains("ERROR") || upper.contains("ERR ") || upper.contains("FATAL")
+      } else {
+        levelOK = upper.contains(level)
+      }
+      if !levelOK { return false }
+      if q.isEmpty { return true }
+      return line.lowercased().contains(q)
+    }
+  }
+
+  private func lineColor(_ line: String) -> Color {
+    let upper = line.uppercased()
+    if upper.contains("ERROR") || upper.contains("ERR ") || upper.contains("FATAL") {
+      return .red
+    }
+    if upper.contains("WARN") || upper.contains("WARNING") {
+      return .orange
+    }
+    if upper.contains("DEBUG") {
+      return .secondary
+    }
+    return .primary
+  }
+
   var body: some View {
+    let lines = filteredLines
     ScrollView {
-      Text(model.logs.isEmpty ? "点右上刷新拉取核心日志" : model.logs)
-        .font(.system(.footnote, design: .monospaced))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        .textSelection(.enabled)
+      if lines.isEmpty {
+        Text(model.logs.isEmpty ? "点右上刷新拉取核心日志" : "没有匹配的日志")
+          .font(.footnote)
+          .foregroundColor(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding()
+      } else {
+        LazyVStack(alignment: .leading, spacing: 6) {
+          ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+            Text(line)
+              .font(.system(.caption, design: .monospaced))
+              .foregroundColor(lineColor(line))
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .textSelection(.enabled)
+            Divider()
+          }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+      }
     }
     .navigationTitle("日志簿")
-    .toolbar { Button("刷新") { model.fetchLogs() } }
+    .navigationBarTitleDisplayMode(.inline)
+    .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索日志")
+    .toolbar {
+      ToolbarItemGroup(placement: .topBarTrailing) {
+        Menu {
+          ForEach(levels, id: \.self) { lv in
+            Button {
+              level = lv
+            } label: {
+              HStack {
+                Text(lv)
+                if level == lv { Image(systemName: "checkmark") }
+              }
+            }
+          }
+        } label: {
+          Text(level).font(.caption.bold())
+        }
+        Button {
+          UIPasteboard.general.string = lines.joined(separator: "\n")
+          copied = true
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+        } label: {
+          Image(systemName: copied ? "checkmark" : "doc.on.doc")
+        }
+        .disabled(lines.isEmpty)
+        Button {
+          model.logs = ""
+          copied = false
+        } label: {
+          Image(systemName: "trash")
+        }
+        .disabled(model.logs.isEmpty)
+        Button {
+          model.fetchLogs()
+        } label: {
+          Image(systemName: "arrow.clockwise")
+        }
+      }
+    }
     .onAppear { model.fetchLogs() }
   }
 }
@@ -1846,11 +2012,8 @@ private struct SettingsView: View {
     NavigationView {
       List {
         Section {
-          NavigationLink(destination: ConfigView(model: model)) {
-            ToolRow(title: "配置文件编辑", icon: "doc.fill", color: .green)
-          }
           NavigationLink(destination: ProfilesView(model: model)) {
-            ToolRow(title: "多配置管理", icon: "doc.on.doc.fill", color: .teal)
+            ToolRow(title: "配置列表", icon: "doc.on.doc.fill", color: .teal)
           }
           NavigationLink(destination: SyncView(model: model)) {
             ToolRow(title: "配置同步", icon: "icloud.fill", color: .blue)
@@ -1907,6 +2070,9 @@ private struct SettingsView: View {
           }
           NavigationLink(destination: DNSSettingsView(model: model)) {
             ToolRow(title: "DNS 设置", icon: "network", color: .teal)
+          }
+          NavigationLink(destination: GeoIPSettingsView()) {
+            ToolRow(title: "GeoIP 数据库", icon: "globe.asia.australia.fill", color: .blue)
           }
           NavigationLink(destination: ProxyListView(model: model)) {
             ToolRow(title: "代理节点", icon: "paperplane.fill", color: .orange)
@@ -1979,5 +2145,129 @@ private struct SyncView: View {
       }
     }
     .navigationTitle("配置同步")
+  }
+}
+
+// MARK: GeoIP 数据库
+
+private struct GeoIPSettingsView: View {
+  private static let defaultURL = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country-lite.mmdb"
+  @AppStorage("geoip.customURL") private var customURL = ""
+  @AppStorage("geoip.autoUpdate") private var autoUpdate = false
+  @AppStorage("geoip.lastUpdated") private var lastUpdated: Double = 0
+  @State private var updating = false
+  @State private var statusMessage = ""
+  @State private var isError = false
+
+  private var lastUpdatedText: String {
+    guard lastUpdated > 0 else { return "从未更新" }
+    let fmt = DateFormatter()
+    fmt.dateFormat = "yyyy-MM-dd HH:mm"
+    return fmt.string(from: Date(timeIntervalSince1970: lastUpdated))
+  }
+
+  var body: some View {
+    List {
+      Section {
+        LabeledContent("最后更新", value: lastUpdatedText)
+        Button {
+          Task { await updateGeoIP() }
+        } label: {
+          HStack(spacing: 8) {
+            if updating {
+              ProgressView()
+                .controlSize(.small)
+            }
+            Text(updating ? "正在下载..." : "现在更新...")
+          }
+        }
+        .disabled(updating)
+        if !statusMessage.isEmpty {
+          Text(statusMessage)
+            .font(.footnote)
+            .foregroundColor(isError ? .red : .secondary)
+        }
+      } header: {
+        MaoSectionHeader("GEOIP 数据库")
+      } footer: {
+        Text("按需下载轻量 Country.mmdb 到共享目录，不内置进 IPA，节省安装包体积与运行内存。")
+      }
+
+      Section {
+        TextField(Self.defaultURL, text: $customURL)
+          .font(.footnote.monospaced())
+          .autocapitalization(.none)
+          .disableAutocorrection(true)
+          .keyboardType(.URL)
+        Toggle("自动更新", isOn: $autoUpdate)
+      } header: {
+        MaoSectionHeader("自定义 GEOIP 数据库 URL")
+      } footer: {
+        Text("开启后将每周自动更新 GeoIP 数据库（geox-url / geo-auto-update）。")
+      }
+    }
+    .navigationTitle("GeoIP 数据库")
+    .navigationBarTitleDisplayMode(.inline)
+  }
+
+  private func destinationFileURL() -> URL {
+    let fm = FileManager.default
+    let base: URL
+    if let shared = Shared.sharedContainer {
+      base = shared.appendingPathComponent("maovpn", isDirectory: true)
+    } else if let appSup = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+      base = appSup.appendingPathComponent("maovpn", isDirectory: true)
+    } else {
+      base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+    }
+    try? fm.createDirectory(at: base, withIntermediateDirectories: true)
+    return base.appendingPathComponent("Country.mmdb")
+  }
+
+  @MainActor
+  private func updateGeoIP() async {
+    let raw = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    let targetString = raw.isEmpty ? Self.defaultURL : raw
+    guard let url = URL(string: targetString),
+          let scheme = url.scheme?.lowercased(),
+          scheme == "http" || scheme == "https" else {
+      isError = true
+      statusMessage = "URL 无效，请输入 http/https 链接"
+      return
+    }
+    updating = true
+    isError = false
+    statusMessage = ""
+    defer { updating = false }
+    do {
+      let (tempURL, response) = try await URLSession.shared.download(from: url)
+      defer { try? FileManager.default.removeItem(at: tempURL) }
+      guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        isError = true
+        statusMessage = "下载失败（HTTP \(code)）"
+        return
+      }
+      let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+      let bytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+      guard bytes > 0 else {
+        isError = true
+        statusMessage = "下载失败：文件为空"
+        return
+      }
+      let dest = destinationFileURL()
+      let fm = FileManager.default
+      if fm.fileExists(atPath: dest.path) {
+        try fm.removeItem(at: dest)
+      }
+      try fm.moveItem(at: tempURL, to: dest)
+      lastUpdated = Date().timeIntervalSince1970
+      let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+      isError = false
+      statusMessage = "已更新（\(sizeStr)）"
+    } catch {
+      isError = true
+      statusMessage = "下载失败：\(error.localizedDescription)"
+    }
   }
 }
