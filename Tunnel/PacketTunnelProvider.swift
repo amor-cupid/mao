@@ -1,5 +1,6 @@
 import Core
 import Foundation
+import JavaScriptCore
 import Network
 import NetworkExtension
 import os
@@ -51,6 +52,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   private var providerRetryActive = false
   private var providerRetryInFlight = false
   private let providerRetryDelays: [TimeInterval] = [5, 20, 60]
+  private let providerCacheLock = NSLock()
+  private var providerByNode: [String: String] = [:]
+  private var providerCacheTime = Date.distantPast
+  private lazy var scriptRunner = TunnelScriptRunner { [weak self] msg in
+    self?.appendLog(msg)
+  }
   private var minAvailableMB = Int.max
   private var startAvailableMB = 0
   private static let stampFormatter = ISO8601DateFormatter()
@@ -174,6 +181,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     providerRetryActive = false
     providerRetryWork?.cancel()
     providerRetryWork = nil
+    providerCacheLock.lock()
+    providerByNode.removeAll()
+    providerCacheTime = .distantPast
+    providerCacheLock.unlock()
     // Record why we stopped: user stop vs system kill look identical
     // from the app otherwise. reason 2 = userInitiated, 7 =
     // connectionFailed, 8 = configurationDisabled, etc.
@@ -182,8 +193,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     DispatchQueue.global(qos: .userInitiated).async {
       switch self.engine {
       case "tsubasa": CoreStopTsubasa()
-      case "mihomo": CoreStopMitM(); CoreStopMihomo()
-      case "singbox": CoreStopMitM(); CoreStopTsubasaProxy(); CoreStopSingBox()
+      case "mihomo": CoreStopMitM(); CoreSetMitMScriptRunner(nil); CoreStopMihomo()
+      case "singbox": CoreStopMitM(); CoreSetMitMScriptRunner(nil); CoreStopTsubasaProxy(); CoreStopSingBox()
       default: break
       }
       completionHandler()
@@ -203,6 +214,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       case "closeConnections": self.closeConnections(completionHandler: completionHandler)
       case "connections": self.listConnections(completionHandler: completionHandler)
       case "proxies": self.listProxies(completionHandler: completionHandler)
+      case "providers": self.listProviders(completionHandler: completionHandler)
       case "select": self.selectOutbound(group: request.tag ?? "", member: request.url ?? "", completionHandler: completionHandler)
       case "selfcheck": self.selfCheck(completionHandler: completionHandler)
       case "mitmStats": completionHandler?(CoreMitMStats().data(using: .utf8))
@@ -276,6 +288,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     var request = URLRequest(url: url)
     request.timeoutInterval = 5
     URLSession.shared.dataTask(with: request) { data, _, _ in
+      completionHandler?(data)
+    }.resume()
+  }
+
+  /// Live proxy-providers list for the app: GET /providers/proxies
+  /// so airport nodes (absent from top-level /proxies in Mihomo
+  /// v1.19.x) can display their real protocol type and history delay.
+  private func listProviders(completionHandler: ((Data?) -> Void)?) {
+    guard engine == "singbox" || engine == "mihomo",
+      let url = URL(string: "http://127.0.0.1:9090/providers/proxies")
+    else { completionHandler?(nil); return }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = 5
+    URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+      if let data { self?.updateProviderCache(from: data) }
       completionHandler?(data)
     }.resume()
   }
@@ -531,29 +558,182 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // tsubasaConfigs.
     let isTsubasa = tsubasaConfigs[tag] != nil || tsubasaKeys[tag] != nil
     let timeoutMs = isTsubasa ? 20000 : 8000
-    let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
-    let encoded = tag.addingPercentEncoding(withAllowedCharacters: allowed) ?? tag
+    let encoded = tag.addingPercentEncoding(withAllowedCharacters: Self.providerNameAllowed) ?? tag
+    let resolvedTestURL = testURL ?? "https://www.gstatic.com/generate_204"
     var components = URLComponents(string: "http://127.0.0.1:9090/proxies/\(encoded)/delay")
     components?.queryItems = [
-      URLQueryItem(name: "url", value: testURL ?? "https://www.gstatic.com/generate_204"),
+      URLQueryItem(name: "url", value: resolvedTestURL),
       URLQueryItem(name: "timeout", value: String(timeoutMs)),
     ]
     guard let url = components?.url else { completionHandler?(nil); return }
     var request = URLRequest(url: url)
     request.timeoutInterval = Double(timeoutMs) / 1000 + 5
     URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+      guard let self else { completionHandler?(nil); return }
       let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+      if code == 404 && self.engine == "mihomo" {
+        self.providerDelayTest(
+          tag: tag,
+          encodedTag: encoded,
+          testURL: resolvedTestURL,
+          timeoutMs: timeoutMs,
+          completionHandler: completionHandler)
+        return
+      }
       if code != 200 {
         // Mihomo answers 503 {"message": "..."} on dial
         // failure; pass it through so the app shows the
         // reason instead of a bare timeout, and log it.
         let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        self?.appendLog("delay \(tag) clash=\(code) \(text.prefix(160)) \(error?.localizedDescription ?? "")")
+        self.appendLog("delay \(tag) clash=\(code) \(text.prefix(160)) \(error?.localizedDescription ?? "")")
         if let data, !text.isEmpty {
           completionHandler?(data)
         } else {
           completionHandler?(
             "{\"delay\":-1,\"message\":\"clash API \(code)\"}"
+              .data(using: .utf8))
+        }
+        return
+      }
+      completionHandler?(data)
+    }.resume()
+  }
+
+  /// Parses /providers/proxies and refreshes the short-lived node -> provider cache.
+  /// Prefers real providers (vehicleType != "Compatible") over group-backed ones.
+  @discardableResult
+  private func updateProviderCache(from data: Data) -> [String: String] {
+    guard let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let providers = doc["providers"] as? [String: Any]
+    else { return [:] }
+    var map: [String: String] = [:]
+    var fallback: [String: String] = [:]
+    for (providerName, value) in providers.sorted(by: { $0.key < $1.key }) {
+      guard let entry = value as? [String: Any],
+        let proxies = entry["proxies"] as? [[String: Any]]
+      else { continue }
+      let vehicle = (entry["vehicleType"] as? String ?? "").uppercased()
+      let isCompatible = vehicle == "COMPATIBLE"
+      for proxy in proxies {
+        guard let nodeName = proxy["name"] as? String, !nodeName.isEmpty else { continue }
+        if isCompatible {
+          if fallback[nodeName] == nil { fallback[nodeName] = providerName }
+        } else if map[nodeName] == nil {
+          map[nodeName] = providerName
+        }
+      }
+    }
+    for (nodeName, providerName) in fallback where map[nodeName] == nil {
+      map[nodeName] = providerName
+    }
+    providerCacheLock.lock()
+    providerByNode = map
+    providerCacheTime = Date()
+    providerCacheLock.unlock()
+    return map
+  }
+
+  private func cachedProvider(for tag: String) -> String? {
+    providerCacheLock.lock()
+    defer { providerCacheLock.unlock() }
+    guard Date().timeIntervalSince(providerCacheTime) < 60 else { return nil }
+    return providerByNode[tag]
+  }
+
+  private func providerDelayTest(
+    tag: String,
+    encodedTag: String,
+    testURL: String,
+    timeoutMs: Int,
+    allowCacheRefresh: Bool = true,
+    completionHandler: ((Data?) -> Void)?
+  ) {
+    if let providerName = cachedProvider(for: tag) {
+      runProviderHealthcheck(
+        providerName: providerName,
+        tag: tag,
+        encodedTag: encodedTag,
+        testURL: testURL,
+        timeoutMs: timeoutMs,
+        allowCacheRefresh: allowCacheRefresh,
+        completionHandler: completionHandler)
+      return
+    }
+    guard let url = URL(string: "http://127.0.0.1:9090/providers/proxies") else {
+      completionHandler?("{\"delay\":-1,\"message\":\"provider URL error\"}".data(using: .utf8))
+      return
+    }
+    var req = URLRequest(url: url)
+    req.timeoutInterval = 5
+    URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+      guard let self else { completionHandler?(nil); return }
+      guard let data else {
+        self.appendLog("delay \(tag) providers lookup err=\(err?.localizedDescription ?? "nil")")
+        completionHandler?("{\"delay\":-1,\"message\":\"providers lookup failed\"}".data(using: .utf8))
+        return
+      }
+      let map = self.updateProviderCache(from: data)
+      guard let providerName = map[tag] else {
+        self.appendLog("delay \(tag) clash=404 not in any provider")
+        completionHandler?("{\"message\":\"Resource not found\"}".data(using: .utf8))
+        return
+      }
+      self.runProviderHealthcheck(
+        providerName: providerName,
+        tag: tag,
+        encodedTag: encodedTag,
+        testURL: testURL,
+        timeoutMs: timeoutMs,
+        allowCacheRefresh: false,
+        completionHandler: completionHandler)
+    }.resume()
+  }
+
+  private func runProviderHealthcheck(
+    providerName: String,
+    tag: String,
+    encodedTag: String,
+    testURL: String,
+    timeoutMs: Int,
+    allowCacheRefresh: Bool,
+    completionHandler: ((Data?) -> Void)?
+  ) {
+    let encodedProvider = providerName.addingPercentEncoding(withAllowedCharacters: Self.providerNameAllowed) ?? providerName
+    var components = URLComponents(string: "http://127.0.0.1:9090/providers/proxies/\(encodedProvider)/\(encodedTag)/healthcheck")
+    components?.queryItems = [
+      URLQueryItem(name: "url", value: testURL),
+      URLQueryItem(name: "timeout", value: String(timeoutMs)),
+    ]
+    guard let url = components?.url else {
+      completionHandler?("{\"delay\":-1,\"message\":\"healthcheck URL error\"}".data(using: .utf8))
+      return
+    }
+    var request = URLRequest(url: url)
+    request.timeoutInterval = Double(timeoutMs) / 1000 + 5
+    URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+      guard let self else { completionHandler?(nil); return }
+      let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+      if code == 404 && allowCacheRefresh {
+        self.providerCacheLock.lock()
+        self.providerCacheTime = .distantPast
+        self.providerCacheLock.unlock()
+        self.providerDelayTest(
+          tag: tag,
+          encodedTag: encodedTag,
+          testURL: testURL,
+          timeoutMs: timeoutMs,
+          allowCacheRefresh: false,
+          completionHandler: completionHandler)
+        return
+      }
+      if code != 200 {
+        let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        self.appendLog("delay \(tag) provider=\(providerName) clash=\(code) \(text.prefix(160)) \(error?.localizedDescription ?? "")")
+        if let data, !text.isEmpty {
+          completionHandler?(data)
+        } else {
+          completionHandler?(
+            "{\"delay\":-1,\"message\":\"provider clash API \(code)\"}"
               .data(using: .utf8))
         }
         return
@@ -746,6 +926,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       DispatchQueue.global(qos: .userInitiated).async {
         var mitmStarted = false
         if !mitm.isEmpty {
+          CoreSetMitMScriptRunner(self.scriptRunner)
           var mitmError: NSError?
           if CoreStartMitM(mitm, &mitmError) {
             mitmStarted = true
@@ -891,6 +1072,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // Fail the tunnel start with the reason instead.
     var mitmStarted = false
     if !mitm.isEmpty {
+      CoreSetMitMScriptRunner(scriptRunner)
       var mitmError: NSError?
       if CoreStartMitM(mitm, &mitmError) {
         mitmStarted = true
@@ -1065,4 +1247,158 @@ private struct MihomoSockaddrCtl {
   var sc_id: UInt32 = 0
   var sc_unit: UInt32 = 0
   var sc_reserved: (UInt32, UInt32, UInt32, UInt32, UInt32) = (0, 0, 0, 0, 0)
+}
+
+
+// MARK: - Phase 1 Lazy MitM JavaScriptCore Runner
+
+/// Executes matched http-request / http-response scripts lazily using JavaScriptCore.
+/// Design constraints for the ~50 MB iOS NetworkExtension Jetsam budget:
+/// - No JSContext is created until a script regex actually matches.
+/// - Runs serialized on a single queue inside autoreleasepool, releasing the
+///   JSContext immediately after each invocation so no JS heap lingers.
+/// - Enforces a per-script timeout (clamped 1...10 s) via DispatchSemaphore.
+private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
+  private let queue = DispatchQueue(label: "com.amorcupid.mao.script", qos: .utility)
+  private let logger: (String) -> Void
+
+  init(logger: @escaping (String) -> Void) {
+    self.logger = logger
+    super.init()
+  }
+
+  private var sharedDefaults: UserDefaults {
+    UserDefaults(suiteName: Shared.appGroupID) ?? .standard
+  }
+
+  func runScript(_ payloadJSON: String?) -> String {
+    guard let payloadJSON,
+      let data = payloadJSON.data(using: .utf8),
+      let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let code = payload["code"] as? String, !code.isEmpty
+    else { return "" }
+
+    let timeoutSec = min(max((payload["timeout"] as? NSNumber)?.doubleValue ?? 5.0, 1.0), 10.0)
+    let name = (payload["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "script"
+    let argument = payload["argument"] as? String ?? ""
+    let requestDict = payload["request"] as? [String: Any] ?? [:]
+    let responseDict = payload["response"] as? [String: Any]
+
+    let sem = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var resultJSON = ""
+    var finished = false
+
+    queue.async { [weak self] in
+      let out = autoreleasepool { () -> String in
+        guard let self, let ctx = JSContext() else { return "" }
+        var outputDict: [String: Any] = [:]
+        var logLines: [String] = []
+
+        ctx.exceptionHandler = { _, exc in
+          if let msg = exc?.toString() {
+            logLines.append("err: \(msg)")
+          }
+        }
+
+        let logFn: @convention(block) (JSValue?) -> Void = { val in
+          guard let val, !val.isUndefined else { return }
+          if logLines.count < 16 {
+            logLines.append(String((val.toString() ?? "").prefix(240)))
+          }
+        }
+        ctx.setObject(logFn, forKeyedSubscript: "print" as NSString)
+        ctx.evaluateScript("var console = {log: print, warn: print, error: print};")
+
+        let defaults = self.sharedDefaults
+        let readFn: @convention(block) (String) -> String? = { key in
+          defaults.string(forKey: "script.store.\(key)")
+        }
+        let writeFn: @convention(block) (String, String) -> Bool = { value, key in
+          defaults.set(value, forKey: "script.store.\(key)")
+          return true
+        }
+        ctx.setObject(["read": readFn, "write": writeFn],
+                      forKeyedSubscript: "$persistentStore" as NSString)
+
+        ctx.setObject(argument, forKeyedSubscript: "$argument" as NSString)
+        ctx.setObject(requestDict, forKeyedSubscript: "$request" as NSString)
+        if let responseDict {
+          ctx.setObject(responseDict, forKeyedSubscript: "$response" as NSString)
+        } else {
+          ctx.setObject([:] as [String: Any], forKeyedSubscript: "$response" as NSString)
+        }
+
+        let doneFn: @convention(block) (JSValue?) -> Void = { value in
+          guard let value, !value.isUndefined, !value.isNull else { return }
+          if let dict = value.toDictionary() {
+            if let abort = dict["abort"] as? Bool, abort {
+              outputDict["abort"] = true
+              return
+            }
+            if let resp = dict["response"] as? [String: Any] {
+              outputDict["response"] = Self.sanitizeObject(resp)
+              return
+            }
+            let phase = (payload["phase"] as? String) ?? ""
+            if phase == "http-request" {
+              var reqOut: [String: Any] = [:]
+              if let u = dict["url"] as? String { reqOut["url"] = u }
+              if let h = dict["headers"] as? [String: Any] { reqOut["headers"] = Self.stringMap(h) }
+              if let b = dict["body"] as? String { reqOut["body"] = b }
+              if !reqOut.isEmpty { outputDict["request"] = reqOut }
+            } else {
+              var respOut: [String: Any] = [:]
+              if let st = (dict["status"] as? NSNumber)?.intValue { respOut["status"] = st }
+              if let h = dict["headers"] as? [String: Any] { respOut["headers"] = Self.stringMap(h) }
+              if let b = dict["body"] as? String { respOut["body"] = b }
+              if !respOut.isEmpty { outputDict["response"] = respOut }
+            }
+          }
+        }
+        ctx.setObject(doneFn, forKeyedSubscript: "$done" as NSString)
+
+        ctx.evaluateScript(code)
+
+        if !logLines.isEmpty {
+          self.logger("[script:\(name)] " + logLines.joined(separator: " | "))
+        }
+        guard !outputDict.isEmpty,
+          let data = try? JSONSerialization.data(withJSONObject: outputDict),
+          let text = String(data: data, encoding: .utf8)
+        else { return "" }
+        return text
+      }
+      lock.lock()
+      if !finished {
+        finished = true
+        resultJSON = out
+      }
+      lock.unlock()
+      sem.signal()
+    }
+
+    if sem.wait(timeout: .now() + timeoutSec) == .timedOut {
+      lock.lock()
+      finished = true
+      lock.unlock()
+      logger("[script:\(name)] timeout after \(Int(timeoutSec))s")
+      return ""
+    }
+    return resultJSON
+  }
+
+  private static func stringMap(_ raw: [String: Any]) -> [String: String] {
+    var out: [String: String] = [:]
+    for (k, v) in raw { out[k] = "\(v)" }
+    return out
+  }
+
+  private static func sanitizeObject(_ dict: [String: Any]) -> [String: Any] {
+    var out: [String: Any] = [:]
+    if let st = (dict["status"] as? NSNumber)?.intValue { out["status"] = st }
+    if let h = dict["headers"] as? [String: Any] { out["headers"] = stringMap(h) }
+    if let b = dict["body"] as? String { out["body"] = b }
+    return out
+  }
 }
