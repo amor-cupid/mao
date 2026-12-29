@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -125,21 +126,25 @@ func ApplyRewrite(rulesJSON, rawURL, headersJSON, body string) (string, error) {
 			}
 		case "header":
 			if re.MatchString(outURL) && r.Header != "" {
-				if r.Value == "" {
-					delete(headers, r.Header)
-				} else {
-					headers[r.Header] = r.Value
+				canon := http.CanonicalHeaderKey(strings.TrimSpace(r.Header))
+				for k := range headers {
+					if strings.EqualFold(k, canon) {
+						delete(headers, k)
+					}
+				}
+				if r.Value != "" {
+					headers[canon] = r.Value
 				}
 				matched++
 			}
 		case "body":
-			if re.MatchString(outURL) {
-				bodyRe, err := regexp.Compile(r.Replacement)
-				_ = bodyRe
-				if err == nil && r.Value != "" {
+			if re.MatchString(outURL) && r.Replacement != "" {
+				if bodyRe, err := regexp.Compile(r.Replacement); err == nil {
+					outBody = bodyRe.ReplaceAllString(outBody, r.Value)
+				} else {
 					outBody = strings.ReplaceAll(outBody, r.Replacement, r.Value)
-					matched++
 				}
+				matched++
 			}
 		case "mock":
 			if re.MatchString(outURL) {

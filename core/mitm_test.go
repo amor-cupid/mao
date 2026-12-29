@@ -2,6 +2,8 @@ package core
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -264,5 +266,196 @@ func TestMobileConfigAndP12(t *testing.T) {
 	}
 	if der[0] != 0x30 {
 		t.Fatal("p12 must be a SEQUENCE")
+	}
+}
+
+func TestMitMApplyRewriteHeaderAndBody(t *testing.T) {
+	rules := `[
+		{"type":"header","pattern":"example\\.com","header":"x-custom","value":"override","enabled":true},
+		{"type":"header","pattern":"example\\.com","header":"x-drop","value":"","enabled":true},
+		{"type":"body","pattern":"example\\.com","replacement":"ad-[0-9]+","value":"","enabled":true}
+	]`
+	out, err := ApplyRewrite(rules, "https://example.com/a", `{"X-Custom":"old","X-Drop":"bye"}`, "ok ad-123 done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		Headers map[string]string `json:"headers"`
+		Body    string            `json:"body"`
+		Matched int               `json:"matched"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Headers["X-Custom"] != "override" {
+		t.Fatalf("expected canonical X-Custom=override, got %v", res.Headers)
+	}
+	if _, ok := res.Headers["X-Drop"]; ok {
+		t.Fatalf("expected X-Drop deleted, got %v", res.Headers)
+	}
+	if res.Body != "ok  done" {
+		t.Fatalf("expected regex body deletion, got %q", res.Body)
+	}
+	if res.Matched != 3 {
+		t.Fatalf("expected 3 matches, got %d", res.Matched)
+	}
+}
+
+func TestMitMGzipBodyRewrite(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		_, _ = io.WriteString(gw, "hello ads world")
+		_ = gw.Close()
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(buf.Bytes())
+	}))
+	defer origin.Close()
+	originAddr := strings.TrimPrefix(origin.URL, "https://")
+	upstreamPort := fakeMixedInbound(t, originAddr)
+
+	caJSON, err := GenerateCA("mao gzip CA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ca map[string]string
+	_ = json.Unmarshal([]byte(caJSON), &ca)
+	probe, _ := net.Listen("tcp", "127.0.0.1:0")
+	freePort := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+
+	cfg, _ := json.Marshal(mitmRuntime{
+		Hosts:        []string{"gzip.example.com"},
+		CACertPEM:    ca["cert_pem"],
+		CAKeyPEM:     ca["key_pem"],
+		SkipVerify:   true,
+		ListenPort:   freePort,
+		UpstreamPort: upstreamPort,
+		Rewrites: []RewriteRule{
+			{Type: "body", Pattern: "gzip\\.example\\.com", Replacement: "ads", Value: "clean", Enabled: true},
+		},
+	})
+	addr, err := startMitM(string(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer StopMitM()
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM([]byte(ca["cert_pem"]))
+	tr := &http.Transport{
+		DisableCompression: true,
+		DialContext: func(ctx context.Context, network, a string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr.String())
+		},
+		TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "gzip.example.com"},
+	}
+	resp, err := (&http.Client{Transport: tr}).Get("https://gzip.example.com/")
+	if err != nil {
+		t.Fatalf("gzip intercepted GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "hello clean world" {
+		t.Fatalf("gzip body rewrite: got %q", body)
+	}
+	if resp.Header.Get("Content-Encoding") != "" {
+		t.Fatalf("expected Content-Encoding cleared, got %q", resp.Header.Get("Content-Encoding"))
+	}
+}
+
+func TestMitMAllRewriteTypesEndToEnd(t *testing.T) {
+	var gotPath, gotHeader, gotDeleted string
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.RequestURI()
+		gotHeader = r.Header.Get("X-Injected")
+		gotDeleted = r.Header.Get("X-Remove")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"msg":"buy ads now"}`)
+	}))
+	defer origin.Close()
+	originAddr := strings.TrimPrefix(origin.URL, "https://")
+	upstreamPort := fakeMixedInbound(t, originAddr)
+
+	caJSON, err := GenerateCA("mao rewrite CA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ca map[string]string
+	_ = json.Unmarshal([]byte(caJSON), &ca)
+	probe, _ := net.Listen("tcp", "127.0.0.1:0")
+	freePort := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+
+	cfg, _ := json.Marshal(mitmRuntime{
+		Hosts:        []string{"api.example.com", "mock.example.com"},
+		CACertPEM:    ca["cert_pem"],
+		CAKeyPEM:     ca["key_pem"],
+		SkipVerify:   true,
+		ListenPort:   freePort,
+		UpstreamPort: upstreamPort,
+		Rewrites: []RewriteRule{
+			{Type: "url", Pattern: `/v1/old`, Replacement: `/v2/new`, Enabled: true},
+			{Type: "header", Pattern: `api\.example\.com`, Header: "x-injected", Value: "mao-ok", Enabled: true},
+			{Type: "header", Pattern: `api\.example\.com`, Header: "x-remove", Value: "", Enabled: true},
+			{Type: "body", Pattern: `api\.example\.com`, Replacement: `ads`, Value: `clean`, Enabled: true},
+			{Type: "mock", Pattern: `mock\.example\.com/status`, Status: 201, Body: `{"ok":true}`, Enabled: true},
+		},
+	})
+	addr, err := startMitM(string(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer StopMitM()
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM([]byte(ca["cert_pem"]))
+
+	// 1. URL + Header + Body rewrite
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, a string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr.String())
+		},
+		TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "api.example.com"},
+	}
+	req, _ := http.NewRequest("GET", "https://api.example.com/v1/old?q=1", nil)
+	req.Header.Set("X-Remove", "should-disappear")
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		t.Fatalf("api GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if gotPath != "/v2/new?q=1" {
+		t.Fatalf("url rewrite failed: gotPath=%q", gotPath)
+	}
+	if gotHeader != "mao-ok" || gotDeleted != "" {
+		t.Fatalf("header rewrite failed: injected=%q removed=%q", gotHeader, gotDeleted)
+	}
+	if string(body) != `{"msg":"buy clean now"}` {
+		t.Fatalf("body rewrite failed: got %q", body)
+	}
+
+	// 2. Mock response (201 + JSON Content-Type)
+	tr2 := &http.Transport{
+		DialContext: func(ctx context.Context, network, a string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr.String())
+		},
+		TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "mock.example.com"},
+	}
+	resp, err = (&http.Client{Transport: tr2}).Get("https://mock.example.com/status")
+	if err != nil {
+		t.Fatalf("mock GET: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 201 {
+		t.Fatalf("mock status: got %d want 201", resp.StatusCode)
+	}
+	if !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("mock Content-Type: got %q", resp.Header.Get("Content-Type"))
+	}
+	if string(body) != `{"ok":true}` {
+		t.Fatalf("mock body: got %q", body)
 	}
 }

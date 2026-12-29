@@ -20,6 +20,7 @@ package core
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -39,6 +40,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -595,10 +597,15 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 		http.Error(w, "mao mitm: host not in list", http.StatusForbidden)
 		return
 	}
-	rawURL := scheme + "://" + hostname + r.URL.RequestURI()
+	urlHost := hostname
+	if (secure && port != 443) || (!secure && port != 80) {
+		urlHost = net.JoinHostPort(hostname, strconv.Itoa(port))
+	}
+	rawURL := scheme + "://" + urlHost + r.URL.RequestURI()
 	if r.URL.IsAbs() {
 		rawURL = r.URL.String()
 	}
+	origURL := rawURL
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	r.Body.Close()
 
@@ -622,20 +629,34 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 			if res.Mocked {
 				s.mu.Lock()
 				s.served++
+				s.lastHost = hostname
 				s.mu.Unlock()
-				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				ct := "text/plain; charset=utf-8"
+				trimmed := strings.TrimSpace(res.Body)
+				if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+					ct = "application/json; charset=utf-8"
+				}
+				w.Header().Set("Content-Type", ct)
+				w.Header().Set("Content-Length", strconv.Itoa(len(res.Body)))
 				w.WriteHeader(res.Status)
 				_, _ = io.WriteString(w, res.Body)
 				return
 			}
 			rawURL = res.URL
 			for k := range r.Header {
-				if _, ok := res.Headers[k]; !ok {
+				keep := false
+				for rk := range res.Headers {
+					if strings.EqualFold(k, rk) {
+						keep = true
+						break
+					}
+				}
+				if !keep {
 					r.Header.Del(k)
 				}
 			}
 			for k, v := range res.Headers {
-				r.Header.Set(k, v)
+				r.Header.Set(http.CanonicalHeaderKey(k), v)
 			}
 		}
 	}
@@ -673,7 +694,25 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 		upReq.Header.Set("Accept-Encoding", "identity")
 	}
 
-	transport := s.upstreamTransport(hostname, port, secure, r.ProtoMajor == 2)
+	upHost, upPort, upSecure := hostname, port, secure
+	if target.Scheme == "https" {
+		upSecure = true
+		upPort = 443
+	} else if target.Scheme == "http" {
+		upSecure = false
+		upPort = 80
+	}
+	if target.Host != "" {
+		if h, ps, err := net.SplitHostPort(target.Host); err == nil {
+			upHost = h
+			if n, err := net.LookupPort("tcp", ps); err == nil {
+				upPort = n
+			}
+		} else {
+			upHost = target.Host
+		}
+	}
+	transport := s.upstreamTransport(upHost, upPort, upSecure, r.ProtoMajor == 2)
 	resp, err := transport.RoundTrip(upReq)
 	if err != nil {
 		s.noteError(hostname, fmt.Errorf("upstream %s: %w", hostname, err))
@@ -688,12 +727,25 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if hasBodyRewrite && len(respBody) > 0 {
+		if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+			if gr, err := gzip.NewReader(bytes.NewReader(respBody)); err == nil {
+				if decoded, err := io.ReadAll(io.LimitReader(gr, 16<<20)); err == nil {
+					respBody = decoded
+					resp.Header.Del("Content-Encoding")
+				}
+				gr.Close()
+			}
+		}
 		for _, rule := range s.cfg.Rewrites {
-			if !rule.Enabled || rule.Type != "body" || rule.Pattern == "" {
+			if !rule.Enabled || rule.Type != "body" || rule.Pattern == "" || rule.Replacement == "" {
 				continue
 			}
-			if re, err := regexp.Compile(rule.Pattern); err == nil && re.MatchString(rawURL) && rule.Replacement != "" {
-				respBody = bytes.ReplaceAll(respBody, []byte(rule.Replacement), []byte(rule.Value))
+			if re, err := regexp.Compile(rule.Pattern); err == nil && (re.MatchString(rawURL) || re.MatchString(origURL)) {
+				if bodyRe, err := regexp.Compile(rule.Replacement); err == nil {
+					respBody = bodyRe.ReplaceAll(respBody, []byte(rule.Value))
+				} else {
+					respBody = bytes.ReplaceAll(respBody, []byte(rule.Replacement), []byte(rule.Value))
+				}
 			}
 		}
 	}
