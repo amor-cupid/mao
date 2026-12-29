@@ -828,7 +828,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	}
 	startTime := time.Now()
 	origURL := rawURL
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	body, _ := io.ReadAll(io.LimitReader(r.Body, mitmMaxBufferedBody))
 	r.Body.Close()
 	reqContentType := r.Header.Get("Content-Type")
 	reqHeadersSnap := canonicalHeaderMap(r.Header)
@@ -1086,6 +1086,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 		}
 	}
 	transport := s.upstreamTransport(upHost, upPort, upSecure, r.ProtoMajor == 2)
+	defer transport.CloseIdleConnections()
 	resp, err := transport.RoundTrip(upReq)
 	if err != nil {
 		s.noteError(hostname, fmt.Errorf("upstream %s: %w", hostname, err))

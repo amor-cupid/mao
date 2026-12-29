@@ -245,10 +245,18 @@ func (p *tsubasaPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 	return copy(b, payload), addr.UDPAddr(), nil
 }
+var tsubasaUDPPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65536)
+		return &b
+	},
+}
+
 func (p *tsubasaPacketConn) WaitReadFrom() ([]byte, func(), net.Addr, error) {
-	buf := make([]byte, 65536)
+	bp := tsubasaUDPPool.Get().(*[]byte)
+	buf := *bp
 	n, addr, err := p.ReadFrom(buf)
-	return buf[:n], func() {}, addr, err
+	return buf[:n], func() { tsubasaUDPPool.Put(bp) }, addr, err
 }
 func (p *tsubasaPacketConn) Close() error {
 	p.tcp.Close()

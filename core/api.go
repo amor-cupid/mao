@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"runtime/debug"
 
 	"github.com/AFK-in-RL/yamabiko/mobile"
@@ -107,7 +108,14 @@ func SetMemoryLimit(megabytes int) {
 	// Collect at half the usual heap growth: the extension jetsam
 	// budget (~50 MB) counts native + Go together, and a lazy GC
 	// lets the heap peak well past the soft limit between cycles.
-	debug.SetGCPercent(25)
+	debug.SetGCPercent(20)
+}
+
+// TrimMemory runs a GC cycle and returns freed heap pages to iOS immediately.
+// Called by the extension memory watchdog when headroom drops below ~14 MB.
+func TrimMemory() {
+	runtime.GC()
+	debug.FreeOSMemory()
 }
 
 // Logs returns the tsubasa core log tail.
