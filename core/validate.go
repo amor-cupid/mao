@@ -308,13 +308,13 @@ func validateClashYAML(text string) []ConfigIssue {
 			warnAt(item.Line, "节点 %s 类型 %s 内核不支持，连接时会被剔除", name, typ)
 		}
 		if typ == "snell" {
-			// Pinned mihomo builds snell v1-v3 only; v4+ fails
-			// the whole config parse ("snell version error: 4",
-			// device 2026-12-29). Prepare drops such nodes.
+			// Mihomo v1.19.36 supports Snell v1-v6 (matching
+			// snellSupported in mihomo_prepare.go); only v<1 or v>6
+			// is dropped, and v1/v2 degrade udp:true to false.
 			if v, err := strconv.Atoi(scalar(f["version"])); err == nil &&
-				v > 3 {
+				v != 0 && (v < 1 || v > 6) {
 				warnAt(item.Line,
-					"节点 %s 是 Snell v%d，内核只支持 v1-v3，连接时会被剔除",
+					"节点 %s 是 Snell v%d，内核只支持 v1-v6，连接时会被剔除",
 					name, v)
 			} else if err == nil && v >= 1 && v < 3 &&
 				scalar(f["udp"]) == "true" {

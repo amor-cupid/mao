@@ -243,7 +243,7 @@ const (
 	mitmMaxCaptures     = 80
 	mitmMaxBodyPreview  = 16 << 10 // 16 KB per side for extension memory safety
 	mitmMaxLeafCache    = 128      // bounded leaf cert cache for ~50 MB jetsam budget
-	mitmMaxBufferedBody = 2 << 20  // 2 MB cap; larger/binary responses stream directly
+	mitmMaxBufferedBody = 1 << 20  // 1 MB cap; larger/non-matching/binary responses stream directly
 )
 
 // MitMCapture stores one locally decrypted HTTP or HTTPS exchange
@@ -1110,7 +1110,10 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	hasBodyRewrite := false
 	if !isInternalReq {
 		for _, rule := range s.cfg.Rewrites {
-			if rule.Enabled && (rule.Type == "body" || rule.Type == "body-jq") {
+			if !rule.Enabled || rule.Pattern == "" || (rule.Type != "body" && rule.Type != "body-jq") {
+				continue
+			}
+			if re, err := regexp.Compile(rule.Pattern); err == nil && (re.MatchString(rawURL) || re.MatchString(origURL)) {
 				hasBodyRewrite = true
 				break
 			}
@@ -1175,7 +1178,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 
 	respCT := resp.Header.Get("Content-Type")
 	// Stream binary or large responses straight through without buffering in RAM.
-	if isBinaryContentType(respCT) || resp.ContentLength > mitmMaxBufferedBody {
+	if (!hasBodyRewrite && !hasRespScript) || isBinaryContentType(respCT) || resp.ContentLength > mitmMaxBufferedBody {
 		for k, vs := range resp.Header {
 			if strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Connection") {
 				continue
@@ -1206,9 +1209,11 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	if hasBodyRewrite && len(respBody) > 0 {
 		if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
 			if gr, err := gzip.NewReader(bytes.NewReader(respBody)); err == nil {
-				if decoded, err := io.ReadAll(io.LimitReader(gr, mitmMaxBufferedBody)); err == nil {
+				if decoded, err := io.ReadAll(io.LimitReader(gr, mitmMaxBufferedBody+1)); err == nil && len(decoded) <= mitmMaxBufferedBody {
 					respBody = decoded
 					resp.Header.Del("Content-Encoding")
+				} else if err == nil {
+					appendMitMLog("[mitm] skipped gzip decode: expanded body > 1 MB cap")
 				}
 				gr.Close()
 			}
@@ -1243,9 +1248,11 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	if hasRespScript && len(respBody) > 0 {
 		if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
 			if gr, err := gzip.NewReader(bytes.NewReader(respBody)); err == nil {
-				if decoded, err := io.ReadAll(io.LimitReader(gr, mitmMaxBufferedBody)); err == nil {
+				if decoded, err := io.ReadAll(io.LimitReader(gr, mitmMaxBufferedBody+1)); err == nil && len(decoded) <= mitmMaxBufferedBody {
 					respBody = decoded
 					resp.Header.Del("Content-Encoding")
+				} else if err == nil {
+					appendMitMLog("[mitm] skipped gzip decode: expanded body > 1 MB cap")
 				}
 				gr.Close()
 			}
@@ -1267,6 +1274,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 			respBodyStr := ""
 			if cs.rule.RequiresBody && len(respBody) > 0 {
 				if len(respBody) > cs.rule.MaxSize {
+					appendMitMLog(fmt.Sprintf("[script: %s] skipped: response body %d > max-size %d", cs.rule.Name, len(respBody), cs.rule.MaxSize))
 					continue // enforce max-size cap for NE memory safety
 				}
 				respBodyStr = string(respBody)

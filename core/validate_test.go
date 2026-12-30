@@ -107,17 +107,24 @@ func TestValidateMihomoNativeTypes(t *testing.T) {
 	}
 	snell4 := "proxies:\n  - {name: sn4, type: snell, server: 192.0.2.1, port: 443, psk: fakepw, version: 4, udp: true}\n" +
 		"proxy-groups:\n  - {name: Proxy, type: select, proxies: [sn4]}\nrules:\n  - MATCH,Proxy\n"
-	found = false
 	for _, i := range issuesOf(t, snell4) {
-		if i.Severity == "warning" && strings.Contains(i.Message, "Snell v4") {
+		if strings.Contains(i.Message, "Snell v4") {
+			t.Fatalf("snell v4 is supported by mihomo v1.19.36 and must not warn/error: %+v", i)
+		}
+	}
+	snell7 := "proxies:\n  - {name: sn7, type: snell, server: 192.0.2.1, port: 443, psk: fakepw, version: 7, udp: true}\n" +
+		"proxy-groups:\n  - {name: Proxy, type: select, proxies: [sn7]}\nrules:\n  - MATCH,Proxy\n"
+	found = false
+	for _, i := range issuesOf(t, snell7) {
+		if i.Severity == "warning" && strings.Contains(i.Message, "Snell v7") {
 			found = true
 		}
 		if i.Severity == "error" {
-			t.Fatalf("snell v4 must warn, not error: %+v", i)
+			t.Fatalf("snell v7 must warn, not error: %+v", i)
 		}
 	}
 	if !found {
-		t.Fatal("snell v4 not warned")
+		t.Fatal("snell v7 not warned")
 	}
 }
 
