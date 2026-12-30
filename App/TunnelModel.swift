@@ -139,19 +139,20 @@ struct ProfileDoc: Codable {
       return "DOMAIN-SUFFIX"
     }
     var value: String {
-      domain?.joined(separator: ",")
-        ?? domain_suffix?.joined(separator: ",")
-        ?? domain_keyword?.joined(separator: ",")
-        ?? domain_regex?.joined(separator: ",")
-        ?? ip_cidr?.joined(separator: ",")
-        ?? port?.map(String.init).joined(separator: ",")
-        ?? geoip?.uppercased()
-        ?? geosite?.uppercased()
-        ?? rule_set?.joined(separator: ",")
-        ?? process_name?.joined(separator: ",")
-        ?? network?.uppercased()
-        ?? ""
+      if let v = domain { return v.joined(separator: ",") }
+      if let v = domain_suffix { return v.joined(separator: ",") }
+      if let v = domain_keyword { return v.joined(separator: ",") }
+      if let v = domain_regex { return v.joined(separator: ",") }
+      if let v = ip_cidr { return v.joined(separator: ",") }
+      if let v = port { return v.map(String.init).joined(separator: ",") }
+      if let v = geoip { return v.uppercased() }
+      if let v = geosite { return v.uppercased() }
+      if let v = rule_set { return v.joined(separator: ",") }
+      if let v = process_name { return v.joined(separator: ",") }
+      if let v = network { return v.uppercased() }
+      return ""
     }
+
     var summary: String { kind + " " + value }
   }
 }
