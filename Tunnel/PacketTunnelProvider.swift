@@ -132,6 +132,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return
     }
     self.engine = engine
+    let sharedUD = UserDefaults(suiteName: Shared.appGroupID) ?? .standard
+    if sharedUD.bool(forKey: "mao.tunnel.running") {
+      let lastTS = sharedUD.double(forKey: "mao.tunnel.lastStartTime")
+      let when = lastTS > 0 ? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: lastTS)) : "unknown"
+      appendLog("warning: previous tunnel session exited uncleanly (likely iOS Jetsam / OOM kill), started at \(when)")
+    }
+    sharedUD.set(true, forKey: "mao.tunnel.running")
+    sharedUD.set(Date().timeIntervalSince1970, forKey: "mao.tunnel.lastStartTime")
     appendLog("start engine=\(engine)")
     flushLog()
     CoreSetMemoryLimit(memoryLimit())
@@ -197,6 +205,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     // Record why we stopped: user stop vs system kill look identical
     // from the app otherwise. reason 2 = userInitiated, 7 =
     // connectionFailed, 8 = configurationDisabled, etc.
+    let sharedUD = UserDefaults(suiteName: Shared.appGroupID) ?? .standard
+    sharedUD.set(false, forKey: "mao.tunnel.running")
     appendLog("stop reason=\(reason.rawValue) engine=\(engine) memory available \(os_proc_available_memory() >> 20) MB min-available \(minAvailableMB == Int.max ? -1 : minAvailableMB) MB")
     flushLog()
     DispatchQueue.global(qos: .userInitiated).async {
@@ -1293,10 +1303,11 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
     UserDefaults(suiteName: Shared.appGroupID) ?? .standard
   }
 
-  private static let maxHTTPBodyBytes = 1_048_576 // 1 MB cap for NE Jetsam safety
-  private static let maxHTTPConcurrent = 4
+  private static let maxHTTPBodyBytes = 524_288 // 512 KB cap for NE Jetsam safety
+  private static let maxHTTPConcurrent = 2
   private static let maxHTTPRedirects = 5
-  private static let httpRequestTimeout: TimeInterval = 10.0
+  private static let httpRequestTimeout: TimeInterval = 8.0
+  private static let minScriptAvailableMB = 12 // circuit breaker floor for ~50 MB NE cap
   private static let webPolyfillsJS = ###"""
 (function(g){
 if(typeof g.console==='undefined'){g.console={log:g.print||function(){},warn:g.print||function(){},error:g.print||function(){}};}
@@ -1507,6 +1518,8 @@ if(typeof g.URL==='undefined'){
     cfg.timeoutIntervalForResource = httpRequestTimeout
     cfg.urlCache = nil
     cfg.httpCookieStorage = nil
+    cfg.urlCache = nil
+    cfg.httpCookieStorage = nil
     cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
     cfg.httpMaximumConnectionsPerHost = maxHTTPConcurrent
     let delegate = RedirectGuardDelegate(maxRedirects: maxHTTPRedirects)
@@ -1524,6 +1537,17 @@ if(typeof g.URL==='undefined'){
     let baseTimeout = min(max((payload["timeout"] as? NSNumber)?.doubleValue ?? 5.0, 1.0), 10.0)
     let timeoutSec = usesHTTP ? min(max(baseTimeout, 12.0), 15.0) : baseTimeout
     let name = (payload["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "script"
+    let availMB = Int(os_proc_available_memory()) >> 20
+    if availMB > 0 && availMB < Self.minScriptAvailableMB {
+      CoreTrimMemory()
+      logger("[script: \(name)] skipped: low memory (\(availMB) MB free)")
+      return ""
+    }
+    if code.utf8.count > 1_500_000 && availMB > 0 && availMB < 18 {
+      CoreTrimMemory()
+      logger("[script: \(name)] skipped: script too large (\(code.utf8.count) B) for \(availMB) MB free")
+      return ""
+    }
     let argument = payload["argument"] as? String ?? ""
     let requestDict = payload["request"] as? [String: Any] ?? [:]
     let responseDict = payload["response"] as? [String: Any]
@@ -1559,6 +1583,9 @@ if(typeof g.URL==='undefined'){
       lock.unlock()
       for item in pendingTimers { item.cancel() }
       sess?.invalidateAndCancel()
+      if Int(os_proc_available_memory()) >> 20 < 16 {
+        CoreTrimMemory()
+      }
       if !logs.isEmpty {
         logger("[script:\(name)] " + logs.joined(separator: " | "))
       }
