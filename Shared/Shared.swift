@@ -44,6 +44,37 @@ enum Shared {
   static var lastErrorFile: URL? {
     sharedContainer?.appendingPathComponent("last-error.txt")
   }
+  /// Shared runtime payload directory for bypassing iOS's 512 KB
+  /// NETunnelProviderProtocol.providerConfiguration size limit.
+  static var runtimeDir: URL? {
+    guard let base = sharedContainer else { return nil }
+    let dir = base.appendingPathComponent("runtime", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+  static let filePointerPrefix = "@file:"
+  /// Writes a large payload string into the App Group container and returns
+  /// an "@file:<name>" pointer. Falls back to inline text if App Group is nil.
+  static func writePayload(_ text: String, name: String) -> String {
+    guard !text.isEmpty, let dir = runtimeDir else { return text }
+    let file = dir.appendingPathComponent(name)
+    do {
+      try Data(text.utf8).write(to: file, options: .atomic)
+      return filePointerPrefix + name
+    } catch {
+      return text
+    }
+  }
+  /// Resolves an "@file:<name>" pointer from the App Group container, or
+  /// returns inline text directly for backward compatibility.
+  static func readPayload(_ value: String?) -> String {
+    guard let value, !value.isEmpty else { return "" }
+    guard value.hasPrefix(filePointerPrefix) else { return value }
+    let name = String(value.dropFirst(filePointerPrefix.count))
+    guard !name.isEmpty, !name.contains("/"), let dir = runtimeDir else { return "" }
+    let file = dir.appendingPathComponent(name)
+    return (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+  }
 }
 
 struct TunnelRequest: Codable {
