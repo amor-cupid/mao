@@ -277,7 +277,9 @@ func PrepareMihomo(yamlText string, fd int) (string, error) {
 	if profile == nil {
 		profile = map[string]any{}
 	}
-	profile["store-selected"] = false
+	if _, explicit := profile["store-selected"]; !explicit {
+		profile["store-selected"] = false
+	}
 	profile["store-fake-ip"] = false
 	doc["profile"] = profile
 	dns, _ := doc["dns"].(map[string]any)
@@ -642,6 +644,8 @@ func ApplyMihomoMitM(yamlText, mitmJSON string) (string, error) {
 func buildMihomoMitMRules(m *ProfileMitM) []string {
 	patterns := parseMitMHosts(m.Hosts)
 	var incTerms, excTerms []string
+	seenInc := make(map[string]bool, len(patterns))
+	seenExc := make(map[string]bool, len(patterns))
 	for _, pt := range patterns {
 		kind := "DOMAIN"
 		if pt.wild {
@@ -649,9 +653,15 @@ func buildMihomoMitMRules(m *ProfileMitM) []string {
 		}
 		term := "(" + kind + "," + pt.suffix + ")"
 		if pt.exclude {
-			excTerms = append(excTerms, term)
+			if !seenExc[term] {
+				seenExc[term] = true
+				excTerms = append(excTerms, term)
+			}
 		} else {
-			incTerms = append(incTerms, term)
+			if !seenInc[term] {
+				seenInc[term] = true
+				incTerms = append(incTerms, term)
+			}
 		}
 	}
 	if len(incTerms) == 0 {

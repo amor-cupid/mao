@@ -107,8 +107,11 @@ func parseMitMHosts(hosts []string) []mitmHostPattern {
 		if strings.HasPrefix(h, "*.") {
 			p.wild = true
 			h = h[2:]
+		} else if strings.HasPrefix(h, ".") {
+			p.wild = true
+			h = h[1:]
 		}
-		h = strings.TrimSuffix(h, ".")
+		h = strings.Trim(h, ".")
 		if h == "" || strings.ContainsAny(h, " /:*") {
 			continue
 		}
@@ -640,7 +643,7 @@ func (s *mitmServer) tlsConfigFor(hello *tls.ClientHelloInfo) (*tls.Config, erro
 		return nil, fmt.Errorf("mitm: no SNI")
 	}
 	if !mitmHostMatches(s.patterns, host) {
-		return nil, fmt.Errorf("mitm: %s not in hostname list", host)
+		return nil, fmt.Errorf("mitm: sni=%s not in hostname list (patterns=%d)", host, len(s.patterns))
 	}
 	leaf, err := s.leafFor(host)
 	if err != nil {
