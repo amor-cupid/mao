@@ -1297,6 +1297,185 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
   private static let maxHTTPConcurrent = 4
   private static let maxHTTPRedirects = 5
   private static let httpRequestTimeout: TimeInterval = 10.0
+  private static let webPolyfillsJS = ###"""
+(function(g){
+if(typeof g.console==='undefined'){g.console={log:g.print||function(){},warn:g.print||function(){},error:g.print||function(){}};}
+if(typeof g.TextEncoder==='undefined'){
+  g.TextEncoder=function TextEncoder(){this.encoding='utf-8';};
+  g.TextEncoder.prototype.encode=function(str){
+    str=str==null?'':String(str);
+    var out=[],i=0,len=str.length;
+    while(i<len){
+      var c=str.charCodeAt(i++);
+      if(c<0x80){out.push(c);}
+      else if(c<0x800){out.push(0xc0|(c>>6),0x80|(c&0x3f));}
+      else if(c>=0xd800&&c<=0xdbff&&i<len){
+        var c2=str.charCodeAt(i);
+        if(c2>=0xdc00&&c2<=0xdfff){
+          i++;
+          var cp=0x10000+(((c&0x3ff)<<10)|(c2&0x3ff));
+          out.push(0xf0|(cp>>18),0x80|((cp>>12)&0x3f),0x80|((cp>>6)&0x3f),0x80|(cp&0x3f));
+        }else{out.push(0xef,0xbf,0xbd);}
+      }else if(c>=0xd800&&c<=0xdfff){out.push(0xef,0xbf,0xbd);}
+      else{out.push(0xe0|(c>>12),0x80|((c>>6)&0x3f),0x80|(c&0x3f));}
+    }
+    return new Uint8Array(out);
+  };
+}
+if(typeof g.TextDecoder==='undefined'){
+  g.TextDecoder=function TextDecoder(label,opts){
+    this.encoding=(label?String(label):'utf-8').toLowerCase();
+    opts=opts||{};
+    this.ignoreBOM=!!opts.ignoreBOM;
+    this.fatal=!!opts.fatal;
+  };
+  g.TextDecoder.prototype.decode=function(input){
+    if(input==null)return '';
+    var bytes;
+    if(input instanceof Uint8Array){bytes=input;}
+    else if(input instanceof ArrayBuffer){bytes=new Uint8Array(input);}
+    else if(ArrayBuffer.isView&&ArrayBuffer.isView(input)){
+      bytes=new Uint8Array(input.buffer,input.byteOffset,input.byteLength);
+    }else{bytes=new Uint8Array(input);}
+    var i=0,len=bytes.length,out='';
+    if(!this.ignoreBOM&&len>=3&&bytes[0]===0xef&&bytes[1]===0xbb&&bytes[2]===0xbf){i=3;}
+    while(i<len){
+      var b1=bytes[i++];
+      if(b1<0x80){out+=String.fromCharCode(b1);}
+      else if((b1&0xe0)===0xc0&&i<len){
+        var b2=bytes[i++];
+        if((b2&0xc0)!==0x80){if(this.fatal)throw new TypeError('Invalid UTF-8');out+='\ufffd';i--;continue;}
+        var cp=((b1&0x1f)<<6)|(b2&0x3f);
+        out+=cp<0x80?'\ufffd':String.fromCharCode(cp);
+      }else if((b1&0xf0)===0xe0&&i+1<len){
+        var b2=bytes[i++],b3=bytes[i++];
+        if((b2&0xc0)!==0x80||(b3&0xc0)!==0x80){if(this.fatal)throw new TypeError('Invalid UTF-8');out+='\ufffd';continue;}
+        var cp=((b1&0x0f)<<12)|((b2&0x3f)<<6)|(b3&0x3f);
+        out+=(cp<0x800||(cp>=0xd800&&cp<=0xdfff))?'\ufffd':String.fromCharCode(cp);
+      }else if((b1&0xf8)===0xf0&&i+2<len){
+        var b2=bytes[i++],b3=bytes[i++],b4=bytes[i++];
+        if((b2&0xc0)!==0x80||(b3&0xc0)!==0x80||(b4&0xc0)!==0x80){if(this.fatal)throw new TypeError('Invalid UTF-8');out+='\ufffd';continue;}
+        var cp=((b1&0x07)<<18)|((b2&0x3f)<<12)|((b3&0x3f)<<6)|(b4&0x3f);
+        if(cp<0x10000||cp>0x10ffff){out+='\ufffd';}
+        else{cp-=0x10000;out+=String.fromCharCode(0xd800+(cp>>10),0xdc00+(cp&0x3ff));}
+      }else{if(this.fatal)throw new TypeError('Invalid UTF-8');out+='\ufffd';}
+    }
+    return out;
+  };
+}
+var B64='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+if(typeof g.btoa==='undefined'){
+  g.btoa=function(str){
+    str=String(str);var out='',i=0,len=str.length;
+    while(i<len){
+      var a=str.charCodeAt(i++)&0xff;
+      var hasB=i<len,b=hasB?(str.charCodeAt(i++)&0xff):0;
+      var hasC=i<len,c=hasC?(str.charCodeAt(i++)&0xff):0;
+      var n=(a<<16)|(b<<8)|c;
+      out+=B64.charAt((n>>18)&63)+B64.charAt((n>>12)&63)+(hasB?B64.charAt((n>>6)&63):'=')+(hasC?B64.charAt(n&63):'=');
+    }
+    return out;
+  };
+}
+if(typeof g.atob==='undefined'){
+  g.atob=function(input){
+    var str=String(input).replace(/[\t\n\f\r ]+/g,'').replace(/=+$/,'');
+    if(str.length%4===1)throw new Error('Invalid base64');
+    var out='',bc=0,bs=0,buffer,idx=0;
+    for(;idx<str.length;idx++){
+      buffer=B64.indexOf(str.charAt(idx));
+      if(buffer<0)throw new Error('Invalid base64');
+      bs=bc%4?bs*64+buffer:buffer;
+      if(bc++%4)out+=String.fromCharCode(255&bs>>((-2*bc)&6));
+    }
+    return out;
+  };
+}
+if(typeof g.URLSearchParams==='undefined'){
+  function USP(init){
+    this._p=[];
+    if(!init)return;
+    if(typeof init==='string'){
+      var s=init.charAt(0)==='?'?init.slice(1):init;
+      if(s){
+        var parts=s.split('&');
+        for(var i=0;i<parts.length;i++){
+          if(!parts[i])continue;
+          var eq=parts[i].indexOf('=');
+          var k=eq>=0?parts[i].slice(0,eq):parts[i];
+          var v=eq>=0?parts[i].slice(eq+1):'';
+          this._p.push([decodeURIComponent(k.replace(/\+/g,' ')),decodeURIComponent(v.replace(/\+/g,' '))]);
+        }
+      }
+    }else if(Array.isArray(init)){
+      for(var i=0;i<init.length;i++){if(init[i].length>=2)this._p.push([String(init[i][0]),String(init[i][1])]);}
+    }else if(typeof init==='object'){
+      for(var key in init){if(Object.prototype.hasOwnProperty.call(init,key))this._p.push([key,String(init[key])]);}
+    }
+  }
+  USP.prototype.get=function(k){k=String(k);for(var i=0;i<this._p.length;i++)if(this._p[i][0]===k)return this._p[i][1];return null;};
+  USP.prototype.has=function(k){return this.get(k)!==null;};
+  USP.prototype.append=function(k,v){this._p.push([String(k),String(v)]);};
+  USP.prototype.set=function(k,v){
+    k=String(k);v=String(v);var found=false,out=[];
+    for(var i=0;i<this._p.length;i++){
+      if(this._p[i][0]===k){if(!found){out.push([k,v]);found=true;}}
+      else out.push(this._p[i]);
+    }
+    if(!found)out.push([k,v]);
+    this._p=out;
+  };
+  USP.prototype.delete=function(k){k=String(k);this._p=this._p.filter(function(e){return e[0]!==k;});};
+  USP.prototype.entries=function(){return this._p.slice();};
+  USP.prototype.forEach=function(cb,thisArg){for(var i=0;i<this._p.length;i++)cb.call(thisArg,this._p[i][1],this._p[i][0],this);};
+  USP.prototype.toString=function(){
+    var out=[];
+    for(var i=0;i<this._p.length;i++)out.push(encodeURIComponent(this._p[i][0])+'='+encodeURIComponent(this._p[i][1]));
+    return out.join('&');
+  };
+  g.URLSearchParams=USP;
+}
+if(typeof g.URL==='undefined'){
+  g.URL=function URL(url,base){
+    var s=String(url);
+    if(base&&!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)){
+      var b=new g.URL(base);
+      if(s.charAt(0)==='/')s=b.origin+s;
+      else{var bp=b.pathname;s=b.origin+bp.slice(0,bp.lastIndexOf('/')+1)+s;}
+    }
+    var m=s.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^\/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/);
+    if(!m)throw new TypeError('Invalid URL: '+s);
+    this.protocol=m[1].toLowerCase();
+    var auth=m[2],at=auth.lastIndexOf('@');
+    if(at>=0)auth=auth.slice(at+1);
+    var host=auth,hostname=auth,port='';
+    if(auth.charAt(0)==='['){
+      var rb=auth.indexOf(']');
+      if(rb>=0){hostname=auth.slice(0,rb+1);if(auth.charAt(rb+1)===':')port=auth.slice(rb+2);}
+    }else{
+      var ci=auth.lastIndexOf(':');
+      if(ci>=0){hostname=auth.slice(0,ci);port=auth.slice(ci+1);}
+    }
+    this.hostname=hostname;this.port=port;this.host=host;
+    this.origin=this.protocol+'//'+this.host;
+    this.pathname=m[3]||'/';
+    this.hash=m[5]||'';
+    var sp=new g.URLSearchParams(m[4]||'');
+    this.searchParams=sp;
+    Object.defineProperty(this,'search',{
+      enumerable:true,
+      get:function(){var q=sp.toString();return q?'?'+q:'';},
+      set:function(v){var ns=new g.URLSearchParams(v);sp._p=ns._p;}
+    });
+    Object.defineProperty(this,'href',{
+      enumerable:true,
+      get:function(){var q=sp.toString();return this.origin+this.pathname+(q?'?'+q:'')+this.hash;}
+    });
+  };
+  g.URL.prototype.toString=function(){return this.href;};
+}
+})(this);
+"""###
 
   private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate {
     private let maxRedirects: Int
@@ -1355,6 +1534,8 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
     var resultJSON = ""
     var finished = false
     var activeHTTP = 0
+    var nextTimerID = 1
+    var timers: [Int: DispatchWorkItem] = [:]
     var httpSession: URLSession? = nil
     var retainedCtx: JSContext? = nil
     var retainedLogs: [String] = []
@@ -1373,7 +1554,10 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
       retainedCtx = nil
       let sess = httpSession
       httpSession = nil
+      let pendingTimers = Array(timers.values)
+      timers.removeAll()
       lock.unlock()
+      for item in pendingTimers { item.cancel() }
       sess?.invalidateAndCancel()
       if !logs.isEmpty {
         logger("[script:\(name)] " + logs.joined(separator: " | "))
@@ -1424,6 +1608,43 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
         }
         ctx.setObject(logFn, forKeyedSubscript: "print" as NSString)
         ctx.evaluateScript("var console = {log: print, warn: print, error: print};")
+        ctx.evaluateScript(Self.webPolyfillsJS)
+
+        let setTimeoutFn: @convention(block) (JSValue?, JSValue?) -> Int = { fn, msVal in
+          guard let fn, !fn.isUndefined, !fn.isNull else { return 0 }
+          let delayMs = max((msVal?.toDouble()).flatMap { $0.isFinite ? $0 : 0 } ?? 0, 0)
+          let clampedSec = min(delayMs / 1000.0, timeoutSec)
+          lock.lock()
+          if finished {
+            lock.unlock()
+            return 0
+          }
+          let tid = nextTimerID
+          nextTimerID += 1
+          let work = DispatchWorkItem {
+            autoreleasepool {
+              lock.lock()
+              timers.removeValue(forKey: tid)
+              let alive = !finished
+              lock.unlock()
+              if alive {
+                fn.call(withArguments: [])
+              }
+            }
+          }
+          timers[tid] = work
+          lock.unlock()
+          workQueue.asyncAfter(deadline: .now() + clampedSec, execute: work)
+          return tid
+        }
+        let clearTimeoutFn: @convention(block) (Int) -> Void = { tid in
+          lock.lock()
+          let item = timers.removeValue(forKey: tid)
+          lock.unlock()
+          item?.cancel()
+        }
+        ctx.setObject(setTimeoutFn, forKeyedSubscript: "setTimeout" as NSString)
+        ctx.setObject(clearTimeoutFn, forKeyedSubscript: "clearTimeout" as NSString)
 
         let readFn: @convention(block) (String) -> String? = { key in
           defaults.string(forKey: "script.store.\(key)")
@@ -1482,7 +1703,7 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
               if !reqOut.isEmpty { outDict["request"] = reqOut }
             } else {
               var respOut: [String: Any] = [:]
-              if let st = (dict["status"] as? NSNumber)?.intValue { respOut["status"] = st }
+              if let st = Self.parseHTTPStatus(dict["status"]) { respOut["status"] = st }
               if let h = dict["headers"] as? [String: Any] { respOut["headers"] = Self.stringMap(h) }
               if let b = dict["body"] as? String { respOut["body"] = b }
               if !respOut.isEmpty { outDict["response"] = respOut }
@@ -1643,8 +1864,9 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
         lock.lock()
         let alreadyDone = finished
         let pendingHTTP = activeHTTP
+        let pendingTimerCount = timers.count
         lock.unlock()
-        if !alreadyDone && pendingHTTP == 0 {
+        if !alreadyDone && pendingHTTP == 0 && pendingTimerCount == 0 {
           finishScript(logger: logSink)
         }
       }
@@ -1666,9 +1888,19 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
     return out
   }
 
+  private static func parseHTTPStatus(_ raw: Any?) -> Int? {
+    if let n = raw as? NSNumber { return n.intValue }
+    if let s = raw as? String {
+      for part in s.split(separator: " ") {
+        if let code = Int(part), (100...599).contains(code) { return code }
+      }
+    }
+    return nil
+  }
+
   private static func sanitizeObject(_ dict: [String: Any]) -> [String: Any] {
     var out: [String: Any] = [:]
-    if let st = (dict["status"] as? NSNumber)?.intValue { out["status"] = st }
+    if let st = parseHTTPStatus(dict["status"]) { out["status"] = st }
     if let h = dict["headers"] as? [String: Any] { out["headers"] = stringMap(h) }
     if let b = dict["body"] as? String { out["body"] = b }
     return out
