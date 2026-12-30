@@ -396,6 +396,7 @@ const (
 var (
 	mitmLogMu    sync.Mutex
 	mitmLogLines []string
+	mitmLogHook  func(string)
 )
 
 func appendMitMLog(msg string) {
@@ -405,7 +406,11 @@ func appendMitMLog(msg string) {
 	if len(mitmLogLines) > 120 {
 		mitmLogLines = mitmLogLines[len(mitmLogLines)-120:]
 	}
+	hook := mitmLogHook
 	mitmLogMu.Unlock()
+	if hook != nil {
+		hook(line)
+	}
 	mitmMu.Lock()
 	if mitmActive != nil {
 		mitmActive.mu.Lock()

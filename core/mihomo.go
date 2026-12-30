@@ -270,6 +270,19 @@ var mihomoLogMu sync.Mutex
 var mihomoLogOnce sync.Once
 var mihomoLogLines []string
 
+func init() {
+	mitmLogMu.Lock()
+	mitmLogHook = func(line string) {
+		mihomoLogMu.Lock()
+		mihomoLogLines = append(mihomoLogLines, line)
+		if len(mihomoLogLines) > 200 {
+			mihomoLogLines = mihomoLogLines[len(mihomoLogLines)-200:]
+		}
+		mihomoLogMu.Unlock()
+	}
+	mitmLogMu.Unlock()
+}
+
 // MihomoLogs returns the kernel log tail. hub.Parse does not
 // fail when the TUN listener cannot start (it only logs), so
 // these lines are how "connected but no traffic" is diagnosed
