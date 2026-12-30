@@ -9,7 +9,7 @@ import (
 func TestJQLitePinterestFilter(t *testing.T) {
 	body := `{"data":[{"id":"1","is_promoted":false},{"id":"2","is_promoted":true},{"id":"3","is_promoted":"false"},{"id":"4","is_promoted":"true"}]}`
 	expr := `.data |= map(select(.is_promoted == false or .is_promoted == "false"))`
-	out, changed, err := ApplyJQLite([]byte(body), expr)
+	out, changed, err := applyJQLite([]byte(body), expr)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -29,7 +29,7 @@ func TestJQLitePinterestFilter(t *testing.T) {
 
 func TestJQLiteDelAndDelpaths(t *testing.T) {
 	body := `{"materialsList":[1,2],"advertParam":{"x":1},"meta":{"ad":true,"ok":1},"keep":"yes"}`
-	out, changed, err := ApplyJQLite([]byte(body), `delpaths([["materialsList"], ["advertParam"]]) | del(.meta.ad)`)
+	out, changed, err := applyJQLite([]byte(body), `delpaths([["materialsList"], ["advertParam"]]) | del(.meta.ad)`)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestJQLiteDelAndDelpaths(t *testing.T) {
 func TestJQLiteContainsTestHasAndNot(t *testing.T) {
 	body := `{"items":[{"title":"normal post","url":"https://ok.example"},{"title":"sponsored ad","url":"https://ads.example","ad":true}]}`
 	expr := `.items |= map(select((.title | contains("sponsored") | not) and (has("ad") | not) and (.url | test("ok\\.example"))))`
-	out, changed, err := ApplyJQLite([]byte(body), expr)
+	out, changed, err := applyJQLite([]byte(body), expr)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -67,10 +67,10 @@ func TestJQLiteContainsTestHasAndNot(t *testing.T) {
 }
 
 func TestJQLiteGuardsInvalidAndUnsupported(t *testing.T) {
-	if out, changed, err := ApplyJQLite([]byte("not json"), `del(.a)`); err == nil || changed || string(out) != "not json" {
+	if out, changed, err := applyJQLite([]byte("not json"), `del(.a)`); err == nil || changed || string(out) != "not json" {
 		t.Errorf("invalid json guard failed: out=%q changed=%v err=%v", out, changed, err)
 	}
-	if out, changed, err := ApplyJQLite([]byte(`{"a":1}`), `reduce .[] as $x (0; . + $x)`); err == nil || changed || string(out) != `{"a":1}` {
+	if out, changed, err := applyJQLite([]byte(`{"a":1}`), `reduce .[] as $x (0; . + $x)`); err == nil || changed || string(out) != `{"a":1}` {
 		t.Errorf("unsupported jq guard failed: out=%q changed=%v err=%v", out, changed, err)
 	}
 }

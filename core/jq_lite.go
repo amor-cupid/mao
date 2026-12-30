@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// ApplyJQLite evaluates a lightweight, pure-Go subset of jq commonly used
+// applyJQLite evaluates a lightweight, pure-Go subset of jq commonly used
 // in Surge/Stash [Body Rewrite] http-response-jq rules without CGO or external
 // binaries. Supported idioms:
 //   - Pipe chaining: expr1 | expr2
@@ -19,7 +19,7 @@ import (
 //
 // On invalid JSON or unsupported syntax, it returns (body, false, err) so callers
 // can log and pass the original HTTP response through untouched.
-func ApplyJQLite(body []byte, expr string) ([]byte, bool, error) {
+func applyJQLite(body []byte, expr string) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}

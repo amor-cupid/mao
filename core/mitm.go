@@ -1170,7 +1170,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 				continue
 			}
 			if rule.Type == "body-jq" {
-				if updated, changed, jqErr := ApplyJQLite(respBody, rule.Replacement); jqErr == nil && changed {
+				if updated, changed, jqErr := applyJQLite(respBody, rule.Replacement); jqErr == nil && changed {
 					respBody = updated
 					bodyRewritten = true
 				}
