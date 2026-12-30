@@ -393,10 +393,31 @@ const (
 	mitmDefaultScriptTimeout = 5         // 5 seconds default timeout
 )
 
+func appendMitMLog(msg string) {
+	mihomoLogMu.Lock()
+	mihomoLogLines = append(mihomoLogLines, time.Now().Format(time.RFC3339)+" "+msg)
+	if len(mihomoLogLines) > 200 {
+		mihomoLogLines = mihomoLogLines[len(mihomoLogLines)-200:]
+	}
+	mihomoLogMu.Unlock()
+}
+
 func compileMitMScripts(rules []MitMScriptRule) []compiledMitMScript {
 	var out []compiledMitMScript
 	for _, r := range rules {
-		if !r.Enabled || strings.TrimSpace(r.Code) == "" || r.Pattern == "" {
+		label := r.Name
+		if label == "" {
+			label = r.Pattern
+		}
+		if !r.Enabled {
+			continue
+		}
+		if strings.TrimSpace(r.Code) == "" {
+			appendMitMLog("[script: " + label + "] skipped: empty code (not cached)")
+			continue
+		}
+		if r.Pattern == "" {
+			appendMitMLog("[script: " + label + "] skipped: empty pattern")
 			continue
 		}
 		kind := strings.ToLower(strings.TrimSpace(r.Type))
@@ -405,6 +426,7 @@ func compileMitMScripts(rules []MitMScriptRule) []compiledMitMScript {
 		}
 		re, err := regexp.Compile(r.Pattern)
 		if err != nil {
+			appendMitMLog("[script: " + label + "] skipped: invalid regex: " + err.Error())
 			continue
 		}
 		r.Type = kind
@@ -910,8 +932,9 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 		}
 	}
 
-	// Phase 1 http-request JS scripts (lazy: only invoked on regex match).
-	if runner := getMitMScriptRunner(); runner != nil && len(s.compiledScripts) > 0 {
+	// Phase 1 http-request JS scripts (lazy: only invoked on regex match, before dialing upstream).
+	if !isInternalReq {
+		if runner := getMitMScriptRunner(); runner != nil && len(s.compiledScripts) > 0 {
 		reqHdrMap := map[string]string{}
 		for k := range r.Header {
 			reqHdrMap[k] = r.Header.Get(k)
@@ -923,7 +946,8 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 			reqBodyStr := ""
 			if cs.rule.RequiresBody && len(body) > 0 {
 				if len(body) > cs.rule.MaxSize {
-					continue // enforce max-size cap for NE memory safety
+					appendMitMLog(fmt.Sprintf("[script: %s] skipped: request body %d > max-size %d", cs.rule.Name, len(body), cs.rule.MaxSize))
+					continue
 				}
 				reqBodyStr = string(body)
 			}
@@ -985,6 +1009,8 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 						mockHeaders.Set("Content-Type", "text/plain; charset=utf-8")
 					}
 				}
+				mockHeaders.Del("Content-Encoding")
+				mockHeaders.Del("Transfer-Encoding")
 				mockHeaders.Set("Content-Length", strconv.Itoa(len(sres.Response.Body)))
 				for k, vs := range mockHeaders {
 					for _, v := range vs {
@@ -1026,6 +1052,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 					body = []byte(sres.Request.Body)
 				}
 			}
+		}
 		}
 	}
 
