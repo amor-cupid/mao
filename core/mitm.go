@@ -393,13 +393,36 @@ const (
 	mitmDefaultScriptTimeout = 5         // 5 seconds default timeout
 )
 
+var (
+	mitmLogMu    sync.Mutex
+	mitmLogLines []string
+)
+
 func appendMitMLog(msg string) {
-	mihomoLogMu.Lock()
-	mihomoLogLines = append(mihomoLogLines, time.Now().Format(time.RFC3339)+" "+msg)
-	if len(mihomoLogLines) > 200 {
-		mihomoLogLines = mihomoLogLines[len(mihomoLogLines)-200:]
+	line := time.Now().Format(time.RFC3339) + " " + msg
+	mitmLogMu.Lock()
+	mitmLogLines = append(mitmLogLines, line)
+	if len(mitmLogLines) > 120 {
+		mitmLogLines = mitmLogLines[len(mitmLogLines)-120:]
 	}
-	mihomoLogMu.Unlock()
+	mitmLogMu.Unlock()
+	mitmMu.Lock()
+	if mitmActive != nil {
+		mitmActive.mu.Lock()
+		mitmActive.lastErr = msg
+		mitmActive.mu.Unlock()
+	}
+	mitmMu.Unlock()
+}
+
+// MitMLogs returns recent MitM and script skip diagnostic lines (no build tag required).
+func MitMLogs() string {
+	mitmLogMu.Lock()
+	defer mitmLogMu.Unlock()
+	if len(mitmLogLines) == 0 {
+		return ""
+	}
+	return strings.Join(mitmLogLines, "\n")
 }
 
 func compileMitMScripts(rules []MitMScriptRule) []compiledMitMScript {
