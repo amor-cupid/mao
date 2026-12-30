@@ -1007,13 +1007,20 @@ struct OverridesView: View {
         ForEach(store.overrides.filter {
           search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
         }) { module in
-          HStack {
-            VStack(alignment: .leading, spacing: 2) {
-              Text(module.name)
-              Text(moduleSummary(module))
-                .font(.footnote).foregroundColor(.secondary).lineLimit(1)
+          HStack(spacing: 8) {
+            Button {
+              editing = module
+            } label: {
+              VStack(alignment: .leading, spacing: 2) {
+                Text(module.name)
+                  .foregroundStyle(.primary)
+                Text(moduleSummary(module))
+                  .font(.footnote).foregroundColor(.secondary).lineLimit(1)
+              }
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .contentShape(Rectangle())
             }
-            Spacer()
+            .buttonStyle(.plain)
             Toggle("", isOn: Binding(
               get: { module.enabled },
               set: { on in
@@ -1029,10 +1036,10 @@ struct OverridesView: View {
                     }
                   }
                 }
-              })).labelsHidden()
+              }))
+            .labelsHidden()
+            .fixedSize()
           }
-          .contentShape(Rectangle())
-          .onTapGesture { editing = module }
         }
         .onDelete { offsets in
           let shown = store.overrides.filter {
@@ -1313,18 +1320,28 @@ struct ScriptsView: View {
         Section {
           ForEach(store.scripts.filter { $0.kind == kind }) { script in
             VStack(alignment: .leading, spacing: 4) {
-              HStack {
-                Text(script.name)
-                Spacer()
+              HStack(spacing: 8) {
+                Button {
+                  editing = script
+                } label: {
+                  Text(script.name)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 Button("运行") { store.runScript(script) }
                   .font(.caption).buttonStyle(.bordered)
+                  .fixedSize()
                 Toggle("", isOn: Binding(
                   get: { script.enabled },
                   set: { on in
                     if let i = store.scripts.firstIndex(where: { $0.id == script.id }) {
                       store.scripts[i].enabled = on; store.save()
                     }
-                  })).labelsHidden()
+                  }))
+                .labelsHidden()
+                .fixedSize()
               }
               if !script.lastOutput.isEmpty {
                 Text(script.lastOutput)
@@ -1332,8 +1349,6 @@ struct ScriptsView: View {
                   .foregroundColor(.secondary)
               }
             }
-            .contentShape(Rectangle())
-            .onTapGesture { editing = script }
           }
           .onDelete { offsets in
             let ids = store.scripts.filter { $0.kind == kind }

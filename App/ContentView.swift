@@ -216,7 +216,7 @@ private struct HomeView: View {
       LazyVStack(spacing: 10) {
         rewriteCard
         modulesCard
-        adBlockCard
+        scriptCard
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 10)
@@ -359,12 +359,16 @@ private struct HomeView: View {
   }
 
   private var scriptCard: some View {
-    ModuleCard(icon: "chevron.left.forwardslash.chevron.right",
-               title: "脚本", color: .purple,
-               desc: "JavaScript 脚本编辑、手动执行与定时运行。共 \(store.scripts.count) 个脚本，定时脚本\(scriptOn ? "运行中" : "已暂停")",
-               toggle: $scriptOn) {
+    let modScripts = store.overrides.filter(\.enabled).flatMap { store.parseModuleScripts($0.body) }
+    let cachedCount = modScripts.filter {
+      let path = ($0["script_path"] as? String) ?? ""
+      return store.cachedScriptCode(for: path) != nil
+    }.count
+    return ModuleCard(icon: "chevron.left.forwardslash.chevron.right",
+                      title: "脚本", color: .teal,
+                      desc: "模块 HTTP 脚本：已缓存 \(cachedCount) / 共 \(modScripts.count) 个，本地脚本 \(store.scripts.count) 个。\(scriptOn ? "已开启" : "已暂停")",
+                      toggle: $scriptOn) {
       ModuleButtons {
-        ModuleLink("编辑器") { ScriptsView(openEditorOnAppear: true) }
         ModuleLink("脚本") { ScriptsView() }
       }
     }
