@@ -144,7 +144,7 @@ struct ProfileDoc: Codable {
       if let v = domain_keyword { return v.joined(separator: ",") }
       if let v = domain_regex { return v.joined(separator: ",") }
       if let v = ip_cidr { return v.joined(separator: ",") }
-      if let v = port { return v.map(String.init).joined(separator: ",") }
+      if let v = port { return v.map { String($0) }.joined(separator: ",") }
       if let v = geoip { return v.uppercased() }
       if let v = geosite { return v.uppercased() }
       if let v = rule_set { return v.joined(separator: ",") }
@@ -152,7 +152,6 @@ struct ProfileDoc: Codable {
       if let v = network { return v.uppercased() }
       return ""
     }
-
     var summary: String { kind + " " + value }
   }
 }
@@ -879,20 +878,23 @@ final class TunnelModel: ObservableObject {
           for delay in [1, 4, 10, 25] {
             try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
             await self.fetchLiveProxies()
-            if delay == 4 {
-              // Apply saved selector defaults: Mihomo select
-              // groups start at their first member, the saved
-              // manual choice must win after reconnect.
-              for group in self.profile?.groups ?? []
-              where group.type == "selector" {
-                if let def = group.default,
-                  self.liveProxies[group.tag]?.now != def,
-                  self.groupMembers(group).contains(def)
-                {
-                  await self.applyLiveSelection(
-                    groupTag: group.tag, member: def)
-                }
+            // Apply saved selector defaults on every poll pass:
+            // airport proxy-providers load asynchronously and may
+            // not be present yet at t=4s, so a one-shot restore
+            // drops manual selections until the next user tap.
+            var restoredAny = false
+            for group in self.profile?.groups ?? []
+            where group.type == "selector" {
+              if let def = group.default,
+                self.liveProxies[group.tag]?.now != def,
+                self.groupMembers(group).contains(def)
+              {
+                await self.applyLiveSelection(
+                  groupTag: group.tag, member: def)
+                restoredAny = true
               }
+            }
+            if restoredAny {
               await self.fetchLiveProxies()
             }
           }
@@ -2655,6 +2657,48 @@ final class TunnelModel: ObservableObject {
     persistProfiles()
   }
 
+  private func savedSelectorDefaults() -> [String: String] {
+    var map: [String: String] = [:]
+    for g in profile?.groups ?? [] where g.type == "selector" {
+      if let def = g.default, !def.isEmpty {
+        map[g.tag] = def
+      }
+    }
+    return map
+  }
+
+  private func mergingSelectorDefaults(_ saved: [String: String], into json: String) -> String {
+    guard !saved.isEmpty,
+      let data = json.data(using: .utf8),
+      var doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      var groups = doc["groups"] as? [[String: Any]]
+    else { return json }
+    var changed = false
+    for i in groups.indices {
+      guard (groups[i]["type"] as? String) == "selector",
+        let tag = groups[i]["tag"] as? String,
+        let prev = saved[tag], !prev.isEmpty
+      else { continue }
+      let outbounds = groups[i]["outbounds"] as? [String] ?? []
+      let expands = (groups[i]["include_all"] as? Bool) == true
+        || !(groups[i]["use"] as? [String] ?? []).isEmpty
+        || !(groups[i]["filter"] as? String ?? "").isEmpty
+      if outbounds.contains(prev) || expands {
+        if (groups[i]["default"] as? String) != prev {
+          groups[i]["default"] = prev
+          changed = true
+        }
+      }
+    }
+    guard changed else { return json }
+    doc["groups"] = groups
+    guard let out = try? JSONSerialization.data(
+        withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]),
+      let text = String(data: out, encoding: .utf8)
+    else { return json }
+    return text
+  }
+
   func switchProfile(_ entry: ProfileEntry) {
     // Keep the outgoing edits in its entry first.
     if let i = profiles.firstIndex(where: { $0.id == currentProfileID }) {
@@ -2669,9 +2713,11 @@ final class TunnelModel: ObservableObject {
       UserDefaults.standard.set(profileText, forKey: profileKey)
     } else {
       var err: NSError?
+      let prevDefaults = savedSelectorDefaults()
       let converted = CoreConvertClashYAML(trimmed, &err)
       if let err { error = "Clash YAML 转换失败: \(err.localizedDescription)"; return }
-      setProfilePreservingYAML(converted, yaml: entry.text)
+      let merged = mergingSelectorDefaults(prevDefaults, into: converted)
+      setProfilePreservingYAML(merged, yaml: entry.text)
     }
     if let first = profileNodes.first { selected = first; persist() }
     persistProfiles()
@@ -2828,11 +2874,13 @@ final class TunnelModel: ObservableObject {
     if let err, !text.contains("proxies:") {
       return "配置校验失败: \(err.localizedDescription)"
     }
+    let prevDefaults = savedSelectorDefaults()
+    let mergedJSON = mergingSelectorDefaults(prevDefaults, into: profileJSON)
     if trimmed.hasPrefix("{") {
-      profileText = profileJSON
+      profileText = mergedJSON
       UserDefaults.standard.set(profileText, forKey: profileKey)
     } else {
-      setProfilePreservingYAML(profileJSON, yaml: text)
+      setProfilePreservingYAML(mergedJSON, yaml: text)
     }
     let entry = ProfileEntry(
       name: name.isEmpty ? (profile?.name ?? "导入配置") : name,

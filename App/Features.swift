@@ -1261,13 +1261,54 @@ struct ScriptsView: View {
   @AppStorage("feature.script") private var masterOn = true
   @State private var editing: ScriptItem?
   @State private var didAutoOpen = false
+  @State private var refreshingScripts = false
+  @State private var scriptRefreshNote = "" 
   var body: some View {
     List {
       Section {
         Toggle("脚本", isOn: $masterOn)
-        Text("JavaScriptCore 真运行：$done / $notification / $persistentStore / $httpClient。面板脚本点运行看输出，定时脚本在 App 打开时按间隔跑；关闭总开关后定时脚本暂停。")
+        Text("JavaScriptCore 真运行：$done / $notification / $persistentStore / $httpClient。面板脚本点运行看输出，定时脚本在 App 打开时按间隔跑；模块拦截脚本在重连后随 MitM 生效。")
           .font(.footnote).foregroundColor(.secondary)
       }
+      Section {
+        let modScripts = enabledModuleScriptEntries()
+        if modScripts.isEmpty {
+          Text("已启用模块中暂无 http-request / http-response 脚本。")
+            .font(.footnote).foregroundStyle(.secondary)
+        } else {
+          let cachedCount = modScripts.filter { $0.cached }.count
+          LabeledContent("缓存状态", value: "\(cachedCount) / \(modScripts.count) 已缓存")
+            .font(.footnote)
+          ForEach(modScripts) { item in
+            VStack(alignment: .leading, spacing: 3) {
+              HStack {
+                Text(item.name)
+                  .font(.subheadline)
+                Spacer()
+                Text(item.cached ? "已缓存" : "未缓存")
+                  .font(.caption2.weight(.medium))
+                  .padding(.horizontal, 6).padding(.vertical, 2)
+                  .background((item.cached ? Color.green : Color.orange).opacity(0.18))
+                  .foregroundStyle(item.cached ? Color.green : Color.orange)
+                  .clipShape(Capsule())
+              }
+              Text("\(item.type) · \(item.pattern)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            }
+          }
+          Button(refreshingScripts ? "正在刷新缓存…" : "重新下载 / 刷新模块脚本缓存") {
+            refreshModuleScripts()
+          }
+          .disabled(refreshingScripts)
+          if !scriptRefreshNote.isEmpty {
+            Text(scriptRefreshNote)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+        }
+      } header: { MaoSectionHeader("模块脚本（MitM 拦截）") }
       ForEach(["panel", "cron"], id: \.self) { kind in
         Section {
           ForEach(store.scripts.filter { $0.kind == kind }) { script in
@@ -1325,6 +1366,51 @@ struct ScriptsView: View {
       }
     }
   }
+  private struct ModuleScriptEntry: Identifiable {
+    let id: String
+    let name: String
+    let type: String
+    let pattern: String
+    let path: String
+    let cached: Bool
+  }
+
+  private func enabledModuleScriptEntries() -> [ModuleScriptEntry] {
+    var out: [ModuleScriptEntry] = []
+    for module in store.overrides where module.enabled {
+      for (idx, sc) in store.parseModuleScripts(module.body).enumerated() {
+        let name = (sc["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "脚本 \(idx + 1)"
+        let type = (sc["type"] as? String) ?? "http-request"
+        let pattern = (sc["pattern"] as? String) ?? ""
+        let path = (sc["script_path"] as? String) ?? ""
+        let cached = store.cachedScriptCode(for: path) != nil
+        out.append(ModuleScriptEntry(
+          id: "\(module.id)-\(idx)-\(path)",
+          name: name, type: type, pattern: pattern, path: path, cached: cached))
+      }
+    }
+    return out
+  }
+
+  private func refreshModuleScripts() {
+    refreshingScripts = true
+    scriptRefreshNote = ""
+    Task {
+      var totalCached = 0
+      var totalFailed = 0
+      for module in store.overrides where module.enabled {
+        let r = await store.cacheModuleScripts(for: module)
+        totalCached += r.cached
+        totalFailed += r.failed
+      }
+      refreshingScripts = false
+      scriptRefreshNote = totalFailed > 0
+        ? "已缓存 \(totalCached) 个，失败 \(totalFailed) 个（重连后生效）"
+        : "已缓存 \(totalCached) 个模块脚本（重连后生效）"
+      store.objectWillChange.send()
+    }
+  }
+
   private func kindName(_ kind: String) -> String {
     ["panel": "面板", "cron": "定时脚本", "rewrite": "面板"][kind] ?? kind
   }
@@ -2225,8 +2311,18 @@ struct MitMView: View {
           }
         }
       } header: { MaoSectionHeader("主机名") } footer: {
-        Text("支持 Surge 语法：example.com 精确匹配，*.example.com 包含子域与根域，-前缀表示排除。")
+        Text("支持 Surge 语法：example.com 精确匹配，*.example.com 或 .example.com 包含子域与根域，-前缀表示排除。")
           .font(.footnote)
+      }
+
+      if !store.enabledModuleMitMHosts.isEmpty {
+        Section {
+          ForEach(store.enabledModuleMitMHosts, id: \.self) { host in
+            Text(host)
+              .font(.footnote.monospaced())
+              .foregroundStyle(.secondary)
+          }
+        } header: { MaoSectionHeader("来自已启用模块的主机名（\(store.enabledModuleMitMHosts.count)）") }
       }
 
       Section {
