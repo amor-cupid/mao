@@ -121,10 +121,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     guard
       let proto = protocolConfiguration as? NETunnelProviderProtocol,
       let conf = proto.providerConfiguration,
-      let engine = conf[Shared.engineKey] as? String,
-      let config = conf[Shared.configKey] as? String
+      let engine = conf[Shared.engineKey] as? String
     else {
       completionHandler(problem("VPN configuration carries no engine/config"))
+      return
+    }
+    let config = Shared.readPayload(conf[Shared.configKey] as? String)
+    guard !config.isEmpty else {
+      completionHandler(problem("VPN configuration carries empty config"))
       return
     }
     self.engine = engine
@@ -155,20 +159,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     switch engine {
     case "tsubasa":
-      startTsubasa(config: config, keys: conf[Shared.keysKey] as? String,
+      let keysText = Shared.readPayload(conf[Shared.keysKey] as? String)
+      startTsubasa(config: config, keys: keysText.isEmpty ? nil : keysText,
                    completionHandler: completionHandler)
     case "mihomo":
-      tsubasaKeys = Self.decodeMap(conf[Shared.tsubasaKeysKey] as? String)
+      tsubasaKeys = Self.decodeMap(Shared.readPayload(conf[Shared.tsubasaKeysKey] as? String))
       startMihomo(yaml: config,
-                  mitm: conf[Shared.mitmKey] as? String ?? "",
+                  mitm: Shared.readPayload(conf[Shared.mitmKey] as? String),
                   completionHandler: completionHandler)
     case "singbox":
-      tsubasaConfigs = Self.decodeMap(conf[Shared.tsubasaKey] as? String)
-      tsubasaKeys = Self.decodeMap(conf[Shared.tsubasaKeysKey] as? String)
+      tsubasaConfigs = Self.decodeMap(Shared.readPayload(conf[Shared.tsubasaKey] as? String))
+      tsubasaKeys = Self.decodeMap(Shared.readPayload(conf[Shared.tsubasaKeysKey] as? String))
+      let manifest = Shared.readPayload(conf[Shared.ruleSetsKey] as? String)
       startSingBox(config: config,
-                   manifest: conf[Shared.ruleSetsKey] as? String ?? "{}",
+                   manifest: manifest.isEmpty ? "{}" : manifest,
                    tsubasaInitial: conf[Shared.tsubasaInitialKey] as? String ?? "",
-                   mitm: conf[Shared.mitmKey] as? String ?? "",
+                   mitm: Shared.readPayload(conf[Shared.mitmKey] as? String),
                    completionHandler: completionHandler)
     default:
       completionHandler(problem("unknown engine \(engine)"))
@@ -817,7 +823,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remote)
     let v4 = NEIPv4Settings(addresses: [wanted.address], subnetMasks: [mask(wanted.prefix)])
     v4.includedRoutes = wanted.inside.map { $0.compactMap(route) } ?? [NEIPv4Route.default()]
-    v4.excludedRoutes = outside.compactMap(route)
+    var excluded = outside.compactMap(route)
+    excluded.append(NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"))
+    v4.excludedRoutes = excluded
     settings.ipv4Settings = v4
     if wanted.ipv6 {
       let v6 = NEIPv6Settings(
@@ -904,7 +912,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     let v4 = NEIPv4Settings(addresses: ["198.18.0.1"],
                             subnetMasks: ["255.255.255.252"])
     v4.includedRoutes = [NEIPv4Route.default()]
+    v4.excludedRoutes = [
+      NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0"),
+      NEIPv4Route(destinationAddress: "169.254.0.0", subnetMask: "255.255.0.0"),
+      NEIPv4Route(destinationAddress: "10.0.0.0", subnetMask: "255.0.0.0"),
+      NEIPv4Route(destinationAddress: "172.16.0.0", subnetMask: "255.240.0.0"),
+      NEIPv4Route(destinationAddress: "192.168.0.0", subnetMask: "255.255.0.0"),
+    ]
     settings.ipv4Settings = v4
+    let proxy = NEProxySettings()
+    proxy.excludeSimpleHostnames = true
+    proxy.exceptionList = ["localhost", "127.0.0.1", "::1", "*.local"]
+    settings.proxySettings = proxy
     let dns = NEDNSSettings(servers: ["198.18.0.2"])
     dns.matchDomains = [""]
     settings.dnsSettings = dns
