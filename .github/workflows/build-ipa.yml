@@ -89,7 +89,13 @@ jobs:
       - name: build app + extension, unsigned
         run: |
           set -euo pipefail
-          brew install xcodegen ldid
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew unlink openssl@1.1 2>/dev/null || true
+          brew install xcodegen ldid || true
+          brew link --overwrite openssl@3 2>/dev/null || true
+          command -v xcodegen >/dev/null && command -v ldid >/dev/null
+
           mkdir -p Frameworks
           rm -rf Frameworks/Core.xcframework
           cp -R Core.xcframework Frameworks/
