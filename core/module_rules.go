@@ -661,11 +661,31 @@ func parseModuleHeaderRewrite(line string) (RewriteRule, bool) {
 
 func parseModuleBodyRewrite(line string) (RewriteRule, bool) {
 	fields := strings.Fields(line)
-	if len(fields) < 4 {
+	if len(fields) < 3 {
 		return RewriteRule{}, false
 	}
 	kind := strings.ToLower(fields[0])
-	if kind != "http-response" {
+	if kind == "http-response-jq" {
+		pattern := fields[1]
+		idx := strings.Index(line, pattern)
+		if idx < 0 {
+			return RewriteRule{}, false
+		}
+		expr := strings.TrimSpace(line[idx+len(pattern):])
+		if len(expr) >= 2 && ((expr[0] == '\'' && expr[len(expr)-1] == '\'') || (expr[0] == '"' && expr[len(expr)-1] == '"')) {
+			expr = expr[1 : len(expr)-1]
+		}
+		if expr == "" {
+			return RewriteRule{}, false
+		}
+		return RewriteRule{
+			Type:        "body-jq",
+			Pattern:     pattern,
+			Replacement: expr,
+			Enabled:     true,
+		}, true
+	}
+	if len(fields) < 4 || kind != "http-response" {
 		return RewriteRule{}, false
 	}
 	pattern := fields[1]

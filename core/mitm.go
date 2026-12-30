@@ -836,6 +836,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	reqContentType := r.Header.Get("Content-Type")
 	reqHeadersSnap := canonicalHeaderMap(r.Header)
 	reqRewritten := false
+	isInternalReq := r.Header.Get("X-Mao-Internal") == "1" 
 
 	// Request-phase rewrites: url, header, mock.
 	headers := map[string]string{}
@@ -1052,13 +1053,16 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	// Ask for identity encoding when body rewrites exist, so
 	// replacements see plain text.
 	hasBodyRewrite := false
-	for _, rule := range s.cfg.Rewrites {
-		if rule.Enabled && rule.Type == "body" {
-			hasBodyRewrite = true
+	if !isInternalReq {
+		for _, rule := range s.cfg.Rewrites {
+			if rule.Enabled && (rule.Type == "body" || rule.Type == "body-jq") {
+				hasBodyRewrite = true
+				break
+			}
 		}
 	}
 	hasRespScript := false
-	if getMitMScriptRunner() != nil && len(s.compiledScripts) > 0 {
+	if !isInternalReq && getMitMScriptRunner() != nil && len(s.compiledScripts) > 0 {
 		for _, cs := range s.compiledScripts {
 			if cs.rule.Type == "http-response" && (cs.re.MatchString(rawURL) || cs.re.MatchString(origURL)) {
 				hasRespScript = true
@@ -1147,7 +1151,7 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 	if hasBodyRewrite && len(respBody) > 0 {
 		if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
 			if gr, err := gzip.NewReader(bytes.NewReader(respBody)); err == nil {
-				if decoded, err := io.ReadAll(io.LimitReader(gr, 16<<20)); err == nil {
+				if decoded, err := io.ReadAll(io.LimitReader(gr, mitmMaxBufferedBody)); err == nil {
 					respBody = decoded
 					resp.Header.Del("Content-Encoding")
 				}
@@ -1155,16 +1159,28 @@ func (s *mitmServer) serveRequest(w http.ResponseWriter, r *http.Request, host s
 			}
 		}
 		for _, rule := range s.cfg.Rewrites {
-			if !rule.Enabled || rule.Type != "body" || rule.Pattern == "" || rule.Replacement == "" {
+			if !rule.Enabled || rule.Pattern == "" || rule.Replacement == "" {
 				continue
 			}
-			if re, err := regexp.Compile(rule.Pattern); err == nil && (re.MatchString(rawURL) || re.MatchString(origURL)) {
-				bodyRewritten = true
-				if bodyRe, err := regexp.Compile(rule.Replacement); err == nil {
-					respBody = bodyRe.ReplaceAll(respBody, []byte(rule.Value))
-				} else {
-					respBody = bytes.ReplaceAll(respBody, []byte(rule.Replacement), []byte(rule.Value))
+			if rule.Type != "body" && rule.Type != "body-jq" {
+				continue
+			}
+			re, err := regexp.Compile(rule.Pattern)
+			if err != nil || (!re.MatchString(rawURL) && !re.MatchString(origURL)) {
+				continue
+			}
+			if rule.Type == "body-jq" {
+				if updated, changed, jqErr := ApplyJQLite(respBody, rule.Replacement); jqErr == nil && changed {
+					respBody = updated
+					bodyRewritten = true
 				}
+				continue
+			}
+			bodyRewritten = true
+			if bodyRe, err := regexp.Compile(rule.Replacement); err == nil {
+				respBody = bodyRe.ReplaceAll(respBody, []byte(rule.Value))
+			} else {
+				respBody = bytes.ReplaceAll(respBody, []byte(rule.Replacement), []byte(rule.Value))
 			}
 		}
 	}
