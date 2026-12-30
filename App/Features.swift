@@ -606,7 +606,11 @@ final class FeatureStore: ObservableObject {
   }
 
   /// Lightweight disk cache for remote .sgmodule / .stoverride script sources.
-  /// Capped at 512 KB per script to keep app & extension memory safe.
+  /// Capped at 3 MB per script so bundled modules like Sub-Store Core cache cleanly
+  /// while keeping app & extension memory bounded.
+  static let scriptCacheMaxBytes = 3 << 20
+  @Published var scriptCacheErrors: [String: String] = [:]
+
   private static var scriptCacheDir: URL? {
     let fm = FileManager.default
     guard let base = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
@@ -624,11 +628,20 @@ final class FeatureStore: ObservableObject {
     return String(format: "%016llx.js", hash)
   }
 
+  private static func makeScriptDownloadSession() -> URLSession {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 20
+    cfg.timeoutIntervalForResource = 30
+    cfg.urlCache = nil
+    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+    return URLSession(configuration: cfg)
+  }
+
   func cachedScriptCode(for path: String) -> String? {
     let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, let dir = Self.scriptCacheDir else { return nil }
     let file = dir.appendingPathComponent(Self.scriptCacheKey(trimmed))
-    guard let data = try? Data(contentsOf: file), data.count <= (512 << 10) else { return nil }
+    guard let data = try? Data(contentsOf: file), data.count <= Self.scriptCacheMaxBytes else { return nil }
     return String(data: data, encoding: .utf8)
   }
 
@@ -637,29 +650,46 @@ final class FeatureStore: ObservableObject {
     var cached = 0
     var failed = 0
     var seen = Set<String>()
+    let session = Self.makeScriptDownloadSession()
+    defer { session.finishTasksAndInvalidate() }
     for sc in scripts {
       guard let rawPath = sc["script_path"] as? String else { continue }
       let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+      let name = (sc["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "script"
       guard path.hasPrefix("http://") || path.hasPrefix("https://"),
-        seen.insert(path).inserted,
-        let url = URL(string: path),
-        let dir = Self.scriptCacheDir
+        seen.insert(path).inserted
       else { continue }
+      guard let url = URL(string: path), let dir = Self.scriptCacheDir else {
+        failed += 1
+        await MainActor.run { self.scriptCacheErrors[path] = "URL 无效" }
+        continue
+      }
       do {
-        let (data, resp) = try await URLSession.shared.data(from: url)
+        let (data, resp) = try await session.data(from: url)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
           failed += 1
+          await MainActor.run { self.scriptCacheErrors[path] = "HTTP \(http.statusCode)" }
           continue
         }
-        guard data.count <= (512 << 10), String(data: data, encoding: .utf8) != nil else {
+        if data.count > Self.scriptCacheMaxBytes {
           failed += 1
+          let mb = String(format: "%.2f", Double(data.count) / 1_048_576.0)
+          await MainActor.run { self.scriptCacheErrors[path] = "体积超过 3 MB 上限（\(mb) MB）" }
+          continue
+        }
+        guard String(data: data, encoding: .utf8) != nil else {
+          failed += 1
+          await MainActor.run { self.scriptCacheErrors[path] = "内容不是有效 UTF-8" }
           continue
         }
         let file = dir.appendingPathComponent(Self.scriptCacheKey(path))
         try data.write(to: file, options: .atomic)
         cached += 1
+        await MainActor.run { self.scriptCacheErrors.removeValue(forKey: path) }
       } catch {
         failed += 1
+        let errText = "[\(name)] \(error.localizedDescription)"
+        await MainActor.run { self.scriptCacheErrors[path] = errText }
       }
     }
     return (cached, failed)
@@ -1303,6 +1333,12 @@ struct ScriptsView: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
+              if !item.cached, let errMsg = store.scriptCacheErrors[item.path], !errMsg.isEmpty {
+                Text("缓存失败：\(errMsg)")
+                  .font(.caption2)
+                  .foregroundStyle(.orange)
+                  .lineLimit(2)
+              }
             }
           }
           Button(refreshingScripts ? "正在刷新缓存…" : "重新下载 / 刷新模块脚本缓存") {
