@@ -3663,15 +3663,18 @@ final class TunnelModel: ObservableObject {
       let proto = NETunnelProviderProtocol()
       proto.providerBundleIdentifier = Shared.tunnelBundleID
       proto.serverAddress = selected.server
+      // Store large payloads (config YAML/JSON, keys, rulesets, tsubasa maps,
+      // and MitM runtime JSON with cached JS scripts) in the App Group container
+      // so providerConfiguration stays well under Apple's 512 KB limit.
       proto.providerConfiguration = [
         Shared.engineKey: engine,
-        Shared.configKey: config,
-        Shared.keysKey: keys,
-        Shared.ruleSetsKey: ruleSetsManifest,
-        Shared.tsubasaKey: tsubasaConfigs,
-        Shared.tsubasaKeysKey: tsubasaKeys,
+        Shared.configKey: Shared.writePayload(config, name: "config.dat"),
+        Shared.keysKey: Shared.writePayload(keys, name: "keys.dat"),
+        Shared.ruleSetsKey: Shared.writePayload(ruleSetsManifest, name: "rulesets.json"),
+        Shared.tsubasaKey: Shared.writePayload(tsubasaConfigs, name: "tsubasa.json"),
+        Shared.tsubasaKeysKey: Shared.writePayload(tsubasaKeys, name: "tsubasa-keys.json"),
         Shared.tsubasaInitialKey: tsubasaInitial,
-        Shared.mitmKey: mitmRuntime,
+        Shared.mitmKey: Shared.writePayload(mitmRuntime, name: "mitm.json"),
       ]
       proto.disconnectOnSleep = !keepRunning
       manager.protocolConfiguration = proto
