@@ -1293,6 +1293,47 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
     UserDefaults(suiteName: Shared.appGroupID) ?? .standard
   }
 
+  private static let maxHTTPBodyBytes = 1_048_576 // 1 MB cap for NE Jetsam safety
+  private static let maxHTTPConcurrent = 4
+  private static let maxHTTPRedirects = 5
+  private static let httpRequestTimeout: TimeInterval = 10.0
+
+  private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate {
+    private let maxRedirects: Int
+    private var counts: [Int: Int] = [:]
+    private let lock = NSLock()
+    init(maxRedirects: Int) { self.maxRedirects = maxRedirects }
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+      lock.lock()
+      let n = (counts[task.taskIdentifier] ?? 0) + 1
+      counts[task.taskIdentifier] = n
+      lock.unlock()
+      if n > maxRedirects {
+        completionHandler(nil)
+      } else {
+        var next = request
+        next.setValue("1", forHTTPHeaderField: "X-Mao-Internal")
+        completionHandler(next)
+      }
+    }
+  }
+
+  private static func makeHTTPSession() -> URLSession {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = httpRequestTimeout
+    cfg.timeoutIntervalForResource = httpRequestTimeout
+    cfg.urlCache = nil
+    cfg.httpCookieStorage = nil
+    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+    cfg.httpMaximumConnectionsPerHost = maxHTTPConcurrent
+    let delegate = RedirectGuardDelegate(maxRedirects: maxHTTPRedirects)
+    return URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+  }
+
   func runScript(_ payloadJSON: String?) -> String {
     guard let payloadJSON,
       let data = payloadJSON.data(using: .utf8),
@@ -1300,39 +1341,90 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
       let code = payload["code"] as? String, !code.isEmpty
     else { return "" }
 
-    let timeoutSec = min(max((payload["timeout"] as? NSNumber)?.doubleValue ?? 5.0, 1.0), 10.0)
+    let usesHTTP = code.contains("$httpClient")
+    let baseTimeout = min(max((payload["timeout"] as? NSNumber)?.doubleValue ?? 5.0, 1.0), 10.0)
+    let timeoutSec = usesHTTP ? min(max(baseTimeout, 12.0), 15.0) : baseTimeout
     let name = (payload["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "script"
     let argument = payload["argument"] as? String ?? ""
     let requestDict = payload["request"] as? [String: Any] ?? [:]
     let responseDict = payload["response"] as? [String: Any]
+    let phase = (payload["phase"] as? String) ?? ""
 
     let sem = DispatchSemaphore(value: 0)
     let lock = NSLock()
     var resultJSON = ""
     var finished = false
+    var activeHTTP = 0
+    var httpSession: URLSession? = nil
+    var retainedCtx: JSContext? = nil
+    var retainedLogs: [String] = []
+    var retainedOutput: [String: Any] = [:]
 
-    queue.async { [weak self] in
-      let out = autoreleasepool { () -> String in
-        guard let self, let ctx = JSContext() else { return "" }
-        var outputDict: [String: Any] = [:]
-        var logLines: [String] = []
+    func finishScript(logger: @escaping (String) -> Void) {
+      let jsonOut: String
+      lock.lock()
+      if finished {
+        lock.unlock()
+        return
+      }
+      finished = true
+      let logs = retainedLogs
+      let outDict = retainedOutput
+      retainedCtx = nil
+      let sess = httpSession
+      httpSession = nil
+      lock.unlock()
+      sess?.invalidateAndCancel()
+      if !logs.isEmpty {
+        logger("[script:\(name)] " + logs.joined(separator: " | "))
+      }
+      if !outDict.isEmpty,
+        let d = try? JSONSerialization.data(withJSONObject: outDict),
+        let t = String(data: d, encoding: .utf8)
+      {
+        jsonOut = t
+      } else {
+        jsonOut = ""
+      }
+      lock.lock()
+      resultJSON = jsonOut
+      lock.unlock()
+      sem.signal()
+    }
+
+    let logSink = self.logger
+    let workQueue = self.queue
+    let defaults = self.sharedDefaults
+
+    workQueue.async {
+      autoreleasepool {
+        guard let ctx = JSContext() else {
+          finishScript(logger: logSink)
+          return
+        }
+        lock.lock()
+        retainedCtx = ctx
+        lock.unlock()
 
         ctx.exceptionHandler = { _, exc in
           if let msg = exc?.toString() {
-            logLines.append("err: \(msg)")
+            lock.lock()
+            if retainedLogs.count < 16 { retainedLogs.append("err: \(msg)") }
+            lock.unlock()
           }
         }
 
         let logFn: @convention(block) (JSValue?) -> Void = { val in
           guard let val, !val.isUndefined else { return }
-          if logLines.count < 16 {
-            logLines.append(String((val.toString() ?? "").prefix(240)))
+          lock.lock()
+          if retainedLogs.count < 16 {
+            retainedLogs.append(String((val.toString() ?? "").prefix(240)))
           }
+          lock.unlock()
         }
         ctx.setObject(logFn, forKeyedSubscript: "print" as NSString)
         ctx.evaluateScript("var console = {log: print, warn: print, error: print};")
 
-        let defaults = self.sharedDefaults
         let readFn: @convention(block) (String) -> String? = { key in
           defaults.string(forKey: "script.store.\(key)")
         }
@@ -1343,6 +1435,30 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
         ctx.setObject(["read": readFn, "write": writeFn],
                       forKeyedSubscript: "$persistentStore" as NSString)
 
+        // Minimal compatibility stubs so BoxJs / Sub-Store / Script Hub don't crash.
+        let notifyFn: @convention(block) (String?, String?, String?) -> Void = { title, sub, body in
+          let parts = [title, sub, body].compactMap { $0 }.filter { !$0.isEmpty }
+          if !parts.isEmpty {
+            lock.lock()
+            if retainedLogs.count < 16 {
+              retainedLogs.append("notify: " + String(parts.joined(separator: " / ").prefix(200)))
+            }
+            lock.unlock()
+          }
+        }
+        ctx.setObject(["post": notifyFn], forKeyedSubscript: "$notification" as NSString)
+        ctx.setObject([
+          "system": "iOS",
+          "surge-build": "mao",
+          "version": "1.0",
+        ] as [String: Any], forKeyedSubscript: "$environment" as NSString)
+        let emptyUtil: @convention(block) (String?) -> String = { _ in "" }
+        ctx.setObject([
+          "geoip": emptyUtil,
+          "ipasn": emptyUtil,
+          "ipaso": emptyUtil,
+        ] as [String: Any], forKeyedSubscript: "$utils" as NSString)
+
         ctx.setObject(argument, forKeyedSubscript: "$argument" as NSString)
         ctx.setObject(requestDict, forKeyedSubscript: "$request" as NSString)
         if let responseDict {
@@ -1352,62 +1468,196 @@ private final class TunnelScriptRunner: NSObject, CoreMitMScriptRunnerProtocol {
         }
 
         let doneFn: @convention(block) (JSValue?) -> Void = { value in
-          guard let value, !value.isUndefined, !value.isNull else { return }
-          if let dict = value.toDictionary() {
+          var outDict: [String: Any] = [:]
+          if let value, !value.isUndefined, !value.isNull, let dict = value.toDictionary() {
             if let abort = dict["abort"] as? Bool, abort {
-              outputDict["abort"] = true
-              return
-            }
-            if let resp = dict["response"] as? [String: Any] {
-              outputDict["response"] = Self.sanitizeObject(resp)
-              return
-            }
-            let phase = (payload["phase"] as? String) ?? ""
-            if phase == "http-request" {
+              outDict["abort"] = true
+            } else if let resp = dict["response"] as? [String: Any] {
+              outDict["response"] = Self.sanitizeObject(resp)
+            } else if phase == "http-request" {
               var reqOut: [String: Any] = [:]
               if let u = dict["url"] as? String { reqOut["url"] = u }
               if let h = dict["headers"] as? [String: Any] { reqOut["headers"] = Self.stringMap(h) }
               if let b = dict["body"] as? String { reqOut["body"] = b }
-              if !reqOut.isEmpty { outputDict["request"] = reqOut }
+              if !reqOut.isEmpty { outDict["request"] = reqOut }
             } else {
               var respOut: [String: Any] = [:]
               if let st = (dict["status"] as? NSNumber)?.intValue { respOut["status"] = st }
               if let h = dict["headers"] as? [String: Any] { respOut["headers"] = Self.stringMap(h) }
               if let b = dict["body"] as? String { respOut["body"] = b }
-              if !respOut.isEmpty { outputDict["response"] = respOut }
+              if !respOut.isEmpty { outDict["response"] = respOut }
             }
           }
+          lock.lock()
+          retainedOutput = outDict
+          lock.unlock()
+          finishScript(logger: logSink)
         }
         ctx.setObject(doneFn, forKeyedSubscript: "$done" as NSString)
 
+        // $httpClient.{get,post,put,delete,head}(optionsOrUrl, callback)
+        func performHTTP(method: String, optionsVal: JSValue?, callbackVal: JSValue?) {
+          guard let callbackVal, !callbackVal.isUndefined, !callbackVal.isNull else { return }
+          var urlStr = ""
+          var headers: [String: String] = [:]
+          var bodyData: Data? = nil
+          var reqTimeout = Self.httpRequestTimeout
+
+          if let optionsVal, optionsVal.isString {
+            urlStr = optionsVal.toString() ?? ""
+          } else if let dict = optionsVal?.toDictionary() {
+            urlStr = (dict["url"] as? String) ?? ""
+            if let h = dict["headers"] as? [String: Any] {
+              headers = Self.stringMap(h)
+            }
+            if let b = dict["body"] as? String {
+              bodyData = b.data(using: .utf8)
+            } else if let b = dict["body"], JSONSerialization.isValidJSONObject(b) {
+              bodyData = try? JSONSerialization.data(withJSONObject: b)
+            }
+            if let t = (dict["timeout"] as? NSNumber)?.doubleValue, t > 0 {
+              reqTimeout = min(max(t, 1.0), Self.httpRequestTimeout)
+            }
+          }
+          guard let url = URL(string: urlStr),
+            let scheme = url.scheme?.lowercased(),
+            scheme == "http" || scheme == "https"
+          else {
+            workQueue.async {
+              lock.lock()
+              let alive = !finished
+              lock.unlock()
+              if alive {
+                callbackVal.call(withArguments: ["invalid url", NSNull(), NSNull()])
+              }
+            }
+            return
+          }
+
+          lock.lock()
+          if finished || activeHTTP >= Self.maxHTTPConcurrent {
+            let reason = finished ? "script finished" : "too many concurrent requests"
+            lock.unlock()
+            if !finished {
+              workQueue.async {
+                lock.lock()
+                let alive = !finished
+                lock.unlock()
+                if alive {
+                  callbackVal.call(withArguments: [reason, NSNull(), NSNull()])
+                }
+              }
+            }
+            return
+          }
+          activeHTTP += 1
+          let session: URLSession
+          if let existing = httpSession {
+            session = existing
+          } else {
+            let created = Self.makeHTTPSession()
+            httpSession = created
+            session = created
+          }
+          lock.unlock()
+
+          var req = URLRequest(url: url, timeoutInterval: reqTimeout)
+          req.httpMethod = method
+          req.httpBody = bodyData
+          for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+          }
+          req.setValue("1", forHTTPHeaderField: "X-Mao-Internal")
+
+          let cb = callbackVal
+          let task = session.dataTask(with: req) { rawData, rawResp, reqErr in
+            var errArg: Any = NSNull()
+            var respArg: Any = NSNull()
+            var dataArg: Any = NSNull()
+
+            if let reqErr {
+              errArg = reqErr.localizedDescription
+            } else if let httpResp = rawResp as? HTTPURLResponse {
+              var hdrs: [String: String] = [:]
+              for (k, v) in httpResp.allHeaderFields {
+                hdrs["\(k)"] = "\(v)"
+              }
+              let capped: Data
+              if let rawData {
+                capped = rawData.count > Self.maxHTTPBodyBytes
+                  ? rawData.prefix(Self.maxHTTPBodyBytes)
+                  : rawData
+              } else {
+                capped = Data()
+              }
+              let bodyStr = String(data: capped, encoding: .utf8)
+                ?? String(decoding: capped, as: UTF8.self)
+              respArg = [
+                "status": httpResp.statusCode,
+                "statusCode": httpResp.statusCode,
+                "headers": hdrs,
+                "body": bodyStr,
+                "data": bodyStr,
+              ] as [String: Any]
+              dataArg = bodyStr
+            }
+
+            workQueue.async {
+              autoreleasepool {
+                lock.lock()
+                activeHTTP = max(activeHTTP - 1, 0)
+                let alive = !finished
+                let remaining = activeHTTP
+                lock.unlock()
+                if alive {
+                  cb.call(withArguments: [errArg, respArg, dataArg])
+                  lock.lock()
+                  let stillAlive = !finished
+                  let nowRemaining = activeHTTP
+                  lock.unlock()
+                  if stillAlive && nowRemaining == 0 && remaining == 0 {
+                    finishScript(logger: logSink)
+                  }
+                }
+              }
+            }
+          }
+          task.resume()
+        }
+
+        let httpGet: @convention(block) (JSValue?, JSValue?) -> Void = { o, c in performHTTP(method: "GET", optionsVal: o, callbackVal: c) }
+        let httpPost: @convention(block) (JSValue?, JSValue?) -> Void = { o, c in performHTTP(method: "POST", optionsVal: o, callbackVal: c) }
+        let httpPut: @convention(block) (JSValue?, JSValue?) -> Void = { o, c in performHTTP(method: "PUT", optionsVal: o, callbackVal: c) }
+        let httpDelete: @convention(block) (JSValue?, JSValue?) -> Void = { o, c in performHTTP(method: "DELETE", optionsVal: o, callbackVal: c) }
+        let httpHead: @convention(block) (JSValue?, JSValue?) -> Void = { o, c in performHTTP(method: "HEAD", optionsVal: o, callbackVal: c) }
+        ctx.setObject([
+          "get": httpGet,
+          "post": httpPost,
+          "put": httpPut,
+          "delete": httpDelete,
+          "head": httpHead,
+        ] as [String: Any], forKeyedSubscript: "$httpClient" as NSString)
+
         ctx.evaluateScript(code)
 
-        if !logLines.isEmpty {
-          self.logger("[script:\(name)] " + logLines.joined(separator: " | "))
+        lock.lock()
+        let alreadyDone = finished
+        let pendingHTTP = activeHTTP
+        lock.unlock()
+        if !alreadyDone && pendingHTTP == 0 {
+          finishScript(logger: logSink)
         }
-        guard !outputDict.isEmpty,
-          let data = try? JSONSerialization.data(withJSONObject: outputDict),
-          let text = String(data: data, encoding: .utf8)
-        else { return "" }
-        return text
       }
-      lock.lock()
-      if !finished {
-        finished = true
-        resultJSON = out
-      }
-      lock.unlock()
-      sem.signal()
     }
 
     if sem.wait(timeout: .now() + timeoutSec) == .timedOut {
-      lock.lock()
-      finished = true
-      lock.unlock()
-      logger("[script:\(name)] timeout after \(Int(timeoutSec))s")
-      return ""
+      finishScript(logger: logSink)
+      logSink("[script:\(name)] timeout after \(Int(timeoutSec))s")
     }
-    return resultJSON
+    lock.lock()
+    let out = resultJSON
+    lock.unlock()
+    return out
   }
 
   private static func stringMap(_ raw: [String: Any]) -> [String: String] {
