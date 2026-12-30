@@ -628,15 +628,6 @@ final class FeatureStore: ObservableObject {
     return String(format: "%016llx.js", hash)
   }
 
-  private static func makeScriptDownloadSession() -> URLSession {
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = 20
-    cfg.timeoutIntervalForResource = 30
-    cfg.urlCache = nil
-    cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-    return URLSession(configuration: cfg)
-  }
-
   func cachedScriptCode(for path: String) -> String? {
     let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, let dir = Self.scriptCacheDir else { return nil }
@@ -650,8 +641,6 @@ final class FeatureStore: ObservableObject {
     var cached = 0
     var failed = 0
     var seen = Set<String>()
-    let session = Self.makeScriptDownloadSession()
-    defer { session.finishTasksAndInvalidate() }
     for sc in scripts {
       guard let rawPath = sc["script_path"] as? String else { continue }
       let path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -665,7 +654,9 @@ final class FeatureStore: ObservableObject {
         continue
       }
       do {
-        let (data, resp) = try await session.data(from: url)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.setValue("mao", forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await URLSession.shared.data(for: req)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
           failed += 1
           await MainActor.run { self.scriptCacheErrors[path] = "HTTP \(http.statusCode)" }
@@ -1176,21 +1167,27 @@ struct OverridesView: View {
     message = "正在下载模块…"
     Task {
       do {
-        let (data, response) = try await URLSession.shared.data(from: url)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        req.setValue("mao", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse,
           !(200..<300).contains(http.statusCode) {
-          message = "下载失败: HTTP \(http.statusCode)"
+          await MainActor.run { message = "下载失败: HTTP \(http.statusCode)" }
           return
         }
-        guard let body = String(data: data, encoding: .utf8) else {
-          message = "下载内容不是文本"
+        guard let body = String(data: data, encoding: .utf8), !body.isEmpty else {
+          await MainActor.run { message = "下载内容为空或不是 UTF-8 文本" }
           return
         }
-        addModule(body: body, url: text,
-                  fallbackName: url.host ?? "远程模块")
-        link = ""
+        await MainActor.run {
+          addModule(body: body, url: text,
+                    fallbackName: url.host ?? "远程模块")
+          link = ""
+        }
       } catch {
-        message = "下载失败: \(error.localizedDescription)"
+        await MainActor.run {
+          message = "下载失败: \(error.localizedDescription)"
+        }
       }
     }
   }

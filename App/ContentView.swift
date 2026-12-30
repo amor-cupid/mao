@@ -883,14 +883,21 @@ private struct GroupIconView: View {
     .task(id: "\(tag)|\(model.groupIconURL(tag)?.absoluteString ?? "")") { await load() }
   }
   private func load() async {
-    guard let url = model.groupIconURL(tag) else { return }
+    guard let url = model.groupIconURL(tag) else {
+      image = nil
+      return
+    }
     let key = url.absoluteString as NSString
     if let hit = Self.cache.object(forKey: key) {
       image = hit
       return
     }
-    guard let (data, _) = try? await URLSession.shared.data(from: url),
-      data.count < 512_000,
+    image = nil
+    var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+    req.setValue("mao", forHTTPHeaderField: "User-Agent")
+    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+      (resp as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) ?? true,
+      data.count < 2_000_000,
       let raw = UIImage(data: data)
     else { return }
     let target = CGSize(width: 72, height: 72)

@@ -422,13 +422,13 @@ final class TunnelModel: ObservableObject {
   /// Clean a YAML scalar (name / icon): strip trailing inline comment
   /// outside quotes, trailing commas/braces, whitespace, and quotes.
   private static func cleanYAMLScalar(_ raw: Substring) -> String {
-    var s = String(raw).trimmingCharacters(in: .whitespaces)
+    var s = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
     if let first = s.first, first == "\"" || first == "'" {
       if let close = s.dropFirst().firstIndex(of: first) {
         return String(s[s.index(after: s.startIndex)..<close])
-          .trimmingCharacters(in: .whitespaces)
+          .trimmingCharacters(in: .whitespacesAndNewlines)
       }
-      return s.trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t"))
+      return s.trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t\r\n"))
     }
     if let hash = s.range(of: " #") {
       s = String(s[..<hash.lowerBound])
@@ -438,13 +438,23 @@ final class TunnelModel: ObservableObject {
     if let end = s.firstIndex(where: { $0 == "," || $0 == "}" }) {
       s = String(s[..<end])
     }
-    return s.trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t"))
+    return s.trimmingCharacters(in: CharacterSet(charactersIn: "\"' \t\r\n"))
+  }
+
+  private static func yamlKeyRange(_ key: String, in text: String, anchored: Bool) -> Range<String.Index>? {
+    let candidates = ["\(key):", "\"\(key)\":", "'\(key)':"]
+    for c in candidates {
+      if let r = text.range(of: c), (!anchored || r.lowerBound == text.startIndex) {
+        return r
+      }
+    }
+    return nil
   }
 
   /// Group icon URL from the YAML (icon: https://...), parsed
-  /// once per YAML text for the cached icon view. Supports both
-  /// single-line flow entries and multi-line block entries under
-  /// `proxy-groups:`.
+  /// once per YAML text for the cached icon view. Supports CRLF,
+  /// quoted keys, single-line/multi-line flow entries, and block
+  /// entries under `proxy-groups:`.
   func groupIconURL(_ tag: String) -> URL? {
     if yamlIconCacheSource != yamlText {
       yamlIconCacheSource = yamlText
@@ -461,7 +471,7 @@ final class TunnelModel: ObservableObject {
         currentIcon = ""
       }
       for rawLine in yamlText.split(separator: "\n", omittingEmptySubsequences: false) {
-        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
         let indent = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).count
         if indent == 0 {
@@ -476,10 +486,10 @@ final class TunnelModel: ObservableObject {
         }
         guard inProxyGroups else { continue }
         // Single-line flow entry: - {name: Foo, type: select, icon: https://...}
-        if trimmed.contains("{") && trimmed.contains("name:") {
+        if trimmed.contains("{") && trimmed.contains("}") {
           flushCurrent()
-          if let nr = trimmed.range(of: "name:"),
-            let ir = trimmed.range(of: "icon:") {
+          if let nr = Self.yamlKeyRange("name", in: trimmed, anchored: false),
+            let ir = Self.yamlKeyRange("icon", in: trimmed, anchored: false) {
             let n = Self.cleanYAMLScalar(trimmed[nr.upperBound...])
             let i = Self.cleanYAMLScalar(trimmed[ir.upperBound...])
             if !n.isEmpty, i.hasPrefix("http"), yamlIconCache[n] == nil {
@@ -488,20 +498,24 @@ final class TunnelModel: ObservableObject {
           }
           continue
         }
-        // Multi-line block entry start: - name: Foo (or bare "-")
+        // Multi-line block or flow entry start: - name: Foo / - { name: Foo,
         if trimmed.hasPrefix("-") {
           flushCurrent()
-          let afterDash = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
-          if let nr = afterDash.range(of: "name:"), nr.lowerBound == afterDash.startIndex {
+          var afterDash = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+          if afterDash.hasPrefix("{") {
+            afterDash = String(afterDash.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+          }
+          if let nr = Self.yamlKeyRange("name", in: afterDash, anchored: true) {
             currentName = Self.cleanYAMLScalar(afterDash[nr.upperBound...])
-          } else if let ir = afterDash.range(of: "icon:"), ir.lowerBound == afterDash.startIndex {
+          }
+          if let ir = Self.yamlKeyRange("icon", in: afterDash, anchored: false) {
             currentIcon = Self.cleanYAMLScalar(afterDash[ir.upperBound...])
           }
           continue
         }
-        if let nr = trimmed.range(of: "name:"), nr.lowerBound == trimmed.startIndex {
+        if let nr = Self.yamlKeyRange("name", in: trimmed, anchored: true) {
           currentName = Self.cleanYAMLScalar(trimmed[nr.upperBound...])
-        } else if let ir = trimmed.range(of: "icon:"), ir.lowerBound == trimmed.startIndex {
+        } else if let ir = Self.yamlKeyRange("icon", in: trimmed, anchored: true) {
           currentIcon = Self.cleanYAMLScalar(trimmed[ir.upperBound...])
         }
       }
