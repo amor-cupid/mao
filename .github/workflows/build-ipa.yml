@@ -1,10 +1,9 @@
 name: build-ipa
 
-# Builds the unsigned IPA on a macOS runner: gomobile binds the single Go
-# core (yamabiko + sing-box libbox, one runtime) into Core.xcframework,
-# XcodeGen + xcodebuild compile app + packet tunnel extension without
-# signing, pack.sh puts TrollStore entitlements in with ldid.
-# Modelled on yamabiko's mac workflow (mobile/vpn job).
+# Builds the unsigned IPA on a macOS runner (free for public repos):
+# gomobile binds the single Go core (Mihomo + sing-box + yamabiko, one runtime)
+# into Core.xcframework, XcodeGen + xcodebuild compile app + packet tunnel
+# extension without signing, and pack.sh puts TrollStore entitlements in with ldid.
 
 on:
   workflow_dispatch:
@@ -14,6 +13,7 @@ on:
       - "App/**"
       - "Tunnel/**"
       - "Shared/**"
+      - "patches/**"
       - "project.yml"
       - "pack.sh"
       - "go.mod"
@@ -31,11 +31,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
       - name: link parser + config generation tests
-        # No committed go.sum: singbox.go is tag-gated and sing-box is not
-        # in go.mod, so `go mod tidy` would try to resolve libbox. Fetch
+        # singbox.go is tag-gated and sing-box is not in go.mod, so fetch
         # only the yamabiko requirement and build in -mod=mod mode.
         run: |
+          set -euo pipefail
           go get github.com/AFK-in-RL/yamabiko@v0.0.0-20261227140037-fff674cf77cf
           GOFLAGS=-mod=mod go vet ./core/
           GOFLAGS=-mod=mod go test ./core/ -v
@@ -50,10 +51,19 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
+      - name: Show toolchain versions
+        run: |
+          set -euo pipefail
+          go version
+          xcodebuild -version
       - name: bind Go core (Mihomo + sing-box + yamabiko, one runtime)
         run: |
+          set -euo pipefail
           go install golang.org/x/mobile/cmd/gomobile@latest
           go install golang.org/x/mobile/cmd/gobind@latest
+          # Keep x/mobile/cmd/gobind via tool directive so `go mod tidy`
+          # does not drop it before `gomobile bind`.
           go get -tool golang.org/x/mobile/cmd/gobind@latest
           go get github.com/sagernet/sing-box@v1.12.7
           rm -rf /tmp/mihomo
@@ -69,12 +79,23 @@ jobs:
             -tags "withsingbox withmihomo with_quic with_utls with_gvisor with_clash_api http2legacy" \
             -o Core.xcframework ./core
           du -sh Core.xcframework
-          git checkout -- go.mod go.sum
+          # Match codemagic.yaml: restore go.mod safely whether or not go.sum is tracked.
+          git checkout -- go.mod
+          if git ls-files --error-unmatch go.sum >/dev/null 2>&1; then
+            git checkout -- go.sum
+          else
+            rm -f go.sum
+          fi
       - name: build app + extension, unsigned
         run: |
+          set -euo pipefail
           brew install xcodegen ldid
           mkdir -p Frameworks
+          rm -rf Frameworks/Core.xcframework
           cp -R Core.xcframework Frameworks/
+          # App icon PNG is stored base64 (push tool is UTF-8 only).
+          base64 -d -i App/Assets.xcassets/AppIcon.appiconset/icon-1024.png.b64 \
+            -o App/Assets.xcassets/AppIcon.appiconset/icon-1024.png
           xcodegen generate
           xcodebuild -project MaoVPN.xcodeproj -scheme MaoVPN \
             -configuration Release -sdk iphoneos \
@@ -83,7 +104,9 @@ jobs:
             CODE_SIGN_IDENTITY="" build
           sh pack.sh build/Build/Products/Release-iphoneos/MaoVPN.app \
             maovpn-unsigned.ipa
+          ls -lh maovpn-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: maovpn-unsigned
           path: maovpn-unsigned.ipa
+          retention-days: 14
