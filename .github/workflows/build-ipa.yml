@@ -44,7 +44,7 @@ jobs:
         run: GOFLAGS=-mod=mod GOOS=ios GOARCH=arm64 CGO_ENABLED=0 go build ./core/
 
   ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -66,6 +66,7 @@ jobs:
           # does not drop it before `gomobile bind`.
           go get -tool golang.org/x/mobile/cmd/gobind@latest
           go get github.com/sagernet/sing-box@v1.12.7
+          go get github.com/AFK-in-RL/tsubasa@v1.313.43
           rm -rf /tmp/mihomo
           git clone --depth 1 --branch v1.19.36 https://github.com/MetaCubeX/mihomo.git /tmp/mihomo
           git -C /tmp/mihomo apply "$PWD/patches/mihomo/0001-external-outbound.patch"
@@ -89,13 +90,7 @@ jobs:
       - name: build app + extension, unsigned
         run: |
           set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          brew unlink openssl@1.1 2>/dev/null || true
-          brew install xcodegen ldid || true
-          brew link --overwrite openssl@3 2>/dev/null || true
-          command -v xcodegen >/dev/null && command -v ldid >/dev/null
-
+          brew install xcodegen ldid
           mkdir -p Frameworks
           rm -rf Frameworks/Core.xcframework
           cp -R Core.xcframework Frameworks/
