@@ -172,8 +172,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                    completionHandler: completionHandler)
     case "mihomo":
       tsubasaKeys = Self.decodeMap(Shared.readPayload(conf[Shared.tsubasaKeysKey] as? String))
+      let rawMitMVal = conf[Shared.mitmKey] as? String ?? ""
+      let resolvedMitM = Shared.readPayload(rawMitMVal)
+      if resolvedMitM.isEmpty {
+        appendLog("mitm payload empty (raw=\(rawMitMVal.isEmpty ? "empty" : String(rawMitMVal.prefix(32))))")
+      }
       startMihomo(yaml: config,
-                  mitm: Shared.readPayload(conf[Shared.mitmKey] as? String),
+                  mitm: resolvedMitM,
                   completionHandler: completionHandler)
     case "singbox":
       tsubasaConfigs = Self.decodeMap(Shared.readPayload(conf[Shared.tsubasaKey] as? String))
@@ -962,12 +967,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           var mitmError: NSError?
           if CoreStartMitM(mitm, &mitmError) {
             mitmStarted = true
-            self.appendLog("mitm up 127.0.0.1:18083 (mihomo)")
+            self.appendLog("mitm up 127.0.0.1:18083 (mihomo) bytes=\(mitm.utf8.count)")
           } else {
             finish(self.problem(
               "mitm start failed: \(mitmError?.localizedDescription ?? "?")"))
             return
           }
+        } else {
+          self.appendLog("mitm skipped: empty payload")
         }
         var runtimeYAML = yaml
         if yaml.hasPrefix("# mao-prepared\n") {
