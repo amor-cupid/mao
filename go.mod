@@ -9,7 +9,7 @@ go 1.27.5
 require github.com/AFK-in-RL/yamabiko v0.0.0-20261227140037-fff674cf77cf
 
 require (
-	github.com/AFK-in-RL/tsubasa v1.313.43 // indirect
+	github.com/AFK-in-RL/tsubasa v1.313.6-0.20261227080004-14fe23b6c97e // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/sagernet/gvisor v0.0.0-20250811.0-sing-box-mod.1 // indirect
 	golang.org/x/crypto v0.58.0 // indirect
