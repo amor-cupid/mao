@@ -992,6 +992,7 @@ struct AddProxyView: View {
   @State private var flow = "xtls-rprx-vision"
   @State private var obfs = ""
   @State private var obfsPassword = ""
+  @State private var look = ""
   @State private var upMbps = "50"
   @State private var downMbps = "100"
   @State private var congestion = "bbr"
@@ -1067,7 +1068,8 @@ struct AddProxyView: View {
             ($0.name, $0.value ?? "")
           })
         obfs = query["obfs"] ?? ""
-        sni = query["sni"] ?? ""
+        look = query["look"] ?? ""
+        sni = query["sni"] ?? query["look-name"] ?? ""
         if let v = query["version"] { alterID = v }
         hostHeader = query["obfs-host"] ?? query["host"] ?? ""
       }
@@ -1155,8 +1157,17 @@ struct AddProxyView: View {
         TextField("obfs host", text: $hostHeader).autocapitalization(.none)
       case "tsubasa":
         SecureField("密码", text: $password)
-        TextField("obfs（tls，可空）", text: $obfs).autocapitalization(.none)
-        TextField("SNI（QUIC 伪装时）", text: $sni).autocapitalization(.none)
+        Picker("伪装模式（look）", selection: $look) {
+          Text("默认（obfs）").tag("")
+          Text("QUIC 伪装（quic）").tag("quic")
+        }
+        if look == "quic" {
+          TextField("SNI / look-name（可空，留空自动选择内置域名）", text: $sni)
+            .autocapitalization(.none)
+        } else {
+          TextField("obfs（tls，可空）", text: $obfs).autocapitalization(.none)
+          TextField("SNI（可空）", text: $sni).autocapitalization(.none)
+        }
       default:
         EmptyView()
       }
@@ -1267,7 +1278,11 @@ struct AddProxyView: View {
       add("obfs-host", hostHeader)
       return "snell://\(esc(password))@\(host):\(port)\(qs())\(frag)"
     case "tsubasa":
-      add("obfs", obfs)
+      if look == "quic" {
+        add("look", look)
+      } else {
+        add("obfs", obfs)
+      }
       add("sni", sni)
       return "tsubasa://\(esc(password))@\(host):\(port)\(qs())\(frag)"
     default:
@@ -1289,7 +1304,11 @@ struct AddProxyView: View {
       proxy["server"] = server
       proxy["port"] = portValue
       proxy["password"] = password
-      if !obfs.isEmpty { proxy["obfs"] = obfs }
+      if look == "quic" {
+        proxy["look"] = "quic"
+      } else if !obfs.isEmpty {
+        proxy["obfs"] = obfs
+      }
       if !sni.isEmpty { proxy["sni"] = sni }
     case "Snell":
       proxy["type"] = "snell"

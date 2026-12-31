@@ -3568,6 +3568,10 @@ final class TunnelModel: ObservableObject {
               if !patched.isEmpty {
                 finalRuntime = patched
                 mitmRuntime = FeatureStore.shared.mitmRuntimeJSON(upstreamPort: 18082)
+                if mitmRuntime.isEmpty {
+                  error = "MitM 运行配置生成失败（JSON 序列化为空）"
+                  return
+                }
               }
             }
           }

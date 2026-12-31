@@ -2498,7 +2498,15 @@ struct MitMView: View {
     }
     let running = (doc["running"] as? Bool) == true
     if !running {
-      statsText = "运行中: 否"
+      var reasons: [String] = []
+      if !store.mitmMasterOn { reasons.append("总开关未开启") }
+      if store.caCertPEM.isEmpty || store.caKeyPEM.isEmpty { reasons.append("未生成 CA 证书") }
+      if store.effectiveMitMHosts.isEmpty { reasons.append("无有效主机名") }
+      if reasons.isEmpty {
+        statsText = "运行中: 否（配置已就绪，请回首页点「连接」重连并查看日志 mitm）"
+      } else {
+        statsText = "运行中: 否（" + reasons.joined(separator: "、") + "）"
+      }
       return
     }
     let accepted = doc["accepted"] as? Int ?? 0
