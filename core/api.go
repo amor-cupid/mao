@@ -22,6 +22,7 @@ type flowAdapter struct{ flow PacketFlow }
 
 func (a flowAdapter) WritePacket(packet []byte)      { a.flow.WritePacket(packet) }
 func (a flowAdapter) ChangeSettings(settings string) { a.flow.ChangeSettings(settings) }
+func (a flowAdapter) MemoryLeft() int64              { return 0 }
 
 // ConfigForLink parses one share link and returns JSON
 // {"engine": "tsubasa"|"singbox", "name": ..., "config": ...} where config
@@ -103,7 +104,6 @@ func SetMemoryLimit(megabytes int) {
 	if megabytes > 30 {
 		megabytes = 30
 	}
-	mobile.SetMemoryLimit(megabytes)
 	debug.SetMemoryLimit(int64(megabytes) << 20)
 	// Collect at half the usual heap growth: the extension jetsam
 	// budget (~50 MB) counts native + Go together, and a lazy GC
