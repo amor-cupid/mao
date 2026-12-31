@@ -44,7 +44,7 @@ jobs:
         run: GOFLAGS=-mod=mod GOOS=ios GOARCH=arm64 CGO_ENABLED=0 go build ./core/
 
   ipa:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
