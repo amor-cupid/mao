@@ -564,8 +564,13 @@ func clashProxyLink(p map[string]any) (string, string, error) {
 		if ip, _ := p["ip"].(string); ip != "" {
 			q.Set("ip", ip)
 		}
+		if look, _ := p["look"].(string); look != "" {
+			q.Set("look", strings.ToLower(strings.TrimSpace(look)))
+		}
 		if sni != "" {
 			q.Set("sni", sni)
+		} else if ln, _ := p["look-name"].(string); ln != "" {
+			q.Set("sni", ln)
 		}
 		qs := ""
 		if len(q) > 0 {

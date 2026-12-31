@@ -48,9 +48,10 @@ type Node struct {
 	PublicKey   string   `json:"publicKey,omitempty"`   // Reality pbk
 	ShortID     string   `json:"shortId,omitempty"`     // Reality sid
 	Fingerprint string   `json:"fingerprint,omitempty"` // uTLS fp
-	// Hysteria2 obfuscation
+	// Hysteria2 / tsubasa obfuscation & disguise
 	Obfs         string `json:"obfs,omitempty"`
 	ObfsPassword string `json:"obfsPassword,omitempty"`
+	Look         string `json:"look,omitempty"` // tsubasa: "quic"
 	// Other sing-box protocols (Stash type list).
 	Username   string `json:"username,omitempty"`
 	Method     string `json:"method,omitempty"`   // shadowsocks cipher
@@ -110,6 +111,9 @@ func ParseLink(link string) (*Node, error) {
 		if n.Port == 0 {
 			n.Port = 15300
 		}
+		n.Obfs = q.Get("obfs")
+		n.Look = strings.ToLower(strings.TrimSpace(q.Get("look")))
+		n.SNI = first(q, "sni", "look-name")
 	case "hysteria2", "hy2":
 		n.Protocol = "hysteria2"
 		if u.User != nil {
@@ -383,14 +387,27 @@ func (n *Node) YamabikoProxyConfig() (string, error) {
 	}
 	password := n.Password
 	obfsEnabled := true
+	look := strings.ToLower(strings.TrimSpace(n.Look))
+	lookName := strings.TrimSpace(n.SNI)
 	if u, err := url.Parse(sanitizeTsubasaLink(n.Raw)); err == nil {
+		q := u.Query()
 		if password == "" && u.User != nil {
 			password = u.User.Username()
 		}
-		switch strings.ToLower(strings.TrimSpace(u.Query().Get("obfs"))) {
+		if v := strings.ToLower(strings.TrimSpace(q.Get("look"))); v != "" {
+			look = v
+		}
+		if v := strings.TrimSpace(first(q, "sni", "look-name")); v != "" {
+			lookName = v
+		}
+		switch strings.ToLower(strings.TrimSpace(q.Get("obfs"))) {
 		case "0", "false", "off", "none":
 			obfsEnabled = false
 		}
+	}
+	if look == "quic" {
+		// Per tsubasa v1.313.43 spec, look=quic on UDP replaces -obfs.
+		obfsEnabled = false
 	}
 	exitName := strings.TrimSpace(strings.ReplaceAll(n.Name, "=", "-"))
 	if exitName == "" {
@@ -400,6 +417,12 @@ func (n *Node) YamabikoProxyConfig() (string, error) {
 	var b strings.Builder
 	if password != "" {
 		fmt.Fprintf(&b, "password = %q\n", password)
+	}
+	if look != "" {
+		fmt.Fprintf(&b, "look = %q\n", look)
+		if lookName != "" {
+			fmt.Fprintf(&b, "look-name = %q\n", lookName)
+		}
 	}
 	fmt.Fprintf(&b, "exits = [%q]\n", exitName+"="+hostPort)
 	fmt.Fprintf(&b, "socks-listen = \"127.0.0.1:%d\"\n", TsubasaSocksPort)
